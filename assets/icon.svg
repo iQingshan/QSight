@@ -1,0 +1,24 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="QSight icon">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#07111c"/><stop offset="0.6" stop-color="#0b1a29"/><stop offset="1" stop-color="#0b2b33"/></linearGradient>
+    <linearGradient id="q" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e9fbff"/><stop offset="0.55" stop-color="#7ce8ff"/><stop offset="1" stop-color="#55e6c2"/></linearGradient>
+    <radialGradient id="glow" cx="0.3" cy="0.25" r="0.85"><stop offset="0" stop-color="#23c8ff" stop-opacity="0.30"/><stop offset="1" stop-color="#23c8ff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="glow2" cx="0.82" cy="0.85" r="0.7"><stop offset="0" stop-color="#7b61ff" stop-opacity="0.22"/><stop offset="1" stop-color="#7b61ff" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="44" height="44" patternUnits="userSpaceOnUse"><path d="M44 0H0V44" fill="none" stroke="#bfe9ff" stroke-opacity="0.045"/></pattern>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.42"/></filter>
+  </defs>
+  <rect x="8" y="8" width="496" height="496" rx="118" fill="url(#bg)"/>
+  <rect x="8" y="8" width="496" height="496" rx="118" fill="url(#grid)"/>
+  <rect x="8" y="8" width="496" height="496" rx="118" fill="url(#glow)"/>
+  <rect x="8" y="8" width="496" height="496" rx="118" fill="url(#glow2)"/>
+  <rect x="18" y="18" width="476" height="476" rx="108" fill="none" stroke="#7ce8ff" stroke-opacity="0.22" stroke-width="3"/>
+  <g filter="url(#shadow)">
+    <circle cx="244" cy="242" r="122" fill="none" stroke="url(#q)" stroke-width="46" stroke-linecap="round" stroke-dasharray="655 112" transform="rotate(-44 244 242)"/>
+    <path d="M318 318L390 390" fill="none" stroke="url(#q)" stroke-width="46" stroke-linecap="round"/>
+    <circle cx="244" cy="242" r="29" fill="#eaffff"/>
+    <circle cx="244" cy="242" r="14" fill="#31d8e7"/>
+  </g>
+  <g fill="#9fefff" opacity="0.75">
+    <circle cx="113" cy="126" r="5"/><circle cx="128" cy="126" r="3"/><circle cx="409" cy="399" r="4"/>
+  </g>
+</svg>

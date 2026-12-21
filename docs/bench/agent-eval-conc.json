@@ -1,0 +1,40 @@
+{
+  "runs": [
+    {
+      "id": "recon",
+      "passed": false,
+      "error": "ConnectError: [WinError 10061] 由于目标计算机积极拒绝，无法连接。",
+      "checks": []
+    }
+  ],
+  "summary": {
+    "cases": 1,
+    "runs": 1,
+    "passed": 0,
+    "pass_rate": 0.0,
+    "findings_total": 0,
+    "avg_duration_s": null,
+    "max_duration_s": null,
+    "by_case": {
+      "recon": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [],
+        "rounds": [],
+        "pass_rate": 0.0,
+        "avg_duration_s": null,
+        "avg_rounds": null,
+        "flaky": false
+      }
+    }
+  },
+  "meta": {
+    "base": "http://127.0.0.1:8787",
+    "cases_path": "bench\\cases.json",
+    "lab": {
+      "start": "python demo/lab/lab_server.py --port 8100",
+      "base_url": "http://127.0.0.1:8100"
+    },
+    "finished_at": "2026-12-08T18:13:37+00:00"
+  }
+}

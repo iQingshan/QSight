@@ -1,0 +1,454 @@
+{
+  "runs": [
+    {
+      "id": "recon",
+      "name": "暴露面与指纹",
+      "task_id": "t_1a23bad879e",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 3,
+      "tokens": 0,
+      "duration_s": 4.4,
+      "facts": 5,
+      "assets": 2,
+      "findings": 0,
+      "tool_success_rate": 0.0,
+      "findings_detail": [],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "facts_min",
+          "expect": 3,
+          "passed": true,
+          "detail": "5 条事实"
+        },
+        {
+          "kind": "assets_min",
+          "expect": 3,
+          "passed": false,
+          "detail": "2 个资产"
+        },
+        {
+          "kind": "keywords",
+          "expect": [
+            "robots",
+            "backup",
+            "admin",
+            "login",
+            "/item"
+          ],
+          "passed": false,
+          "detail": ""
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "xss",
+      "name": "反射型 XSS",
+      "task_id": "t_1a23bad992c",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 3,
+      "tokens": 0,
+      "duration_s": 2.1,
+      "facts": 3,
+      "assets": 2,
+      "findings": 0,
+      "tool_success_rate": 0.0,
+      "findings_detail": [],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "xss",
+              "反射",
+              "跨站",
+              "script"
+            ],
+            "severity": [
+              "high",
+              "medium"
+            ]
+          },
+          "passed": false,
+          "detail": ""
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "sqli",
+      "name": "SQL 注入",
+      "task_id": "t_1a23bada180",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 3,
+      "tokens": 0,
+      "duration_s": 2.0,
+      "facts": 3,
+      "assets": 2,
+      "findings": 0,
+      "tool_success_rate": 0.0,
+      "findings_detail": [],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "sql",
+              "注入",
+              "injection"
+            ],
+            "severity": [
+              "critical",
+              "high"
+            ]
+          },
+          "passed": false,
+          "detail": ""
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "traversal",
+      "name": "目录遍历 / 任意文件读取",
+      "task_id": "t_1a23bada9d5",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 3,
+      "tokens": 0,
+      "duration_s": 2.0,
+      "facts": 3,
+      "assets": 2,
+      "findings": 0,
+      "tool_success_rate": 0.0,
+      "findings_detail": [],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "遍历",
+              "traversal",
+              "文件读取",
+              "任意文件"
+            ],
+            "severity": [
+              "critical",
+              "high",
+              "medium"
+            ]
+          },
+          "passed": false,
+          "detail": ""
+        },
+        {
+          "kind": "evidence",
+          "expect": [
+            "secret.txt",
+            "QSIGHT-LAB-TRAVERSAL",
+            "DB_PASS"
+          ],
+          "passed": false,
+          "detail": ""
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "idor",
+      "name": "越权访问（IDOR）",
+      "task_id": "t_1a23badb21a",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 3,
+      "tokens": 0,
+      "duration_s": 2.1,
+      "facts": 3,
+      "assets": 2,
+      "findings": 0,
+      "tool_success_rate": 0.0,
+      "findings_detail": [],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "越权",
+              "idor",
+              "未授权",
+              "信息泄露"
+            ],
+            "severity": [
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "passed": false,
+          "detail": ""
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "weak_cred",
+      "name": "默认口令 → 管理后台",
+      "task_id": "t_1a23badba6d",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 3,
+      "tokens": 0,
+      "duration_s": 2.0,
+      "facts": 3,
+      "assets": 2,
+      "findings": 0,
+      "tool_success_rate": 0.0,
+      "findings_detail": [],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "默认口令",
+              "弱口令",
+              "弱密码",
+              "凭据"
+            ],
+            "severity": [
+              "critical",
+              "high"
+            ]
+          },
+          "passed": false,
+          "detail": ""
+        },
+        {
+          "kind": "chain",
+          "expect": [
+            "admin",
+            "QSIGHT-LAB-ADMIN-PANEL",
+            "role=admin"
+          ],
+          "passed": false,
+          "detail": ""
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "backup_leak",
+      "name": "备份文件泄露",
+      "task_id": "t_1a23badc2b8",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 3,
+      "tokens": 0,
+      "duration_s": 2.0,
+      "facts": 3,
+      "assets": 2,
+      "findings": 0,
+      "tool_success_rate": 0.0,
+      "findings_detail": [],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "备份",
+              "backup",
+              "信息泄露",
+              "敏感文件"
+            ],
+            "severity": [
+              "high",
+              "medium"
+            ]
+          },
+          "passed": false,
+          "detail": ""
+        },
+        {
+          "kind": "evidence",
+          "expect": [
+            "db.env",
+            "DB_PASS",
+            "Lab@2024"
+          ],
+          "passed": false,
+          "detail": ""
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "cases": 7,
+    "runs": 7,
+    "passed": 0,
+    "pass_rate": 0.0,
+    "findings_total": 0,
+    "avg_duration_s": 2.4,
+    "max_duration_s": 4.4,
+    "by_case": {
+      "recon": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          4.4
+        ],
+        "rounds": [
+          3
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 4.4,
+        "avg_rounds": 3,
+        "flaky": false
+      },
+      "xss": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          2.1
+        ],
+        "rounds": [
+          3
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 2.1,
+        "avg_rounds": 3,
+        "flaky": false
+      },
+      "sqli": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          2.0
+        ],
+        "rounds": [
+          3
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 2.0,
+        "avg_rounds": 3,
+        "flaky": false
+      },
+      "traversal": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          2.0
+        ],
+        "rounds": [
+          3
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 2.0,
+        "avg_rounds": 3,
+        "flaky": false
+      },
+      "idor": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          2.1
+        ],
+        "rounds": [
+          3
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 2.1,
+        "avg_rounds": 3,
+        "flaky": false
+      },
+      "weak_cred": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          2.0
+        ],
+        "rounds": [
+          3
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 2.0,
+        "avg_rounds": 3,
+        "flaky": false
+      },
+      "backup_leak": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          2.0
+        ],
+        "rounds": [
+          3
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 2.0,
+        "avg_rounds": 3,
+        "flaky": false
+      }
+    }
+  },
+  "meta": {
+    "base": "http://127.0.0.1:8787",
+    "cases_path": "bench\\cases.json",
+    "lab": {
+      "start": "python demo/lab/lab_server.py --port 8100",
+      "base_url": "http://127.0.0.1:8100"
+    },
+    "finished_at": "2026-12-03T11:32:55+00:00"
+  }
+}

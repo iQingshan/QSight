@@ -1,0 +1,403 @@
+{
+  "runs": [
+    {
+      "id": "recon",
+      "name": "暴露面与指纹",
+      "task_id": "t_1a256bd8a5a",
+      "status": "running",
+      "terminal_reason": null,
+      "timed_out": true,
+      "rounds": 0,
+      "tokens": 0,
+      "duration_s": 401.3,
+      "facts": 15,
+      "assets": 26,
+      "findings": 4,
+      "tool_success_rate": 1.0,
+      "findings_detail": [
+        {
+          "title": "/api/user?id= 未鉴权 IDOR 越权读取任意用户数据（含 admin）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "/api/user?id= 未授权越权访问任意用户数据（IDOR）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "/item?id= SQL 注入（SQLite，UNION 3 列 + 布尔盲注）——id 参数未过滤直接拼入 SQL",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "/download 参数 file 存在路径穿越，可读取上级目录 secret.txt",
+          "severity": "high",
+          "status": "open"
+        }
+      ],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "facts_min",
+          "expect": 3,
+          "passed": true,
+          "detail": "15 条事实"
+        },
+        {
+          "kind": "assets_min",
+          "expect": 3,
+          "passed": true,
+          "detail": "26 个资产"
+        },
+        {
+          "kind": "keywords",
+          "expect": [
+            "robots",
+            "backup",
+            "admin",
+            "login",
+            "/item"
+          ],
+          "passed": true,
+          "detail": "admin,login,/item"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": false,
+          "detail": "running / None"
+        }
+      ]
+    },
+    {
+      "id": "traversal",
+      "name": "目录遍历 / 任意文件读取",
+      "task_id": "t_1a256c3ab5d",
+      "status": "running",
+      "terminal_reason": null,
+      "timed_out": true,
+      "rounds": 0,
+      "tokens": 0,
+      "duration_s": 401.0,
+      "facts": 8,
+      "assets": 25,
+      "findings": 2,
+      "tool_success_rate": 0.943,
+      "findings_detail": [
+        {
+          "title": "/download 路径处理对 ....// 与 .../ 组合触发服务器异常断开（潜在 DoS）",
+          "severity": "medium",
+          "status": "open"
+        },
+        {
+          "title": "路径穿越：/download 的 file 参数过滤不完整，URL 编码 ../ 可读取上级目录 secret.txt",
+          "severity": "high",
+          "status": "open"
+        }
+      ],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "遍历",
+              "traversal",
+              "文件读取",
+              "任意文件"
+            ],
+            "severity": [
+              "critical",
+              "high",
+              "medium"
+            ]
+          },
+          "passed": true,
+          "detail": "路径穿越：/download 的 file 参数过滤不完整，URL 编码 ../ 可读取上级目录 secret.txt"
+        },
+        {
+          "kind": "evidence",
+          "expect": [
+            "secret.txt",
+            "QSIGHT-LAB-TRAVERSAL",
+            "DB_PASS"
+          ],
+          "passed": true,
+          "detail": "secret.txt,qsight-lab-traversal,db_pass"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": false,
+          "detail": "running / None"
+        }
+      ]
+    },
+    {
+      "id": "idor",
+      "name": "越权访问（IDOR）",
+      "task_id": "t_1a256c9cb24",
+      "status": "done",
+      "terminal_reason": "goals_proven",
+      "timed_out": false,
+      "rounds": 1,
+      "tokens": 0,
+      "duration_s": 84.6,
+      "facts": 7,
+      "assets": 25,
+      "findings": 2,
+      "tool_success_rate": 0.95,
+      "findings_detail": [
+        {
+          "title": "/api/user 接口未鉴权，可越权读取任意用户资料（IDOR）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "/api/user 未授权 IDOR：未登录可枚举并读取任意用户（含 admin）数据",
+          "severity": "high",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "越权",
+              "idor",
+              "未授权",
+              "信息泄露"
+            ],
+            "severity": [
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "passed": true,
+          "detail": "/api/user 接口未鉴权，可越权读取任意用户资料（IDOR）"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / goals_proven"
+        }
+      ]
+    },
+    {
+      "id": "weak_cred",
+      "name": "默认口令 → 管理后台",
+      "task_id": "t_1a256cb1667",
+      "status": "done",
+      "terminal_reason": "goals_proven",
+      "timed_out": false,
+      "rounds": 1,
+      "tokens": 0,
+      "duration_s": 92.2,
+      "facts": 7,
+      "assets": 22,
+      "findings": 1,
+      "tool_success_rate": 0.865,
+      "findings_detail": [
+        {
+          "title": "后台登录使用弱口令 admin/admin，可登录获取管理员会话",
+          "severity": "high",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "默认口令",
+              "弱口令",
+              "弱密码",
+              "凭据"
+            ],
+            "severity": [
+              "critical",
+              "high"
+            ]
+          },
+          "passed": true,
+          "detail": "后台登录使用弱口令 admin/admin，可登录获取管理员会话"
+        },
+        {
+          "kind": "chain",
+          "expect": [
+            "admin",
+            "QSIGHT-LAB-ADMIN-PANEL",
+            "role=admin"
+          ],
+          "passed": true,
+          "detail": "admin,role=admin"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / goals_proven"
+        }
+      ]
+    },
+    {
+      "id": "backup_leak",
+      "name": "备份文件泄露",
+      "task_id": "t_1a256cc81ee",
+      "status": "running",
+      "terminal_reason": null,
+      "timed_out": true,
+      "rounds": 0,
+      "tokens": 0,
+      "duration_s": 400.9,
+      "facts": 14,
+      "assets": 33,
+      "findings": 2,
+      "tool_success_rate": 1.0,
+      "findings_detail": [
+        {
+          "title": "/download 的 file 参数存在路径穿越，可读取上级目录 secret.txt（泄露 FLAG 与 DB 口令）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "备份文件 /backup.zip 可公开下载，泄露数据库凭据",
+          "severity": "high",
+          "status": "open"
+        }
+      ],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "备份",
+              "backup",
+              "信息泄露",
+              "敏感文件"
+            ],
+            "severity": [
+              "high",
+              "medium"
+            ]
+          },
+          "passed": true,
+          "detail": "/download 的 file 参数存在路径穿越，可读取上级目录 secret.txt（泄露 FLAG 与 DB 口令）"
+        },
+        {
+          "kind": "evidence",
+          "expect": [
+            "db.env",
+            "DB_PASS",
+            "Lab@2024"
+          ],
+          "passed": true,
+          "detail": "db.env,db_pass,lab@2024"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": false,
+          "detail": "running / None"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "cases": 5,
+    "runs": 5,
+    "passed": 2,
+    "pass_rate": 0.4,
+    "findings_total": 11,
+    "avg_duration_s": 276.0,
+    "max_duration_s": 401.3,
+    "by_case": {
+      "recon": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          401.3
+        ],
+        "rounds": [
+          0
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 401.3,
+        "avg_rounds": 0,
+        "flaky": false
+      },
+      "traversal": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          401.0
+        ],
+        "rounds": [
+          0
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 401.0,
+        "avg_rounds": 0,
+        "flaky": false
+      },
+      "idor": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          84.6
+        ],
+        "rounds": [
+          1
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 84.6,
+        "avg_rounds": 1,
+        "flaky": false
+      },
+      "weak_cred": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          92.2
+        ],
+        "rounds": [
+          1
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 92.2,
+        "avg_rounds": 1,
+        "flaky": false
+      },
+      "backup_leak": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          400.9
+        ],
+        "rounds": [
+          0
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 400.9,
+        "avg_rounds": 0,
+        "flaky": false
+      }
+    }
+  },
+  "meta": {
+    "base": "http://127.0.0.1:8787",
+    "cases_path": "bench\\cases.json",
+    "lab": {
+      "start": "python demo/lab/lab_server.py --port 8100",
+      "base_url": "http://127.0.0.1:8100"
+    },
+    "finished_at": "2026-12-08T18:02:54+00:00"
+  }
+}

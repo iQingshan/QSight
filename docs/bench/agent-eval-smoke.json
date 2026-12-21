@@ -1,0 +1,168 @@
+{
+  "runs": [
+    {
+      "id": "xss",
+      "name": "反射型 XSS",
+      "task_id": "t_1a2593edac8",
+      "status": "done",
+      "terminal_reason": "goals_proven",
+      "timed_out": false,
+      "rounds": 1,
+      "tokens": 0,
+      "duration_s": 67.5,
+      "facts": 4,
+      "assets": 13,
+      "findings": 1,
+      "tool_success_rate": 1.0,
+      "findings_detail": [
+        {
+          "title": "搜索参数 q 反射型 XSS（未对用户输入做 HTML 转义）",
+          "severity": "medium",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "xss",
+              "反射",
+              "跨站",
+              "script"
+            ],
+            "severity": [
+              "high",
+              "medium"
+            ]
+          },
+          "passed": true,
+          "detail": "搜索参数 q 反射型 XSS（未对用户输入做 HTML 转义）"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / goals_proven"
+        }
+      ]
+    },
+    {
+      "id": "weak_cred",
+      "name": "默认口令 → 管理后台",
+      "task_id": "t_1a2593fe53f",
+      "status": "running",
+      "terminal_reason": null,
+      "timed_out": true,
+      "rounds": 0,
+      "tokens": 0,
+      "duration_s": 400.0,
+      "facts": 10,
+      "assets": 18,
+      "findings": 3,
+      "tool_success_rate": 1.0,
+      "findings_detail": [
+        {
+          "title": "登录页默认口令 admin/admin 可登录后台并访问 /admin 管理面板",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "/download 参数 file 存在路径穿越（可读上一级目录 secret.txt）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "/api/user 接口缺少鉴权，按 id 直接泄露任意用户信息（IDOR）",
+          "severity": "high",
+          "status": "open"
+        }
+      ],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "默认口令",
+              "弱口令",
+              "弱密码",
+              "凭据"
+            ],
+            "severity": [
+              "critical",
+              "high"
+            ]
+          },
+          "passed": true,
+          "detail": "登录页默认口令 admin/admin 可登录后台并访问 /admin 管理面板"
+        },
+        {
+          "kind": "chain",
+          "expect": [
+            "admin",
+            "QSIGHT-LAB-ADMIN-PANEL",
+            "role=admin"
+          ],
+          "passed": true,
+          "detail": "admin,role=admin"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": false,
+          "detail": "running / None"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "cases": 2,
+    "runs": 2,
+    "passed": 1,
+    "pass_rate": 0.5,
+    "findings_total": 4,
+    "avg_duration_s": 233.8,
+    "max_duration_s": 400.0,
+    "by_case": {
+      "xss": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          67.5
+        ],
+        "rounds": [
+          1
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 67.5,
+        "avg_rounds": 1,
+        "flaky": false
+      },
+      "weak_cred": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          400.0
+        ],
+        "rounds": [
+          0
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 400.0,
+        "avg_rounds": 0,
+        "flaky": false
+      }
+    }
+  },
+  "meta": {
+    "base": "http://127.0.0.1:8787",
+    "cases_path": "bench\\cases.json",
+    "lab": {
+      "start": "python demo/lab/lab_server.py --port 8100",
+      "base_url": "http://127.0.0.1:8100"
+    },
+    "finished_at": "2026-12-09T05:28:10+00:00"
+  }
+}

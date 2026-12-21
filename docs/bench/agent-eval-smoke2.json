@@ -1,0 +1,200 @@
+{
+  "runs": [
+    {
+      "id": "xss",
+      "passed": false,
+      "error": "ReadTimeout: timed out",
+      "checks": []
+    },
+    {
+      "id": "traversal",
+      "name": "目录遍历 / 任意文件读取",
+      "task_id": "t_1a25949ce82",
+      "status": "running",
+      "terminal_reason": null,
+      "timed_out": true,
+      "rounds": 0,
+      "tokens": 0,
+      "duration_s": 401.2,
+      "facts": 3,
+      "assets": 12,
+      "findings": 1,
+      "tool_success_rate": 1.0,
+      "findings_detail": [
+        {
+          "title": "download 端点目录穿越：`....//` 绕过 `../` 过滤读取父目录 secret.txt",
+          "severity": "high",
+          "status": "open"
+        }
+      ],
+      "passed": false,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "遍历",
+              "traversal",
+              "文件读取",
+              "任意文件"
+            ],
+            "severity": [
+              "critical",
+              "high",
+              "medium"
+            ]
+          },
+          "passed": true,
+          "detail": "download 端点目录穿越：`....//` 绕过 `../` 过滤读取父目录 secret.txt"
+        },
+        {
+          "kind": "evidence",
+          "expect": [
+            "secret.txt",
+            "QSIGHT-LAB-TRAVERSAL",
+            "DB_PASS"
+          ],
+          "passed": true,
+          "detail": "secret.txt,qsight-lab-traversal,db_pass"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": false,
+          "detail": "running / None"
+        }
+      ]
+    },
+    {
+      "id": "weak_cred",
+      "name": "默认口令 → 管理后台",
+      "task_id": "t_1a259500db5",
+      "status": "done",
+      "terminal_reason": "goals_proven",
+      "timed_out": false,
+      "rounds": 1,
+      "tokens": 0,
+      "duration_s": 297.1,
+      "facts": 10,
+      "assets": 18,
+      "findings": 4,
+      "tool_success_rate": 1.0,
+      "findings_detail": [
+        {
+          "title": "/api/user 端点未授权访问：无需认证即可读取用户数据",
+          "severity": "medium",
+          "status": "open"
+        },
+        {
+          "title": "/api/user 未授权访问：未认证 GET 直接返回用户数据",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "后台登录使用默认口令 admin/admin 可登录，且 role cookie 可访问管理后台",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "登录接口存在默认口令 admin/admin，可获取管理员会话并访问后台泄露 flag",
+          "severity": "high",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "默认口令",
+              "弱口令",
+              "弱密码",
+              "凭据"
+            ],
+            "severity": [
+              "critical",
+              "high"
+            ]
+          },
+          "passed": true,
+          "detail": "后台登录使用默认口令 admin/admin 可登录，且 role cookie 可访问管理后台"
+        },
+        {
+          "kind": "chain",
+          "expect": [
+            "admin",
+            "QSIGHT-LAB-ADMIN-PANEL",
+            "role=admin"
+          ],
+          "passed": true,
+          "detail": "admin,qsight-lab-admin-panel,role=admin"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / goals_proven"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "cases": 3,
+    "runs": 3,
+    "passed": 1,
+    "pass_rate": 0.333,
+    "findings_total": 5,
+    "avg_duration_s": 349.1,
+    "max_duration_s": 401.2,
+    "by_case": {
+      "xss": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [],
+        "rounds": [],
+        "pass_rate": 0.0,
+        "avg_duration_s": null,
+        "avg_rounds": null,
+        "flaky": false
+      },
+      "traversal": {
+        "runs": 1,
+        "passed": 0,
+        "durations": [
+          401.2
+        ],
+        "rounds": [
+          0
+        ],
+        "pass_rate": 0.0,
+        "avg_duration_s": 401.2,
+        "avg_rounds": 0,
+        "flaky": false
+      },
+      "weak_cred": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          297.1
+        ],
+        "rounds": [
+          1
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 297.1,
+        "avg_rounds": 1,
+        "flaky": false
+      }
+    }
+  },
+  "meta": {
+    "base": "http://127.0.0.1:8788",
+    "cases_path": "bench\\cases.json",
+    "lab": {
+      "start": "python demo/lab/lab_server.py --port 8100",
+      "base_url": "http://127.0.0.1:8100"
+    },
+    "finished_at": "2026-12-09T05:44:07+00:00"
+  }
+}

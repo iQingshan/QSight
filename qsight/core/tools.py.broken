@@ -1,0 +1,2821 @@
+"""工具层：把双x?+ 真实执x?能力暴露x?LLMx?
+安全约束（x?x?docs/12）：
+  * x?有出x?HTTP 必须x?``ScopePolicy`` 校验（含重定向x?x跳校验）；
+  * Bash 先过 ``guard.inspect_command``，deny 直接拒绝，ask 走人工x?批；
+  * 子进程环境经 ``sanitize_env`` 清洗，代理指向任务级 egress 代理x?  * 外部内x?x?律经 ``fence`` 包x?后再进模型上下文x?"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import httpx
+from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.config import get_config
+from langgraph.types import interrupt
+from pydantic import BaseModel, Field
+
+from qsight.core import blackboard as _bb
+from qsight.core import ledger, toolkit
+from qsight.core.terminal import ScopeViolation
+from qsight.security.fence import fence
+from qsight.core.scan import scan_param
+from qsight.core.surface import host_of as _host_of
+from qsight.core.surface import surface as _surface
+from qsight.core.surface import surface_text as _surface_text
+from qsight.core.surface import surface_tips as _surface_tips
+from qsight.security.guard import inspect_command, sanitize_env
+from qsight.security.policy import ScopePolicy
+from qsight.core import state_keys as _sk
+from qsight.core.tool_schemas import (AddIntentArgs, ApprovalArgs, BashArgs, BrowseArgs, CompanyScopeArgs, ConstraintsArgs, CredentialArgs, DiscardFindingArgs, DiscoverArgs, ExpandDigestArgs, ExploitSearchArgs, GoalMetArgs, GraphOverviewArgs, GraphqlArgs, HarvestArgs, HttpRequestArgs, HttpScanArgs, InsertAssetsArgs, IntelArgs, InvalidateFactArgs, KillWorkArgs, ListAssetsArgs, ListCompaniesArgs, ListFactsArgs, ListFindingsArgs, ListGoalsArgs, ListUntestedArgs, NodeDetailArgs, OastCheckArgs, OastNewArgs, PermTreeArgs, ProbeFormatArgs, ProbeManyArgs, ProveGoalArgs, ReadFileArgs, RecordExperienceArgs, RecordFactArgs, ReportFindingArgs, SearchExperienceArgs, SearchTracesArgs, SetGoalsArgs, SkillArgs, SkillListArgs, SqlmapArgs, SteerWorkArgs, SubmitFlagArgs, TaskScopeArgs, TcpProbeArgs, TrafficGetArgs, TrafficSearchArgs, VerifyFindingArgs, WorkerOutputArgs, WorkerTraceArgs, WriteFileArgs, WsProbeArgs)  # noqa: F401
+
+_TLS_MARKS = ("CERTIFICATE_VERIFY_FAILED", "certificate verify failed",
+              "SSLCertVerificationError", "self-signed certificate",
+              "certificate has expired", "hostname mismatch")
+
+
+def _memo(ctx: Any, name: str) -> dict:
+    """任务xx已试过什xx记忆（跨意图x??，只放x?知x?x不放身份）x?
+    `ctx.extra` 的键x?`derive()` 时x?清空，x?数类状x?x一归零，节流与熔断就永远触发不x?    （实测代价：同一登录页x?x?393 次）。必须是模块级函数：http_request 内的嵌x? def
+    在函数体后x?才绑定名字，之前调用x?UnboundLocalErrorx?    """
+    return ctx.extra.setdefault("task_memo", {}).setdefault(name, {})
+
+
+def _host_of(url: str) -> str:
+    """x?host:port（纯字x?串x?理，避免 httpx.URL().netloc 在极x?URL 上返x?bytes）x??""
+    from urllib.parse import urlsplit as _us
+
+    try:
+        sp = _us(str(url))
+        return f"{sp.hostname}:{sp.port}" if sp.port else (sp.hostname or "")[:120]
+    except Exception:
+        return str(url)[:120]
+
+
+def _alt_scheme(url: str, err: str) -> str:
+    """猜错协x?时给出x?换的 URL（http↔https）x??
+    实测：目标是 TLS x?xxx?443）却x?http:// 打，报错五花x?xx
+    （RemoteProtocolError / BadStatusLine / Server disconnected），
+    x?xxx?xx次协x?xxx?就x?x了。错x?xx有驼峰也有空格，统一规范化后匹配x?    """
+    import re as _re
+
+    norm = _re.sub(r"[\s_\-]", "", (err or "").lower())
+    to_http = ("wrongversionnumber", "recordlayer", "unknownprotocol", "eofoccurred",
+               "connectionreset", "packetlengthtoolong", "notanhttp")
+    to_https = ("wrongversionnumber", "remoteprotocolerror", "serverdisconnected",
+                "connectionreset", "badstatusline", "illegalstatusline", "http/0.9",
+                "eofoccurred", "ssl", "tls", "sslerror")
+    if url.startswith("https://") and any(k in norm for k in to_http):
+        return "http://" + url[len("https://"):]
+    if url.startswith("http://") and any(k in norm for k in to_https):
+        return "https://" + url[len("http://"):]
+    return ""
+
+
+_CONN_MARKS = ("connection attempts failed", "connection refused", "connecterror",
+               "connection reset", "timed out", "timeout", "unreachable", "拒绝")
+
+
+def _is_conn_error(msg: str) -> bool:
+    low = (msg or "").lower()
+    return any(m in low for m in _CONN_MARKS)
+
+
+def _is_tls_error(msg: str) -> bool:
+    """证书类错x?xx靶场/内网资产常x?x，值得用不校验证书的x?户x?重试x?次x??""
+    low = (msg or "").lower()
+    return any(m.lower() in low for m in _TLS_MARKS)
+
+
+#: 摘x?里统计的特征词（x?xx出现次数，不做任何判定）
+_DIGEST_WORDS = ("error", "exception", "traceback", "warning", "token", "secret",
+                 "password", "admin", "root", "sql", "syntax", "debug", "flag")
+
+
+def _digest(text: str, resp: Any, *, ms: int = 0) -> dict[str, str]:
+    """把一次响应压xx客x?事实摘x?"x?
+    x?xx述可复核的量（状xx长度/耗时/类型/标x?/结构计数/特征词出现x?数）x?    不给xx这可能是漏洞"之类的判xx—x?x判断留给模型x?
+    返回 ``{"line": x?行摘x? "title": 页面标x?}``x?    """
+    body = text or ""
+    ctype = ""
+    server = ""
+    with contextlib.suppress(Exception):
+        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip()[:40]
+        server = (resp.headers.get("server") or "")[:30]
+    title = ""
+    with contextlib.suppress(Exception):
+        mt = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+        if mt:
+            title = re.sub(r"\s+", " ", mt.group(1)).strip()[:60]
+    size = len(body)
+    bits = [f"HTTP {getattr(resp, 'status_code', 0)}",
+            f"{size}B" if size < 1024 else f"{size / 1024:.1f}KB"]
+    if ms:
+        bits.append(f"{ms}ms")
+    if ctype:
+        bits.append(ctype)
+    if server:
+        bits.append(f"server={server}")
+    if title:
+        bits.append(f"title={title}")
+    # 结构计数：SPA 站点的可交互x?xx有表xx输入x?= 值得看参数）
+    if "<" in body:
+        n_link = len(re.findall(r'<a\s[^>]*href=', body, re.I))
+        n_form = len(re.findall(r"<form\b", body, re.I))
+        n_script = len(re.findall(r"<script\b", body, re.I))
+        n_input = len(re.findall(r"<input\b", body, re.I))
+        if n_link or n_form or n_script or n_input:
+            bits.append(f"链接{n_link}/表单{n_form}/脚本{n_script}/输入{n_input}")
+    # JSON 响应：给顶层x?xx（比贴x?文便宜得多）
+    if body[:1] in "{[":
+        with contextlib.suppress(Exception):
+            obj = json.loads(body[:200_000])
+            if isinstance(obj, dict):
+                bits.append("jsonx?" + ",".join(list(obj)[:8]))
+            elif isinstance(obj, list):
+                bits.append(f"json数组[{len(obj)}]")
+    low = body.lower()
+    hits = []
+    for w in _DIGEST_WORDS:
+        c = low.count(w)
+        if c:
+            hits.append(f"{w}({c})")
+    if hits:
+        bits.append("特征x?" + " ".join(hits[:8]))
+    return {"line": " · ".join(bits), "title": title}
+
+
+@dataclass(slots=True)
+class ToolContext:
+    store: Any
+    task_id: str
+    policy: ScopePolicy
+    intent_id: int = 0
+    worker: str = ""
+    wake: Any = None
+    workdir: Path | None = None
+    egress_url: str | None = None
+    max_steps: int = 20
+    tool_timeout_s: int = 120
+    tool_output_kb: int = 64
+    bash_enabled: bool = True
+    bash_requires_approval: bool = True
+    sandbox: Any = None
+    settings: Any = None
+    sandbox_memory_mb: int = 2048
+    sandbox_pids: int = 256
+    sandbox_network: str = "egress"
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    #: 任务级共x?HTTP 连接池（省掉每x?新建 TLS/TCP 的开x?x?00~300ms/请求x?    http_client: Any = None
+    #: x?xx run 的临时缓冲（emitted / writes），不进入持久化
+    extra: dict[str, Any] = field(default_factory=dict)
+    #: P1-1 MCP：已配置服务器与它们的工具缓存（x?runner 在构建任务时注入x?    mcp_servers: list[dict] = field(default_factory=list)
+    mcp_tool_cache: dict[str, list[dict]] = field(default_factory=dict)
+
+    def woken(self, reason: str) -> None:
+        if self.wake is not None:
+            self.wake.wake(reason)
+
+    #: derive() x?*必须**沿用的键：跨意图共享的资源与主机级x?知x??    #: 其余x?xxcookies/writes/intent_steps…）都是**每意图x?x?*的，共享会x?
+    #: "A 意图登录后的 Cookie 流进 B 意图"，越权证x?xxx?xx的x??    #: `task_memo` x?xxx?例x?：只x?*认知**（x?点打了几次x?x同主机 404 几x?x?    #: 某x?名上次的响应摘x?），绝不放身份x?x不共享它的代价实测极大—x?xx?数随意图归零x?    #: 于是 b-02 把同x?x?xx录页打了 393 次，熔断逻辑形同虚x?x?    _SHARED_KEYS = frozenset({"ledger", "limiter", "tls_notes", "proto_notes", "task_memo"})
+
+    def derive(self, *, intent_id: int | None = None, worker: str | None = None) -> "ToolContext":
+        """派生x?x?*每意图独x?*的执行上下文（A1 x??）x??
+        任务图用 `Send` 扇出，同x?任务的x?x?xx图是并发跑的。原来的实现让所x?worker
+        共用x?x?ToolContext 并直接改 `ctx.intent_id` / `ctx.extra["writes"]`，x?致：
+        归因错乱（工具调用x?到别人的意图上）、会话串味（Cookie 跨意图泄漏）、x?数互清x??
+        这里给每x?xx图一份独立实例：标量与共x?xx源沿x?xxx?xx状x?x全新x??        """
+        led = self.extra.get("ledger")
+        lim = self.extra.get("limiter")
+        self.extra.setdefault("task_memo", {})
+        shared = {k: v for k, v in self.extra.items() if k in self._SHARED_KEYS}
+        shared["task_memo"] = self.extra["task_memo"]
+        ctx = ToolContext(
+            store=self.store, task_id=self.task_id, policy=self.policy,
+            intent_id=int(self.intent_id if intent_id is None else intent_id),
+            worker=self.worker if worker is None else worker,
+            wake=self.wake, workdir=self.workdir, egress_url=self.egress_url,
+            max_steps=self.max_steps, tool_timeout_s=self.tool_timeout_s,
+            tool_output_kb=self.tool_output_kb, bash_enabled=self.bash_enabled,
+            bash_requires_approval=self.bash_requires_approval, sandbox=self.sandbox,
+            settings=self.settings, sandbox_memory_mb=self.sandbox_memory_mb,
+            sandbox_pids=self.sandbox_pids, sandbox_network=self.sandbox_network,
+            http_client=self.http_client, extra=shared,
+            mcp_servers=self.mcp_servers, mcp_tool_cache=self.mcp_tool_cache,
+        )
+        if led is not None:
+            ctx.extra["ledger"] = led
+        if lim is not None:
+            ctx.extra["limiter"] = lim
+        return ctx
+
+    def client(self, *, timeout_s: float = 30.0) -> Any:
+        """取任务级共享 AsyncClient（懒创建，x?用连接）x?""
+        if self.http_client is None:
+            self.http_client = httpx.AsyncClient(
+                timeout=timeout_s, verify=True, trust_env=False,
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=8))
+        return self.http_client
+
+    def insecure_client(self, *, timeout_s: float = 30.0) -> Any:
+        """不校验证书的客户x?xx靶场/内网资产x?xxx??，证书错x?xx该x?探测失败x?""
+        if self.extra.get("_insecure_client") is None:
+            self.extra["_insecure_client"] = httpx.AsyncClient(
+                timeout=timeout_s, verify=False, trust_env=False,
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=4))
+        return self.extra["_insecure_client"]
+
+    async def close_client(self) -> None:
+        for key in (None, "_insecure_client"):
+            cli = self.http_client if key is None else self.extra.get(key)
+            if cli is not None:
+                with contextlib.suppress(Exception):
+                    await cli.aclose()
+        self.http_client = None
+        self.extra.pop("_insecure_client", None)
+
+    def thread_id(self) -> str:
+        cfg = get_config()
+        return str(cfg.get("configurable", {}).get("thread_id", ""))
+
+
+# --------------------------------------------------------------------------- #
+# schemas
+# --------------------------------------------------------------------------- #
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# --------------------------------------------------------------------------- #
+def _tool(name: str, desc: str, schema: type[BaseModel], fn: Callable[..., Any], *,
+          read_only: bool) -> BaseTool:
+    t = StructuredTool.from_function(coroutine=fn, name=name, description=desc, args_schema=schema)
+    t.metadata = {**(t.metadata or {}), "read_only": read_only}
+    return t
+
+
+from qsight.core import conclusions as _concl
+
+
+def _fmt(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, indent=1, default=str)
+
+
+def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worker") -> list[BaseTool]:
+    """给每x?xx具x?x?xx计量 + 通道健康xx：统x?在这里包，x? 50+ x?xx具零侵入x?""
+    out: list[BaseTool] = []
+    for tool in tools:
+        orig = getattr(tool, "coroutine", None)
+        if orig is None:                     # 同x?工具（少见）不x?x?            out.append(tool)
+            continue
+
+        async def _run(_orig=orig, _name=tool.name, **kw: Any) -> Any:
+            from qsight.core import hints as _hint
+
+            started = time.monotonic()
+            ctx.extra["_tool_started"] = started      # x?toolkit._done x?xx ms（docs/159x?            _blk = _hint.pre_check(ctx, _name, kw)
+            if _blk is not None:            # x?xxx?xx / 变体熔断：不执x?，直接给事实（docs/114x?                # 拦截也x?x?xx（docs/158）：记到 `pre_block:<闸门x?`，否x?540 条全x?xxx?x??xx??                _t = str(_blk)
+                _i, _j = _t.find("["), _t.find("]")
+                _tag = _t[_i + 1:_j][:24] if 0 <= _i < _j else ""
+                await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, _name, True, 0,
+                                                f"pre_block:{_tag}" if _tag else "pre_block")
+                return _blk
+            result = await _orig(**kw)
+            text = result if isinstance(result, str) else str(result)
+            # JSON 输出不挂散文：scan 系工具返回的就是x?xx析的结构，插x?句话就解析失x?            _structured = text.lstrip()[:1] in ("{", "[")
+            with contextlib.suppress(Exception):
+                _n = _hint.note_call(ctx, _name, kw, text, int((time.monotonic() - started) * 1000))
+                if _n and isinstance(result, str) and not _structured:
+                    result = _n + result
+            with contextlib.suppress(Exception):
+                _final = result if isinstance(result, str) else str(result)
+                await ctx.store.record_tool_io(
+                    task_id=ctx.task_id, tool=_name, out_chars=len(_final),
+                    intent_id=ctx.intent_id, role=role,
+                    ms=int((time.monotonic() - started) * 1000),
+                    out_lines=_final.count("\n") + 1,
+                    spill=1 if ("已落x? in _final or "全文 " in _final) else 0)
+            return result
+
+        _run.__name__ = tool.name
+        wrapped = StructuredTool.from_function(
+            coroutine=_run, name=tool.name, description=tool.description,
+            args_schema=getattr(tool, "args_schema", None))
+        wrapped.metadata = dict(getattr(tool, "metadata", None) or {})
+        out.append(wrapped)
+    return out
+
+
+#: 超过这个大小的工具输出会溢出到工作区文件（只回摘x?+ x?xxx?SPILL_THRESHOLD = 20_000
+
+
+def _spill_output(ctx: "ToolContext", text: str, tag: str) -> tuple[str, str] | None:
+    """大会话落盘：返回 (绝x?x?xx, 摘x?文本)；不x?要落盘时返回 Nonex?
+    x?xx会丢信息（响应里x?flag、SQL 报错、凭x?xx，全量x?上下文又让每步变慢变贵x??    折中：x?文进文件、上下文x?xx摘x?，需要细节时模型x?`read_file` 精确读取x?    """
+    if not text or len(text) <= SPILL_THRESHOLD or ctx.workdir is None:
+        return None
+    try:
+        spill = Path(ctx.workdir) / "spill"
+        spill.mkdir(parents=True, exist_ok=True)
+        path = spill / f"{tag}-{int(time.time() * 1000)}.txt"
+        path.write_text(text, encoding="utf-8", errors="replace")
+        return str(path), text[:2000]
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# planner 工具
+# --------------------------------------------------------------------------- #
+def build_planner_tools(ctx: ToolContext) -> list[BaseTool]:
+    async def graph_overview(include_coverage: bool = True) -> str:
+        ov = await ctx.store.overview(ctx.task_id)
+        if not include_coverage:
+            ov.coverage = {}
+        return ov.render()
+
+    async def add_intent(summary: str = "", asset_ids: list[int] | None = None,
+                         parents: list[int] | None = None, goal_id: int = 0,
+                         parent_intent: int = 0,
+                         depends_on: list[int] | None = None) -> str:
+        # 计划期去重：同一句话重x?派单x?xx留一条（防x?无事实时原地打转x?        for n in await ctx.store.list_nodes(ctx.task_id, kind="intent", limit=200):
+            if n["summary"].strip() == summary.strip():
+                return f"意图已存x?#{n['id']}（不要重复派单，请换方向或收尾）"
+        async with ctx.write_lock:
+            iid = await ctx.store.add_intent(
+                ctx.task_id, summary, asset_ids or [], parents or [],
+                parent_intent=int(parent_intent or 0),
+                depends_on=list(depends_on or []), goal_id=int(goal_id or 0))
+        # x?xx派单缓冲：commit x??更新 todolist，引擎据此启x?worker
+        ctx.extra.setdefault("emitted", []).append(
+            {"id": iid, "summary": summary, "asset_ids": asset_ids or []}
+        )
+        ctx.woken("intent_added")
+        return f"已登记意x?#{iid}：{summary}"
+
+    async def list_facts(limit: int = 20) -> str:
+        ov = await ctx.store.overview(ctx.task_id, limit=limit)
+        return "\n".join(f"#{f.id} {f.summary}" for f in ov.recent_facts) or "（无事实x?
+
+    async def prove_goal(goal_id: int, evidence: str = "") -> str:
+        """标x?x?xx达成x?*要求证据能落x?*：x?么提到本任务的真实报xx资产x?        要么引用x?xx务的事实/发现/提交记录—x?x纯口头xx我证明了"不算（docs/81 B6）x??        """
+        ev = (evidence or "").strip()
+        if len(ev) < 8:
+            return ("ERROR: prove_goal x?要可核查的证x?xx至少写清：哪条事xxx??请求/"
+                    "x?xx提交记录证明了它）x??
+                    + " x?xx list_facts / list_findings / traffic_search 找到要引用的东西x?)
+        ok, why = await _evidence_supported(ev)
+        if not ok:
+            return (f"ERROR: 证据没有落到x?xx务的任何记录上（{why}）x?x\n"
+                    "x?xx用的东西：事x?idx?12）x?x发x?id、流x?id、提交x?录x?x或 URL。\n"
+                    "如果x?xx已经有x?录但没引x?xx请把 id/URL 写进 evidence 再试x?)
+        async with ctx.write_lock:
+            await ctx.store.prove_goal(goal_id, ev)
+        ctx.woken("goal_proven")
+        return f"x?xx #{goal_id} 已标记达成（证据已核对：{why}x?
+
+    async def _evidence_supported(ev: str) -> tuple[bool, str]:
+        """证据里是否引用了x?xx务真实存在的记录。返x?(x?xx通过, 说明)x?""
+        import re as _re
+
+        # xx显式引用：事xx发现/流量 id、flag、提交x?x?        ids = [int(x) for x in _re.findall(r"#(\d{1,7})", ev)]
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            rows = await ctx.store._fetchall(
+                f"SELECT COUNT(*) c FROM exploration_nodes WHERE task_id=? AND id IN ({marks})",
+                (ctx.task_id, *ids))
+            if int((rows[0]["c"] if rows else 0) or 0) > 0:
+                return True, f"引用了本任务节点 {ids[:3]}"
+        # xx提到真实请求过的 URL
+        urls = _re.findall(r"https?://[^\s'\"<>)\]]+", ev)
+        for u in urls[:3]:
+            row = await ctx.store._fetchone(
+                "SELECT 1 AS x FROM exchanges WHERE task_id=? AND url LIKE ? LIMIT 1",
+                (ctx.task_id, u.split("?", 1)[0] + "%"))
+            if row:
+                return True, f"引用了真实x?x?{u[:60]}"
+        # xx提到已提交的 flag / 已确认发x?        if _re.search(r"flag\{|提交成功|score|已x?x?, ev, _re.I):
+            row = await ctx.store._fetchone(
+                "SELECT COUNT(*) c FROM findings WHERE task_id=?", (ctx.task_id,))
+            sub = await ctx.store._fetchone(
+                "SELECT 1 AS x FROM activity WHERE task_id=? AND title LIKE '%提交%' LIMIT 1",
+                (ctx.task_id,))
+            if int((row["c"] if row else 0) or 0) > 0 or sub:
+                return True, "引用已确认发xx提交记录"
+        # xx否定性结论（"已x?xxx?xxx?0 命中"）也x?xx法证x?xx
+        #    通用场景里目标是"审x?xxx??无漏xx，证x?xx然不x?id x?URLx?        #    判据：本任务x?xx跑过工具（x?观可核），且证据里明x?xx了x?盖范围或结x?x?        if _re.search(r"x?xx现|x?xx中|x??:漏洞|风险|结果|异常)|均已|已x?盖|已扫|0 个|0 处|"
+                      r"全部|均无|not found|no finding", ev, _re.I):
+            n = await ctx.store._fetchone(
+                "SELECT COUNT(*) c FROM tool_runs WHERE task_id=?", (ctx.task_id,))
+            if int((n["c"] if n else 0) or 0) >= 3:
+                return True, "否定性结x?+ x?xx务已有工具执行x?x?
+        # xx引用了本任务产出的资x?        for tok in _re.findall(r"[\w.:/-]{6,}", ev)[:6]:
+            row = await ctx.store._fetchone(
+                "SELECT 1 AS x FROM task_assets ta JOIN assets a ON a.id=ta.asset_id"
+                " WHERE ta.task_id=? AND a.value LIKE ? LIMIT 1",
+                (ctx.task_id, f"%{tok[:40]}%"))
+            if row:
+                return True, f"引用了资x?{tok[:40]}"
+        return False, "没有 id / URL / flag / 资产引用"
+
+    async def list_assets(limit: int = 50) -> str:
+        assets = await ctx.store.list_assets(ctx.task_id, limit=limit)
+        return _fmt([{k: a[k] for k in ("id", "type", "value", "url", "port")} for a in assets])
+
+    async def search_experience(query: str = "", limit: int = 5) -> str:
+        from qsight.rag import search as rag_search
+        hits = await rag_search(ctx.store, query, k=limit)
+        if not hits:
+            return "（经验库无命x?xx"
+        # 曝光埋点：后面用来算"x??索出来的经验有x?少真的x?采纳xx（只影响排序x?        with contextlib.suppress(Exception):
+            await ctx.store.record_exposures(
+                knowledge_ids=[int(h["id"]) for h in hits if h.get("id")],
+                task_id=ctx.task_id, intent_id=ctx.intent_id, query=query)
+        return "\n\n".join(
+            f"[#{h.get('id')} {h['kind']}] {h['title']}\n{h['body'][:800]}" for h in hits)
+
+    async def list_findings(limit: int = 20) -> str:
+        rows = await ctx.store.list_findings(ctx.task_id, limit=limit)
+        return _fmt([{k: r[k] for k in ("id", "title", "severity", "status")} for r in rows]) if rows else "（暂无漏洞）"
+
+    async def list_goals() -> str:
+        rows = await ctx.store.list_nodes(ctx.task_id, kind="goal", limit=50)
+        return "\n".join(f"- #{r['id']} [{r['state']}] {r['summary']}" for r in rows) or "（无x?xxx?
+
+    async def node_detail(node_id: int = 0) -> str:
+        try:
+            n = await ctx.store.get_node(node_id)
+        except Exception as e:
+            return f"ERROR: {e}"
+        return _fmt({k: n[k] for k in ("id", "kind", "state", "summary", "detail", "payload")})
+
+    async def get_worker_trace(intent_id: int = 0, limit: int = 50) -> str:
+        rows = await ctx.store.activity_by_intent(ctx.task_id, intent_id, limit=limit)
+        if not rows:
+            return "（无该意图的步x?x?
+        return "\n".join(f"[{r['seq']}] {r['title']}\n{(r['body'] or '')[:600]}" for r in rows)
+
+    async def list_worker_traces() -> str:
+        rows = await ctx.store.intent_trace_summary(ctx.task_id)
+        return "\n".join(f"- intent #{r['intent_id']}：{r['steps']} 步（{r['last_at']}x? for r in rows) or "（无x?
+
+    async def list_companies() -> str:
+        rows = await ctx.store.list_companies()
+        return "\n".join(f"- #{r['id']} {r['name']}（scope {r['scope_count']}x? for r in rows) or "（无x?xxx?
+
+    async def add_company_scope(company: str = "", value: str = "", kind: str = "domain") -> str:
+        rec = await ctx.store.upsert_company(company)
+        await ctx.store.add_company_scope(int(rec["id"]), value, kind)
+        return f"已把 {value} 纳入x?xx {rec['name']} 的范x?
+
+    async def add_task_scope(value: str = "", kind: str = "domain") -> str:
+        await ctx.store.add_task_scope(ctx.task_id, value, kind)
+        return f"已把 {value} 纳入x?xx务范x?
+
+    async def list_untested_assets(limit: int = 30) -> str:
+        rows = await ctx.store.untested_assets(ctx.task_id, limit=limit)
+        return "\n".join(f"- #{r['id']} {r['type']}:{r['value']}" for r in rows) or "（范围内资产都已测过x?
+
+    async def goal_met(evidence: str = "") -> str:
+        n = await ctx.store.prove_all_goals(ctx.task_id, evidence or "人工/规划判定完成")
+        return f"已证x?{n} x?xxx?
+
+    async def expand_digest(digest_id: int = 0) -> str:
+        try:
+            n = await ctx.store.get_node(digest_id)
+        except Exception:
+            return "（没有折叠节点）"
+        if n["kind"] != "digest":
+            return f"#{digest_id} 不是折叠节点（kind={n['kind']}x?
+        return n["detail"] or n["summary"]
+
+    async def get_worker_output(intent_id: int = 0) -> str:
+        try:
+            it = await ctx.store.get_intent(intent_id)
+        except Exception:
+            it = None
+        facts = [f for f in (await ctx.store.overview(ctx.task_id)).recent_facts if f.intent_id == intent_id]
+        return _fmt({"intent": it.__dict__ if it else None,
+                     "facts": [f.summary for f in facts]})
+
+    async def kill_work(intent_id: int = 0) -> str:
+        await ctx.store.set_intent_state(intent_id, "blocked", "killed_by_planner")
+        await ctx.store.add_activity(ctx.task_id, intent_id, 0, "planner", "终x?意图",
+                                     "killed_by_planner", kind="intent")
+        return f"已终止意x?#{intent_id}"
+
+    async def steer_work(intent_id: int = 0, message: str = "") -> str:
+        from qsight.core.runtime_hints import add_hint as _add_hint
+
+        _add_hint(ctx.task_id, f"[steer #{intent_id}] {message}")
+        return f"已把纠偏指令排入下一x?xxintent #{intent_id}x?
+
+    async def set_goals(goals: list[str] | None = None) -> str:
+        created = []
+        for g in (goals or [])[:8]:
+            nid = await ctx.store.add_node(ctx.task_id, "goal", str(g)[:200], state="open")
+            created.append(nid)
+        return f"已新x?{len(created)} x?xx标：{created}"
+
+    async def set_constraints(allow: list[str] | None = None, deny: list[str] | None = None) -> str:
+        n = 0
+        for pat in allow or []:
+            await ctx.store.add_constraint(ctx.task_id, "allow", pat)
+            n += 1
+        for pat in deny or []:
+            await ctx.store.add_constraint(ctx.task_id, "deny", pat)
+            n += 1
+        return f"已写x?{n} 条操作约x?
+
+    tools = [
+        _tool("graph_overview", "读取任务态势：目标x?x待领取/运x?x?xx图x?x近期事实与漏洞、x?盖度x?,
+              GraphOverviewArgs, graph_overview, read_only=True),
+        _tool("add_intent", "x?frontier 派一条意图（规划者唯x?产出手x?）x?x无新方向时不x?调用x?,
+              AddIntentArgs, add_intent, read_only=False),
+        _tool("list_facts", "读取已确认事实，判断某方向是否已覆盖x?, ListFactsArgs, list_facts, read_only=True),
+        _tool("prove_goal", "用证x?xx明目标达成；全部x?xx达成后任务收尾x??, ProveGoalArgs, prove_goal,
+              read_only=False),
+        _tool("list_assets", "列出x?xx务已发现的资产，用于给意图x?x锚点x??, ListAssetsArgs, list_assets,
+              read_only=True),
+        _tool("search_experience", "从历史任务经验库里x?索做法与坑（RAG）x??, SearchExperienceArgs,
+              search_experience, read_only=True),
+        _tool("list_findings", "列出x?xx务已x??漏洞（标xx等级/状x?x）x?, ListFindingsArgs, list_findings, read_only=True),
+        _tool("list_goals", "列出x?xx及状态x??, ListGoalsArgs, list_goals, read_only=True),
+        _tool("node_detail", "查看任意节点完整内x?（摘xx证据+payload）x??, NodeDetailArgs, node_detail, read_only=True),
+        _tool("get_worker_trace", "读取某条意图的执行x?骤原文x??, WorkerTraceArgs, get_worker_trace, read_only=True),
+        _tool("list_worker_traces", "列出x?xx务各意图的x?骤数概x?x?, ListCompaniesArgs, list_worker_traces, read_only=True),
+        _tool("list_companies", "列出x?xx及其资产范围条数x?, ListCompaniesArgs, list_companies, read_only=True),
+        _tool("add_company_scope", "把域x?CIDR/关键词纳入某x?xx资产范围x?, CompanyScopeArgs, add_company_scope, read_only=False),
+        _tool("add_task_scope", "把目标纳入本任务测试范围（x?盖度分母）x??, TaskScopeArgs, add_task_scope, read_only=False),
+        _tool("list_untested_assets", "列出范围内尚x??任何意图锚定的资产x??, ListUntestedArgs, list_untested_assets, read_only=True),
+        _tool("goal_met", "宣布任务完成（把x?有目标标记为已证明）x?, GoalMetArgs, goal_met, read_only=False),
+        _tool("expand_digest", "展开折叠节点（cold digest）的内x?x?, ExpandDigestArgs, expand_digest, read_only=True),
+        _tool("get_worker_output", "查看某条意图的最终产出与事实x?, WorkerOutputArgs, get_worker_output, read_only=True),
+        _tool("kill_work", "终x?x?条意图（标x? blocked，不再重派）x?, KillWorkArgs, kill_work, read_only=False),
+        _tool("steer_work", "给某条意xx下一x?xx达纠偏指令x??, SteerWorkArgs, steer_work, read_only=False),
+        _tool("set_goals", "新x?x?终目标（运x?时）x?, SetGoalsArgs, set_goals, read_only=False),
+        _tool("set_constraints", "追加操作约束（allow/deny）x??, ConstraintsArgs, set_constraints, read_only=False),
+    ]
+
+    return _instrument(ctx, tools, role="planner")
+
+
+# --------------------------------------------------------------------------- #
+# worker 工具
+# --------------------------------------------------------------------------- #
+def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
+    output_limit = ctx.tool_output_kb * 1024
+
+    def _limiter():
+        """x?host 的x?求限流器（进程级，x? docs/81 B7）x??
+        限流约束的是"x?xx能承受x?xx，不xx单个任务能发多少"—x??        按任务隔离会x?N x?xx发任务x?同一 host 打出 N 倍x?x率x?        """
+        with contextlib.suppress(Exception):
+            from qsight.core.limiter import process_limiter
+
+            return process_limiter(
+                per_sec=int(getattr(ctx.settings, "req_per_sec", 12) or 12),
+                per_min=int(getattr(ctx.settings, "req_per_min", 240) or 240))
+        return None
+
+    async def _throttle(url_or_host: str) -> None:
+        lim = _limiter()
+        if lim is None:
+            return
+        with contextlib.suppress(Exception):
+            await lim.for_host(_host_of(url_or_host)).acquire()
+
+    async def http_request(method: str = "GET", url: str = "", headers: dict[str, str] | None = None,
+                           body: str = "", timeout_s: int = 30, follow_redirects: bool = True,
+                           urls: list[str] | None = None, credential_id: int = 0,
+                           compare_with: str = "", force: bool = False,
+                           detail: str = "auto", session_id: int = 0) -> str:
+        m = method.upper()
+        if credential_id:
+            cred = await ctx.store.get_credential(int(credential_id))
+            if not cred or cred.get("task_id") != ctx.task_id:
+                return f"ERROR: x?xx #{credential_id} 不存在或不属于本任务（先 list_credentialsx?
+            headers = dict(headers or {})
+            low = {k.lower() for k in headers}
+            if cred.get("cookie") and "cookie" not in low:
+                headers["Cookie"] = str(cred["cookie"])
+            if cred.get("token") and "authorization" not in low:
+                tok = str(cred["token"])
+                headers["Authorization"] = tok if tok.lower().startswith(("bearer", "basic", "token")) \
+                    else f"Bearer {tok}"
+        from qsight.core import sessions as _sess
+        headers, live, sess_err = _sess.apply_to_headers(ctx, int(session_id or 0), headers)
+        if sess_err: return sess_err
+        headers = await _sess.auto_headers(ctx, url, headers, explicit=bool(credential_id))
+        if m not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+            return f"ERROR: 不支持的方法 {m}"
+        # 批量模式：一次调用探测x?x?URL（替代x?x条请求，省步数x?        batch = [u for u in (urls or []) if isinstance(u, str) and u.strip()][:20]
+        if batch and not url:
+            # 并发而不x?xx行：20 x?URL 串x?要十几x?，并发（x?6）x?x常 2 秒内
+            sem = asyncio.Semaphore(6)
+
+            async def _run_batch(one: str) -> str:
+                async with sem:
+                    try:
+                        return await _one(m, one.strip(), headers, body, timeout_s,
+                                          follow_redirects, quiet=True)
+                    except Exception as exc:      # 单条失败不影响整x?                        return f"- {m} {one} -> ERROR {type(exc).__name__}"
+
+            rows = await asyncio.gather(*[_run_batch(u) for u in batch])
+            return "批量结果x?d 条，并发）：\n\n" % len(rows) + "\n\n".join(rows)
+        # A/B 对比：两x??求的x?xx就是判据（布尔盲x?true/false、越xxxx无x?x路xx存在/不存x?xx
+        compare_hint = ""
+        ctx.extra["_next_tip"] = ""          # 每x?请求前重x?xx避免串到下一x?        if compare_with:
+            try:
+                ctx.policy.check_url(compare_with)
+            except ScopeViolation as exc:
+                return f"ERROR: compare_with 越界：{exc}"
+            a = await _one(m, url, headers, body, timeout_s, follow_redirects, quiet=True)
+            b = await _one(m, compare_with, headers, body, timeout_s, follow_redirects, quiet=True)
+            la = await _raw_len(url)
+            lb = await _raw_len(compare_with)
+            same = "相同" if la == lb else ("x?%+d 字节" % (lb - la))
+            ctx.extra["_next_tip"] = "x?xx就是判据；一致x?明x? payload 无效"
+            return (f"A: {url}\n  {a}\nB: {compare_with}\n  {b}\n\n"
+                    f"x?xx：状xx长度 {same}（{la} vs {lb}）x??
+                    "x?xx明显（长度或状x?x不同）就是判据；完全一致x?明这x?payload 无效x?)
+        # 同一请求重x? = 空转。做法是"给x?xx而不xx关门"x?        # 台账（任务级、跨 worker）命x?xx直接复用上x?结果，不出网、不x?tokenx?        # force=True 永远放x?；非幂等方法不进复用x?xx（重放本x?xx能就x??观测的东西）x?        led = _ledger()
+        session = ledger.session_fp(ctx.extra.get("cookies"),
+                                    f"cred:{credential_id}" if credential_id else "")
+        sig = ledger.make_sig(m, url, body, session=session)
+        # 同x?点换值x?数：同一x?xx反x?换参数x??= 换汤不换x?xx实测单x?能刷 140 次）
+        # 注意：这些x?数走 `task_memo`（跨意图x??）x?x挂 `ctx.extra` 顶层时它x?xx
+        # derive() 归零，于x?xxx?xx意图都从 0 x?始，熔断永远触发不了 —x?x那是
+        # "393 次打同一x?xx录页"的直接原因x??        ep_key = url.split("?", 1)[0].split("//", 1)[-1][:160]
+        host_key = _host_of(url)
+        streak = _memo(ctx, "host_streak")
+        streak[host_key] = int(streak.get(host_key, 0)) + 1
+        repeat_notice_batch = ""
+        if len(urls or []) <= 1 and streak[host_key] in {8, 16, 32}:
+            repeat_notice_batch = (
+                f"\n\n[系统事实] x?{host_key} 已经连续发了 {streak[host_key]} 条单条x?求x??
+                "同族探测x?次打完更省x?数：`probe_many`（专用批量，返回x?xxx?xx"
+                "x?http_request x?urls=[...]（并x?6）x??)
+        # force 不是免x?金牌：实测同x? sig x?xx制重x?89 次，结果x?模一样x??        # 同一请求x?x?force 2 次，x?3 次直接拒（x?变化就换参数/x?xx/x?xx）x??        if force:
+            _fc = _memo(ctx, "force_counts")
+            _fc[sig] = int(_fc.get(sig, 0)) + 1
+            if _fc[sig] > 2:
+                await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "http_request",
+                                                False, 0, "deny", "force_loop")
+                return ("[拒绝] 这个请求你已经强制重x?2 次，响应不会因为再发x?次x?x改变x?x\n"
+                        "要新信息就换x?x?xx度：换参数x?x换方xx换路径前x?/换凭x?
+                        "（credential_idxxx?xx话（session_id）；\n"
+                        "想回看历史响xxx?traffic_search / traffic_getx?)
+        if not force and m in ledger.IDEMPOTENT and not compare_with:
+            hit = led.get(sig) or await _ledger_from_db(led, sig)
+            if hit is not None:
+                led.note_saved()
+                await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "http_request",
+                                                True, 0, "allow", "ledger_hit", target=host_key)
+                return (f"[台账命中 #{hit.exchange_id}] 同一请求 {hit.age()} 秒前打过，本次未出网。\n"
+                        f"上x?结果：{hit.summary}\n"
+                        f"要全xxx?traffic_get(exchange_id={hit.exchange_id})x?
+                        f"x?xx要重xxx?force=True；x?比差xxx?compare_with=另一x?URL"
+                        + repeat_notice_batch)
+        ep_counts = _memo(ctx, "ep_counts")
+        ep_counts[ep_key] = int(ep_counts.get(ep_key, 0)) + 1
+        ep_n = ep_counts[ep_key]
+        await _throttle(url)
+        counts = _memo(ctx, "req_counts")
+        counts[sig] = int(counts.get(sig, 0)) + 1
+        remembered = (_memo(ctx, "req_summary")).get(sig, "")
+        # 兜底阈x?x（台账过期/force 后连放）x?*给结x?*，不给拒绝（docs/158，实现在 core/replay.pyx?        if counts[sig] > 3 and not force:
+            from qsight.core import replay as _replay
+
+            await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "http_request", True, 0,
+                                            "allow", "duplicate_replay")
+            return await _replay.replay(ctx.store, led, sig, counts, remembered)
+        repeat_notice = repeat_notice_batch
+        if ep_n in {8, 14, 20}:
+            repeat_notice += (f"\n\n[系统事实] 同一x??点已换过 {ep_n} 次参数x?x，"
+                              "如果响应结构没变，继x?xx值大概率也是白费x?
+                              "改用 http_scan 做确定x?x探测（x?次x?盖x?类注入）x?
+                              "sqlmap_scan 验注入x?x或 probe_format x??请求格式x?)
+        if counts[sig] == 2 and remembered:
+            repeat_notice = (f"\n\n[记忆] 同一请求刚才执x?过，上x?结果：{remembered}"
+                             "（若你期望不同结果，先换参数/方法/x?xx再x?x?)
+        # 盲目枚举熔断。光xx换维xx没用 —x?x实测某x?x?xx条拦x?109 次，
+        # 它知道x?x?xx但不知道能换成什么，于是x?次x?猜下x?x?xx径名x?        # 出手建x?xx已经握在手里的能xx生成，x? core/hints.pyx?        blind = _memo(ctx, "blind_404")
+        host_key = (url.split("//", 1)[-1].split("/", 1)[0] or url)[:120]
+        from qsight.core import hints as _hints
+
+        if _hints.blind_gate(url, blind, _memo(ctx, "blind_family")):
+            await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "http_request",
+                                            False, 0, "deny", "blind_enumeration")
+            rows: list[dict[str, Any]] = []
+            with contextlib.suppress(Exception):
+                rows = [dict(r) for r in await ctx.store.list_exchanges(
+                    task_id=ctx.task_id, host=host_key.split(":")[0], limit=400)]
+            return _hints.blind_stop(host_key, rows)
+        cur = url
+        meta: dict[str, Any] = {}
+        out = await _one(m, cur, headers, body, timeout_s, follow_redirects,
+                        detail=detail, meta=meta, sig=sig)
+        await _sess.flush(ctx, live, ctx.extra.get("cookies"), int(session_id or 0))
+        if meta.get("status"):
+            led.put(sig, exchange_id=int(meta.get("exchange_id") or 0),
+                    status=int(meta["status"]), summary=str(meta.get("summary") or ""),
+                    size=int(meta.get("size") or 0), ms=int(meta.get("ms") or 0))
+            led.note_real()
+        return out + repeat_notice
+
+    def _ledger() -> Any:
+        key = "_ledger"
+        led = ctx.extra.get(key)
+        if led is None:
+            led = ledger.for_task(ctx.task_id)
+            ctx.extra[key] = led
+        return led
+
+    async def _ledger_from_db(led: Any, sig: str) -> Any:
+        """冷启动兜底：签到过的请求x?DB 里有 request_sig，回x?xx次台账x??
+        x?xx进程内台x?miss 时查x?次；同一签名查不到就记下"查过xx，避免每步都x?DBx?        """
+        miss = ctx.extra.setdefault("ledger_miss", set())
+        if sig in miss:
+            return None
+        miss.add(sig)
+        with contextlib.suppress(Exception):
+            row = await ctx.store._fetchone(
+                "SELECT id, status, url, resp_len, ts FROM exchanges"
+                " WHERE task_id=? AND request_sig=? ORDER BY id DESC LIMIT 1",
+                (ctx.task_id, sig))
+            if row:
+                led.put(sig, exchange_id=int(row["id"]), status=int(row["status"] or 0),
+                        summary=f"HTTP {row['status']} · {int(row['resp_len'] or 0)}B"
+                                f" · {row['url']}",
+                        size=int(row["resp_len"] or 0), ms=0)
+                return led.get(sig)
+        return None
+
+    async def _raw_len(target: str) -> int:
+        """取一x?GET 的响应字节数（A/B 对比x?xx带缓存）x?""
+        cache = ctx.extra.setdefault("len_cache", {})
+        if target in cache:
+            return int(cache[target])
+        try:
+            ctx.policy.check_url(target)
+            r = await ctx.client(timeout_s=15).get(target)
+            n = len(r.content or b"")
+        except Exception:
+            n = 0
+        cache[target] = n
+        return n
+
+    async def _one(m: str, cur_url: str, headers: dict[str, str] | None, body: str,
+                   timeout_s: int, follow_redirects: bool, quiet: bool = False,
+                   detail: str = "auto", meta: dict | None = None, sig: str = "") -> str:
+        """单个请求的实现（批量模式复用）x??
+        `meta` 非空时回x?xx次x?求的客x?事实（status/size/ms/title/exchange_id…）x?        供x?求台账与批量x?xx表使xx—x?x不参与任何判定x??        """
+        blind = _memo(ctx, "blind_404")
+        host_key = (cur_url.split("//", 1)[-1].split("/", 1)[0] or cur_url)[:120]
+        # 会话保持：像浏x?器一样自动收/x?Cookie（登录后越权测试的前提）
+        jar: dict[str, str] = ctx.extra.setdefault("cookies", {})
+        send_headers = dict(headers or {})
+        if jar and "cookie" not in {k.lower() for k in send_headers}:
+            send_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in jar.items())
+        cur = cur_url
+        hops = 0
+        started = time.monotonic()
+        try:
+            client = ctx.client(timeout_s=timeout_s)      # 任务级连接池，x?x?TCP/TLS
+            while True:
+                ctx.policy.check_url(cur)          # 每一跳都校验：防重定向绕x?                resp = await client.request(
+                    m, cur, headers=send_headers, content=body.encode() if body else None,
+                    follow_redirects=False,
+                )
+                for ck in getattr(resp, "cookies", {}) or {}:
+                    with contextlib.suppress(Exception):
+                        jar[ck] = str(resp.cookies[ck])
+                if follow_redirects and resp.status_code in {301, 302, 303, 307, 308} and hops < 5:
+                    loc = resp.headers.get("location", "")
+                    if not loc:
+                        break
+                    cur = str(httpx.URL(cur).join(loc))
+                    hops += 1
+                    continue
+                break
+        except Exception as e:  # ScopeViolation / 网络错x?
+            msg = f"{type(e).__name__}: {e}"
+            # xx协x?猜错（http x?TLS x?xx / https 打明文x?口）：自动换协x?再试x?x?            alt = _alt_scheme(cur_url, msg)
+            if alt:
+                try:
+                    ctx.policy.check_url(alt)
+                    resp = await ctx.client(timeout_s=timeout_s).request(
+                        m, alt, headers=send_headers,
+                        content=body.encode() if body else None, follow_redirects=False)
+                    ctx.extra.setdefault("proto_notes", set()).add(host_key)
+                    cur, msg = alt, ""
+                except Exception:
+                    pass
+            # xx连接层失败短重试：x?器冷x?xx/服务刚起x?2~3 秒就x?            if msg and _is_conn_error(msg):
+                await asyncio.sleep(3)
+                try:
+                    ctx.policy.check_url(cur)
+                    resp = await ctx.client(timeout_s=timeout_s).request(
+                        m, cur, headers=send_headers,
+                        content=body.encode() if body else None, follow_redirects=False)
+                    msg = ""
+                except Exception as e3:
+                    msg = f"{type(e3).__name__}: {e3}"
+            # xxx??/过期证书：降级重试一x?            if msg and _is_tls_error(msg):
+                try:
+                    ctx.policy.check_url(cur)
+                    resp = await ctx.insecure_client(timeout_s=timeout_s).request(
+                        m, cur, headers=send_headers,
+                        content=body.encode() if body else None, follow_redirects=False)
+                    send_headers["X-QSight-TLS"] = "insecure"
+                    ctx.extra.setdefault("tls_notes", set()).add(host_key)
+                    msg = ""
+                except Exception as e2:
+                    msg = f"{type(e2).__name__}: {e2}"
+            if msg:
+                await ctx.store.record_tool_run(
+                    ctx.task_id, ctx.intent_id, "http_request", False, 0,
+                    "deny" if isinstance(e, ScopeViolation) else "allow",
+                    msg, target=host_key)
+                return f"ERROR: {msg}"
+        text = resp.text if resp.content else ""
+        ms = int((time.monotonic() - started) * 1000)
+        # 记录 404 连击：给"盲枚xx刹车
+        if resp.status_code in {404, 400, 405}:
+            blind[host_key] = int(blind.get(host_key, 0)) + 1
+        elif resp.status_code < 400:
+            blind[host_key] = 0
+        hint = ""
+        if host_key in (ctx.extra.get("tls_notes") or set()):
+            hint += ("\n\n[系统提示] 该目标的证书不受信任（自xx过期），已按不校验证书x?理，"
+                     "继续正常探测即可x?)
+        # 零信x??益：同一 URL 连续 3 次响应长度完全一xxxx这条请求已经榨干x?        _lens = ctx.extra.setdefault("url_lens", {})
+        _key = cur_url.split("?", 1)[0][:160]
+        _hist = _lens.setdefault(_key, [])
+        _hist.append(len(text or ""))
+        if len(_hist) > 4:
+            del _hist[0]
+        if len(_hist) >= 3 and len(set(_hist[-3:])) == 1:
+            hint += (f"\n\n[零信x??益] {_key[:90]} 连续 3 次都x?{len(text or '')}Bx?
+                     "再发不会有新信息。换入口/参数/x?xx，或x?traffic_search 回看已有响应x?)
+        if int(blind.get(host_key, 0)) >= 5:
+            hint = ("\n\n[系统提示·零信x??益] x?" + host_key + " 已有 "
+                    + str(blind[host_key]) + " 次路径猜测失败x?x停下来换方法：\n"
+                    "1) x?traffic_search 找这台主机已抓到x?200 页面/JS，从里面读真实接口；\n"
+                    "2) 对已x??的入口用 http_scan 做参数级探测；\n"
+                    "3) 换协xxx?xx/x?xx，x?x不x?xxx?xxx?xx名x??)
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "http_request",
+                                        resp.status_code < 500, ms, "allow", target=host_key)
+        # 记下x??结果摘x?，供后续重x?请求直接引用
+        with contextlib.suppress(Exception):
+            title = ""
+            m_title = re.search(r"<title[^>]*>(.*?)</title>", text or "", re.I | re.S)
+            if m_title:
+                title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:60]
+            _memo(ctx, "req_summary")[sig] = (
+                f"HTTP {resp.status_code} · {len(text or '')}B"
+                + (f" · title={title}" if title else "")
+                + (f" · server={resp.headers.get('server')}"
+                   if resp.headers.get("server") else ""))
+        exchange_id = 0
+        # 证据写入**不允许静默失x?*：x?求日志是 findings 的原始报文来源（traffic_refs / repro 都靠它）x?        # 失败要留痕并xx证据不完xx记在上下文里，report_finding 会据此标注x??        if not ctx.extra.get("proxy_active"):
+            try:
+                exchange_id = await ctx.store.add_exchange(
+                    task_id=ctx.task_id, intent_id=ctx.intent_id, method=m, url=str(resp.url),
+                    status=resp.status_code, req_body=body or "", resp_body=text or "",
+                    request_sig=sig or ledger.make_sig(
+                        m, cur_url, body,
+                        session=ledger.session_fp(ctx.extra.get("cookies"))))
+            except Exception as exc:                     # 不中x?xx具，但必须可x?                ctx.extra["evidence_lost"] = int(ctx.extra.get("evidence_lost", 0)) + 1
+                with contextlib.suppress(Exception):
+                    await ctx.store.record_tool_run(
+                        ctx.task_id, ctx.intent_id, "http_request", False, 0, "allow",
+                        f"evidence_lost: {type(exc).__name__}", target=_host_of(cur_url))
+        # 请求过的x?xx登x?为资产（去查x?xx）：侦察类任务靠这个x?xx覆盖度分x?        with contextlib.suppress(Exception):
+            sp = httpx.URL(str(resp.url))
+            ep = f"{sp.scheme}://{sp.netloc}{sp.path or '/'}"
+            await ctx.store.insert_assets(ctx.task_id,
+                                          [{"type": "endpoint", "value": ep, "url": ep}])
+        digest = _digest(text or "", resp, ms=ms)
+        title = digest.get("title", "")
+        # x?xx互面抽取：把"这页能打x?xx直接算出来（表单/字x?/带参入口/脚本接口），
+        # 不x?模型为了x?份表单再发一次x?求x?x落库成 form/param 资产，planner x?        # app_model 也会看到，侦察产出因此变成可操作的攻击面而不x?xxx?200x?        surf: dict[str, Any] = {}
+        _ctype_l = (resp.headers.get("content-type") or "").lower()
+        # 批量模式也x?抽：批量x?xx常用的路径（x?x?20 条），x?果只在单发里抽，
+        # 绝大多数 200 页面照样x?xx费x??        if resp.status_code < 400 and (
+                "html" in _ctype_l or "javascript" in _ctype_l
+                or "<form" in (text or "") or "<script" in (text or "")):
+            try:
+                surf = _surface(text or "", str(resp.url))
+            except Exception as exc:            # 抽取失败必须留痕，不许静默吞
+                ctx.extra["surface_error"] = f"{type(exc).__name__}: {exc}"[:160]
+                with contextlib.suppress(Exception):
+                    await ctx.store.record_tool_run(
+                        ctx.task_id, ctx.intent_id, "http_request", False, 0, "allow",
+                        f"surface_error: {ctx.extra['surface_error']}",
+                        target=_host_of(cur_url))
+        if surf:
+            with contextlib.suppress(Exception):
+                _surf_assets: list[dict[str, Any]] = []
+                for _f in surf.get("forms") or []:
+                    if _f.get("fields"):
+                        _surf_assets.append({"type": "form",
+                                             "value": _f.get("action") or "",
+                                             "url": _f.get("action"),
+                                             "method": _f.get("method"),
+                                             "fields": _f.get("fields")})
+                for _p in surf.get("params") or []:
+                    for _n in _p.get("names") or []:
+                        _surf_assets.append({"type": "param",
+                                             "value": f"{_p.get('url')}#{_n}",
+                                             "url": _p.get("url")})
+                if _surf_assets:
+                    await ctx.store.insert_assets(ctx.task_id, _surf_assets[:24])
+        if meta is not None:
+            meta.update({"status": resp.status_code, "size": len(text or ""), "ms": ms,
+                         "title": title, "exchange_id": exchange_id,
+                         "summary": f"HTTP {resp.status_code} · {len(text or '')}B"
+                                    + (f" · title={title}" if title else "")
+                                    + (f" · {ms}ms" if ms else "")})
+        head = _fmt({"status": resp.status_code, "url": str(resp.url),
+                     "headers": dict(resp.headers)})
+        if quiet:
+            # 批量模式：一行结论，x?token；但x?xx互面必须带出来（否则这条x?常用x?            # x?xx等于x?200 页面白扔），x?以给它一行缩进的紧凑摘x?x?            line = f"- {m} {cur} -> {resp.status_code} ({len(text)}B)"
+            if surf:
+                brief: list[str] = []
+                for _f in (surf.get("forms") or [])[:2]:
+                    _names = [x["n"] for x in (_f.get("fields") or [])[:6]]
+                    if _names:
+                        brief.append(f"{_f.get('method')} {_f.get('action')} [{','.join(_names)}]")
+                if surf.get("params"):
+                    brief.append("参数入口 " + " ".join(
+                        p.get("url", "") for p in surf["params"][:3]))
+                if surf.get("endpoints"):
+                    brief.append("接口 " + " ".join(surf["endpoints"][:5]))
+                if brief:
+                    line += "\n  x?" + "x?.join(brief)
+                    hits = ctx.extra.setdefault("surface_hits", [])
+                    if len(hits) < 40:
+                        hits.append(cur)
+            return line
+        # 大会话溢写到工作区：x?xx摘x? + 文件x?xx，需要时x?read_file 精确读取
+        spill_path = _spill_output(ctx, text, f"http-{resp.status_code}")
+        # 正文体量x?detail 控制：默xx摘x? + 头尾"，想全量就看 detail="full" / 读x?x?        mode = (detail or "auto").lower()
+        if mode == "summary":
+            budget = 0
+        elif mode == "full":
+            budget = output_limit
+        else:
+            # auto：头尾合计x?算x??KB x?xx（实x?608 条响x?>16KB，关x?xx容常在尾x?xxx?            # 提到 24KB —x?x仍比原来 64KB 省，但不会把源码/JS/大页面切没x??            budget = min(output_limit, 24_000)
+        _src = spill_path[1] if spill_path else text
+        if budget <= 0:
+            _src = ""
+        elif len(_src) > budget:
+            # 头尾都留：直接截x?xx把尾部的 flag / 报错x?/ 数据切掉
+            _head = _src[: int(budget * 0.65)]
+            _tail = _src[-int(budget * 0.3):]
+            _src = (_head + f"\nx?x?xx省略 {len(_src) - len(_head) - len(_tail)} 字x?]x?n" + _tail)
+        body_s = fence(_src, source=f"http:{resp.status_code}", limit=output_limit) if _src else None
+        tail = ""
+        if spill_path:
+            tail = f"\n\n[全文 {len(text)} 字节] 磁盘：{spill_path[0]}x?
+        if budget and len(text or "") > budget:
+            tail += f"要完整x?文用 detail=\"full\"（上x?{output_limit}B）或 traffic_getx?
+        tail += (f"x??已落库：#{(exchange_id or 'x?)}（traffic_get x?xx原文/请求）x??
+                 if exchange_id else "")
+        # 下一步提示：xx该用x?xx工具"点出来（不代替判x?xxx?xx示能力存x?xx
+        # 下一步提示：xx该用x?xx工具"点出来（不代替判x?xxx?xx示能力存x?xxx?        # 有可交互面时给的x?*真实地址 + 真实参数x?*的可执x?调用，不x?xx象建x???        _tips: list[str] = _surface_tips(surf) if surf else []
+        if "?" in cur and resp.status_code < 500:
+            _tips.append("x?URL 带参xxx?`http_scan` x?xxx?xx性探测（xss/sqli/traversal/cmdi/ssti/idorx?)
+        if resp.status_code in {401, 403}:
+            _tips.append("x?xx权拦 xx有凭x?xxx?`credential_id` 复用会话，或先找登录x?)
+        if resp.status_code == 200 and ("sql" in (text or "").lower()
+                                        or "syntax" in (text or "").lower()):
+            _tips.append("响应里出x?SQL 关键xxxx值得 `sqlmap_scan` 验证注入")
+        _extra_tip = str(ctx.extra.pop("_next_tip", "") or "")
+        if _extra_tip:
+            _tips.append(_extra_tip)
+        if _tips:
+            head += "\n\n[x?xx能力] " + "x?.join(dict.fromkeys(_tips))
+        await ctx.store.add_activity(
+            ctx.task_id, ctx.intent_id, 0, ctx.worker, f"{m} {cur} -> {resp.status_code}",
+            (head + "\n" + (body_s.text if body_s else ""))[: output_limit * 2], kind="tool",
+        )
+        digest_line = digest["line"]
+        return (f"{head}\n\n[摘x?] {digest_line}\n"
+                + (f"\n{_surface_text(surf)}" if surf else "")
+                + (f"\n{body_s.text}" if body_s else "")
+                + hint + tail)
+
+    # ------------------------------------------------------------------ #
+    async def probe_many(urls: list[str] | None = None, method: str = "GET",
+                         headers: dict[str, str] | None = None, body: str = "",
+                         credential_id: int = 0, concurrency: int = 6,
+                         timeout_s: int = 20, follow_redirects: bool = True,
+                         asset_ids: list[int] | None = None) -> str:
+        """x?次打x?批同族目标，返回**x?xxx?*x?
+        存在理由x?xxx?x?xxxx逐个 http_request"压成x?次调x?xx实测 95% 的调用是单发）x??        它不做判定x?x不设阈值，x?xx每x?的x?观量（状xx长度/耗时/标x?/跳转），
+        再按「状x?+ 长度量级 + 标x?」分组，让不x?样的那几行自己显x???
+        `asset_ids` xx数据直x?x：`discover_endpoints` / `insert_assets` 返回x?id
+        x?xx原样传进来，系统负责展开x?URL。否则模型得x?20 条路径一条条抄成 URL —x??        这个x?xx成本x?20 步x?算里非常贵，也是批量工具长期打不过单发工具的原因x?        """
+        batch = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()][:40]
+        if asset_ids:
+            with contextlib.suppress(Exception):
+                for u in await _urls_of_assets(ctx, asset_ids):
+                    if u not in batch:
+                        batch.append(u)
+        batch = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()][:40]
+        if asset_ids:
+            from qsight.db import asset_graph as _ag
+
+            with contextlib.suppress(Exception):
+                for u in await _ag.urls_of(ctx.store, ctx.task_id, asset_ids):
+                    if u not in batch:
+                        batch.append(u)
+        batch = batch[:40]
+        if not batch:
+            return "ERROR: x?x?urlsx?~40 x?xx同族x?xxx?次打完）x?asset_ids（已登x?的资产）"
+        m = method.upper()
+        if m not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+            return f"ERROR: 不支持的方法 {m}"
+        send = dict(headers or {})
+        if credential_id:
+            cred = await ctx.store.get_credential(int(credential_id))
+            if not cred or cred.get("task_id") != ctx.task_id:
+                return f"ERROR: x?xx #{credential_id} 不存在或不属于本任务（先 list_credentialsx?
+            low = {k.lower() for k in send}
+            if cred.get("cookie") and "cookie" not in low:
+                send["Cookie"] = str(cred["cookie"])
+            if cred.get("token") and "authorization" not in low:
+                tok = str(cred["token"])
+                send["Authorization"] = tok if tok.lower().startswith(
+                    ("bearer", "basic", "token")) else f"Bearer {tok}"
+        jar = ctx.extra.setdefault("cookies", {})
+        if jar and "cookie" not in {k.lower() for k in send}:
+            send["Cookie"] = "; ".join(f"{k}={v}" for k, v in jar.items())
+        led = _ledger()
+        # 去重：同签名（方x?URL+xx会话指纹）近期已经打过的不重复打。实测同x?x?        # x?xx穿越词表x?xx复扫了近千x?，全x?xx复劳xx—x?x把这部分省下来，才有预算
+        # 去做真x?没做过的方向。跳过的条目会明x?xx出来，不x?xx默丢弃x??        session_fp = ledger.session_fp(ctx.extra.get("cookies"))
+        skip: list[str] = []
+        todo: list[str] = []
+        for u in batch:
+            ent = led.get(ledger.make_sig(m, u, body, session=session_fp))
+            if ent is not None and int(getattr(ent, "status", 0) or 0) < 500:
+                skip.append(u)
+            else:
+                todo.append(u)
+        if not todo:
+            return (f"x?xx {len(batch)} 条在近期都探测过（方x?URL/请求xx会话全部相同），"
+                    "结果不会有新信息。x?么换x?xx与参数x?x换会话再打，x?么x?这些已命x?xx"
+                    "页面做参数级探测（http_scan），或x?x直接基于已有响应推进利用x??)
+        batch = todo
+        sem = asyncio.Semaphore(max(1, min(int(concurrency or 6), 12)))
+        rows: list[dict[str, Any]] = []
+
+        async def _row(u: str) -> dict[str, Any]:
+            async with sem:
+                rec: dict[str, Any] = {"url": u, "status": 0, "size": 0, "ms": 0,
+                                       "title": "", "loc": "", "err": ""}
+                t0 = time.monotonic()
+                try:
+                    ctx.policy.check_url(u)
+                except ScopeViolation as exc:
+                    rec["err"] = f"越界：{exc}"
+                    return rec
+                try:
+                    await _throttle(u)
+                    r = await ctx.client(timeout_s=timeout_s).request(
+                        m, u, headers=send, content=body.encode() if body else None,
+                        follow_redirects=follow_redirects)
+                    text = r.text if r.content else ""
+                    d = _digest(text, r, ms=int((time.monotonic() - t0) * 1000))
+                    rec.update({"status": int(r.status_code), "size": len(text or ""),
+                                "ms": int((time.monotonic() - t0) * 1000),
+                                "title": d.get("title", ""),
+                                "loc": str(r.headers.get("location") or "")[:80],
+                                "ctype": (r.headers.get("content-type") or "").split(";")[0]})
+                    # 批量里也抽可交互x?xxx?x?40 x?200 页面，抽出来的表xx参数
+                    # 就是下一x?http_scan 的靶点；不抽等于白打x?                    if r.status_code < 400 and (
+                            "html" in (rec.get("ctype") or "")
+                            or "<form" in (text or "") or "<script" in (text or "")):
+                        with contextlib.suppress(Exception):
+                            _s = _surface(text or "", str(r.url))
+                            if _s:
+                                rec["surf"] = _s
+                    sig = ledger.make_sig(m, u, body,
+                                          session=ledger.session_fp(ctx.extra.get("cookies")))
+                    with contextlib.suppress(Exception):
+                        ex_id = await ctx.store.add_exchange(
+                            task_id=ctx.task_id, intent_id=ctx.intent_id, method=m, url=str(r.url),
+                            status=r.status_code, req_body=body or "", resp_body=text or "",
+                            request_sig=sig)
+                        led.put(sig, exchange_id=ex_id, status=int(r.status_code),
+                                summary=f"HTTP {r.status_code} · {len(text or '')}B", 
+                                size=len(text or ""), ms=rec["ms"])
+                        led.note_real()
+                except Exception as exc:
+                    rec["err"] = f"{type(exc).__name__}: {exc}"[:120]
+                return rec
+
+        rows = list(await asyncio.gather(*[_row(u) for u in batch]))
+        # x?xx抽到的可交互x?xx写成资产（planner x?app_model 会看到）+ 在结果里列出x?        surf_lines: list[str] = []
+        surf_assets: list[dict[str, Any]] = []
+        for rc in rows:
+            _s = rc.get("surf")
+            if not _s:
+                continue
+            surf_lines.append(f"{rc['url']} -> "
+                              + _surface_text(_s).replace("[x?xx互面]\n", "")
+                              .replace("\n", " | "))
+            for _f in _s.get("forms") or []:
+                if _f.get("fields"):
+                    surf_assets.append({"type": "form", "value": _f.get("action") or "",
+                                        "url": _f.get("action"),
+                                        "method": _f.get("method"),
+                                        "fields": _f.get("fields")})
+            for _p in _s.get("params") or []:
+                for _n in _p.get("names") or []:
+                    surf_assets.append({"type": "param",
+                                        "value": f"{_p.get('url')}#{_n}",
+                                        "url": _p.get("url")})
+        if surf_assets:
+            with contextlib.suppress(Exception):
+                await ctx.store.insert_assets(ctx.task_id, surf_assets[:48])
+        with contextlib.suppress(Exception):
+            await ctx.store.record_tool_run(
+                ctx.task_id, ctx.intent_id, "probe_many", True,
+                int(sum(r["ms"] for r in rows)), "allow", target=_host_of(batch[0]))
+        # 表格
+        lines = [f"批量探测 {len(rows)} 条（{m}，并x?{min(6, len(rows))}）："
+                 + (f"另有 {len(skip)} 条同签名近期已探测，已跳x? if skip else ""),
+                 "#  状x?? 长度    耗时   x?xx -> 标x?/跳转"]
+        for i, r in enumerate(rows, 1):
+            if r["err"]:
+                lines.append(f"{i:<2} ERR   {'-':<6} {'-':<6} {r['url']} -> {r['err']}")
+                continue
+            size = f"{r['size']}B" if r["size"] < 1024 else f"{r['size'] / 1024:.1f}KB"
+            note = r["title"] or (f"-> {r['loc']}" if r["loc"] else "")
+            lines.append(f"{i:<2} {r['status']:<5} {size:<7} {r['ms']:>4}ms "
+                         f"{r['url'][:90]} -> {note[:50]}")
+        # 分组：状x?+ 长度量级 + 标x?（全x??观量的组合，不含判断x?        def _bucket(r: dict) -> tuple:
+            kb = int(r["size"] // 512)
+            return (r["status"], kb, (r["title"] or r["loc"] or "")[:24])
+
+        groups: dict[tuple, list[int]] = {}
+        for i, r in enumerate(rows, 1):
+            if r["err"]:
+                continue
+            groups.setdefault(_bucket(r), []).append(i)
+        if groups:
+            parts = []
+            for key, idxs in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+                status, kb, label = key
+                parts.append(f"{status}·~{kb * 512}B·{label or '-'} ×{len(idxs)}"
+                             f"x?{','.join(map(str, idxs[:8]))}x?)
+            lines.append("\n分组（同x?= 状x?x长度量级+标x?x?致）x? + "x?.join(parts[:8]))
+            out_i = [i for key, idxs in groups.items() if len(idxs) == 1 for i in idxs]
+            if out_i and len(groups) > 1:
+                lines.append("离群（各x?xx占一组，值得先看这几行）x?"
+                             + ",".join(map(str, out_i[:10])))
+        if surf_lines:
+            lines.append(f"\nx?xx互面（本x?{len(surf_lines)} 条页面抽到，x?xxx?http_scan 打参数）x?)
+            lines.extend("  " + x[:230] for x in surf_lines[:8])
+        lines.append("\n提示：x?正文x?http_request(force=True) x?traffic_getx?
+                     "要x?某条做参数级探测x?http_scanx?)
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------ #
+    async def http_scan(url: str = "", param: str = "", kind: str = "auto", method: str = "GET",
+                        body: str = "", headers: dict[str, str] | None = None,
+                        payloads: list[str] | None = None, max_payloads: int = 6,
+                        timeout_s: int = 20) -> str:
+        """对单x?xx数做**x?xxx?*探测：XSS 反射 / SQL 报错与布尔差 / x?xx遍历 / 命令注入 /
+        SSTI / IDOR / 安全头x?x参数在查x?串或请求体里都x?（表单类接口的参数只在体里）x?
+        返回结构x?JSON（probes + signals）x?xsignals x?xxx?测器给出的线x?xx
+        x?xx成立、定级x?少由你判x?xx证据（x?x?URL + 响应片x?）必须写x?report_findingx?        """
+        return await scan_param(
+            ctx, url=url, param=param, kind=kind, method=method, body=body,
+            headers=headers, payloads=payloads, max_payloads=max_payloads,
+            timeout_s=timeout_s, output_limit=output_limit)
+
+    # ------------------------------------------------------------------ #
+    async def list_skills() -> str:
+        from qsight import skills as sk
+
+        if ctx.settings is None:
+            return "（未配置x?能目录）"
+        items = sk.list_skills(ctx.settings.data_dir)
+        if not items:
+            return "（暂无技能包x?
+        return "\n".join(f"- {i['name']}: {i['description'] or '（无说明x?}" for i in items)
+
+    async def load_skill(name: str = "", file: str = "SKILL.md") -> str:
+        """加载x?能包里的方法xx脚本（api-recon、playwright-cli 等）x?""
+        from qsight import skills as sk
+
+        if ctx.settings is None:
+            return "ERROR: x?xxx?xx能目x?
+        try:
+            text = sk.read_skill(ctx.settings.data_dir, name, file)
+        except ValueError as exc:
+            return f"ERROR: {exc}"
+        await sk.record_usage(ctx.store, name, task_id=ctx.task_id, actor="worker")
+        return text[:20000]
+
+    async def tcp_probe(host: str = "", port: int = 0, send: str = "", hex_payload: bool = False,
+                        telnet: bool = False, read_timeout_s: float = 3.0,
+                        max_bytes: int = 8192, note: str = "",
+                        script: list[str] | None = None) -> str:
+        """原x? TCP 交互（telnet / redis / memcached / PWN 服务都能x?xxx?
+        HTTP 工具有层协x?，打不了x?TCP；这类目标必须用x?xx具：
+        连接 xxx??x发xxxx读到空闲/EOF xx返回x??文本 + hexx?        """
+        if not host or not port:
+            return "ERROR: x?x?host x?port"
+        # 同一 host:port+payload 反x?打是空转：x? 3 次直接拒x?        tcp_sig = f"{host}:{port}|{send[:120]}|{hex_payload}"
+        tcp_counts = ctx.extra.setdefault("tcp_counts", {})
+        tcp_counts[tcp_sig] = int(tcp_counts.get(tcp_sig, 0)) + 1
+        if tcp_counts[tcp_sig] > 2:
+            await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "tcp_probe", False, 0,
+                                            "deny", "duplicate_tcp", target=f"{host}:{port}")
+            return ("ERROR: 同一 host:port 的相x?payload 已试过x?次（响应不会变）x?
+                    "x?payload（不同命xx编码/长度），或改做协x?xx析x??)
+        ctx.policy.check_host_port(host, int(port))
+        await _throttle(f"{host}")
+        if int(port) == 23 and not telnet:
+            telnet = True          # 23 x?xx默x?就是 telnet，别再x?模型x?xxx?        payload = b""
+        if send:
+            if hex_payload:
+                try:
+                    payload = bytes.fromhex(send.replace(" ", ""))
+                except ValueError:
+                    return "ERROR: hex_payload=true x?send 不是合法 hex"
+            else:
+                payload = send.encode("utf-8", "replace")
+        started = time.monotonic()
+        chunks: list[bytes] = []
+        # 多轮交互：像人一xx读提xxxx发一xxxx等回xxxx再发下一x?
+        # （telnet 登录、redis 多命令x?xSMTP/FTP 会话都靠它；单x?写入做不完）
+        steps = [str(x) for x in (script or []) if str(x)]
+        # 结x?归一化（docs/159）：连接x?xx/超时=结x?，不x?xx具坏了（x?core/conclusions.pyx?        if steps:
+            started = time.monotonic()
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, int(port)), timeout=8)
+            except Exception as exc:
+                return await _concl.net_conclusion(ctx, "tcp_probe", host, int(port), exc,
+                                             int((time.monotonic() - started) * 1000))
+            transcript: list[str] = []
+            try:
+                if telnet:
+                    with contextlib.suppress(Exception):
+                        banner = await asyncio.wait_for(reader.read(4096), timeout=1.5)
+                        if banner:
+                            transcript.append("[banner] " + banner.decode("utf-8", "replace"))
+                for i, line in enumerate(steps, 1):
+                    writer.write(line.encode("utf-8", "replace") + b"\r\n")
+                    with contextlib.suppress(Exception):
+                        await writer.drain()
+                    with contextlib.suppress(Exception):
+                        resp = await asyncio.wait_for(
+                            reader.read(max_bytes // 2), timeout=max(2.0, read_timeout_s))
+                        if resp:
+                            transcript.append(f"[step {i} x?{line!r}] "
+                                              + resp.decode("utf-8", "replace")[:2000])
+                    await asyncio.sleep(0.6)
+            finally:
+                with contextlib.suppress(Exception):
+                    writer.close()
+                    await writer.wait_closed()
+            ms = int((time.monotonic() - started) * 1000)
+            await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "tcp_probe", True, ms,
+                                            "allow", target=f"{host}:{port}")
+            body = "\n".join(transcript) or "（无任何响应x?
+            return (f"多轮交互 {host}:{port}（{len(steps)} 步，{ms}ms）\n{body}\n\n"
+                    "如果登录成功，x?得把x?xxx?record_credential 存下来，"
+                    "后续 HTTP 请求x?xx credential_id 复用会话x?)
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, int(port)), timeout=8)
+        except Exception as exc:
+            return await _concl.net_conclusion(ctx, "tcp_probe", host, int(port), exc,
+                                         int((time.monotonic() - started) * 1000))
+        try:
+            with contextlib.suppress(Exception):
+                banner = await asyncio.wait_for(reader.read(4096), timeout=min(1.5, read_timeout_s))
+                if banner:
+                    chunks.append(banner)
+            if telnet:
+                # Telnet 协商：服务x?会先x?IAC 选项，x?户x?必须应答才继x?xx入登录阶段x??                # 这里x?WILL/DO 统一x?DONT/WONT（拒绝所有x?x项），直到收到非协商数x???                IAC, DONT, DO, WONT, WILL = 255, 254, 253, 252, 251
+                raw = b"".join(chunks)
+                chunks = []
+                answered = 0
+                for _ in range(12):
+                    i2 = 0
+                    reply = bytearray()
+                    plain = bytearray()
+                    while i2 < len(raw):
+                        b0 = raw[i2]
+                        if b0 == IAC and i2 + 2 < len(raw):
+                            cmd, opt = raw[i2 + 1], raw[i2 + 2]
+                            if cmd in (WILL, DO):
+                                reply += bytes([IAC, DONT if cmd == WILL else WONT, opt])
+                                answered += 1
+                            elif cmd == 250:          # SB ... IAC SE：子协商，跳x?                                end = raw.find(bytes([IAC, 240]), i2)
+                                i2 = (end + 2) if end != -1 else len(raw)
+                                continue
+                            i2 += 3
+                            continue
+                        plain.append(b0)
+                        i2 += 1
+                    if reply:
+                        writer.write(bytes(reply))
+                        with contextlib.suppress(Exception):
+                            await writer.drain()
+                    if plain:
+                        chunks.append(bytes(plain))
+                    with contextlib.suppress(Exception):
+                        raw = await asyncio.wait_for(reader.read(4096),
+                                                     timeout=min(1.5, read_timeout_s))
+                    if not raw or not reply:
+                        break
+                with contextlib.suppress(Exception):
+                    more = b""
+                    if raw:
+                        more = raw
+                    if not chunks:
+                        chunks.append(b"")
+                    if more:
+                        chunks.append(more)
+            if payload:
+                writer.write(payload)
+                await writer.drain()
+            total = sum(len(c) for c in chunks)
+            while total < max_bytes:
+                try:
+                    data = await asyncio.wait_for(reader.read(max_bytes - total),
+                                                  timeout=read_timeout_s)
+                except asyncio.TimeoutError:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+                total += len(data)
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+                await writer.wait_closed()
+        raw = b"".join(chunks)
+        ms = int((time.monotonic() - started) * 1000)
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "tcp_probe", True, ms, "allow",
+                                        target=f"{host}:{port}")
+        text = raw.decode("utf-8", "replace")
+        await ctx.store.add_exchange(task_id=ctx.task_id, intent_id=ctx.intent_id, method="TCP",
+                                     url=f"tcp://{host}:{port}", status=0,
+                                     req_body=send[:2000], resp_body=text[:100000])
+        await ctx.store.add_activity(
+            ctx.task_id, ctx.intent_id, 0, ctx.worker,
+            f"TCP {host}:{port} x?{len(raw)}B", (note or "")[:200] + "\n" + text[:1200],
+            kind="tool")
+        return json.dumps({
+            "host": host, "port": port, "sent": len(payload), "received": len(raw),
+            "text": text[:max_bytes], "hex": raw[:256].hex(), "ms": ms,
+        }, ensure_ascii=False)
+
+    # ------------------------------------------------------------------ #
+    async def sqlmap_scan(url: str = "", data: str = "", method: str = "", level: int = 2,
+                         risk: int = 1, technique: str = "BEUSTQ", dbms: str = "",
+                         cookie: str = "", enum_dbs: bool = True,
+                         timeout_s: int = 180) -> str:
+        """x?sqlmap 验证注入点（比手x?payload 稳定），返回结构化结论x??""
+        from qsight.seccheck.toolbox import find_sqlmap, run_sqlmap
+
+        if not url:
+            return "ERROR: x?x?url"
+        ctx.policy.check_url(url)
+        sqlmap_py = find_sqlmap(str(getattr(ctx.settings, "sqlmap_path", "") or ""))
+        if not sqlmap_py:   # x?xx境没有，x??模型以为x?xx有问题反复重x?            return "ERROR: x?xx没有 sqlmap（可 bash 直调x?http_scanx?
+        out_dir = (ctx.workdir or Path(".")) / "sqlmap"; out_dir.mkdir(parents=True, exist_ok=True)
+        res = await run_sqlmap(url, sqlmap_py=sqlmap_py, data=data, method=method,
+                               level=level, risk=risk, technique=technique, dbms=dbms,
+                               extra_dbs=enum_dbs, cookie=cookie, timeout_s=timeout_s,
+                               out_dir=out_dir)
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "sqlmap_scan",
+                                        bool(res.get("ok")), 0, "allow",
+                                        str(res.get("error") or "")[:200])
+        if res.get("ok") and res.get("injectable"):
+            await ctx.store.add_activity(
+                ctx.task_id, ctx.intent_id, 0, ctx.worker, f"sqlmap 命中 {url}",
+                json.dumps({k: res.get(k) for k in ("params", "dbms", "types", "databases")},
+                           ensure_ascii=False)[:1200], kind="tool")
+        return json.dumps(res, ensure_ascii=False)[:output_limit]
+
+    async def submit_flag(flag: str = "", code: str = "", note: str = "",
+                          direct: bool = False) -> str:
+        """x?flag 提交到平台并回写得分；平台未配置时明x?xx错，不静默成功x??""
+        import re as _re2
+
+        value = (flag or "").strip()
+        m = _re2.search(r"(?i)flag\{[^}\s]{1,400}\}", value)
+        if not m:
+            return "ERROR: 这不x?xxx?flag（需要形x?flag{...}x?
+        value = m.group(0)
+        from qsight.core.flags import has_provenance, rejected_flags
+
+        # Signalman（x?x?sapper-v2 的提交专员）：默x?*x?xx记x?xx??*，不直接打平台x??        # 实测 worker 直接提交会x?x成：同x?错x?x交 7 次x??9 次同签名重发x?7/38 幻x?
+        # flag。提交权收归编排层（arena._watch x?18 秒统x?提交），worker x??登x?x?        # 登x?不需要x?xx平台地址—x?x那些只xx真提xx才需要x??        if not direct:
+            if not await has_provenance(ctx.store, ctx.task_id, value):
+                await ctx.store.audit("bench.flag.unproven",
+                                      {"task_id": ctx.task_id, "code": code or "",
+                                       "flag": value[:200]})
+                return ("x?xx记：这个值没有在x?xx务抓到的任何响应/证据里出现过，属于猜测x??
+                        "先把 flag 原文读出来（http_request / traffic_get / evidence_search）再登x?x?)
+            cid = await ctx.store.add_flag_candidate(
+                ctx.task_id, value, intent_id=ctx.intent_id, source="worker")
+            await ctx.store.record_fact(
+                ctx.task_id, ctx.intent_id, f"flag 候x??#{cid}：{value[:60]}",
+                "已由 worker 登x?，等待编排层统一提交（signalman）x??, synthetic=True)
+            # 黑板抢占（docs/128）：flag 候x?x一出现，立刻投x?条最高优先级任务x?            # 并把低优久无进展的意x?pause xx—x?x这就xx发现 flag 就优先提xxx?            with contextlib.suppress(Exception):
+                from qsight.core import blackboard as _bb
+
+                await _bb.boost(ctx.store, ctx.task_id,
+                                f"立刻提交/验证 flag 候x??#{cid}：{value[:80]}",
+                                priority=100)
+            return (f"已登记x?xx??#{cid}（{value[:60]}）x?x\n"
+                    "提交由编排层统一做（18 秒内会尝试一次），你不需要反复提交x?x\n"
+                    "**顺手两件x?*：① x?`report_finding` 把取得它的利用链记成漏洞"
+                    "（URL + payload + 响应片x?），否则这条链不会进报告x?
+                    "xx如果x??不是x?flag（x?xx平台提到多个结果），把价值放x?
+                    "**继续找下x?x?xxx?*上x?xx?x同x?x?xxxx同一x?xx数已经拿到的东西"
+                    "再x?x?遍不会带来新信息x?)
+
+        settings = ctx.settings
+        code_ = (code or "").strip()
+        if not code_:
+            try:
+                code_ = str(await ctx.store.get_setting(_sk.task_key("bench_code", ctx.task_id), "") or "")
+            except Exception:
+                code_ = ""
+        if not code_:
+            return "ERROR: 不知道x?投给x?xx题（任务x?xx定x?号，x?xx参数里给 codex?
+
+        # xxx?xx源：值必须在抓到的响xx证据里真出现过（38 x??x?flag x?37 x?xx模型x?xx拼的x?        if not await has_provenance(ctx.store, ctx.task_id, value):
+            await ctx.store.audit("bench.flag.unproven",
+                                  {"task_id": ctx.task_id, "code": code_, "flag": value[:200]})
+            return ("拒绝提交：这x??x没有在x?xx务抓到的任何响应/证据里出现过x?
+                    "属于猜测。先x?flag 原文读出来（http_request / traffic_get / read_file），"
+                    "x??它是x?xx返回的内容，再提交x??)
+        # xx平台已拒过的同一x??x不再提交（b-01 同一x?xx值x?提交x?7 次）
+        if value.lower() in await rejected_flags(ctx.store, code_):
+            return ("已跳过：这个值之前x?平台判过错x?，重复提交只会再记一次失败x??
+                    "x?xx思路：确x?flag 属于x?xxx?xx、是否还有别的实xx残留/配置文件x?)
+
+        # xx提交走协x?xxdocs/124 §2.6）：core 不x?识任何具体平台，
+        #    平台侧在 `bench/__init__.py` 注册 `FlagSubmitter` 实现x?        from qsight.core import flags as _flags
+
+        submitter = _flags.submitter_for(settings)
+        if submitter is None:
+            return ("ERROR: x?xx境没有可用的提交通道（未配置比赛平台）x??
+                    "flag 已按候x?x登记，继续x?report_finding 记下取得它的利用链即x???)
+        res = await submitter.submit(code_, value)
+        if res.error:
+            await ctx.store.audit("bench.submit.error", {"task_id": ctx.task_id, "code": code_,
+                                                         "flag": value[:200], "error": res.error})
+            return f"提交失败：{res.error}"
+        ok = res.ok
+        await ctx.store.audit("bench.submit", {"task_id": ctx.task_id, "code": code_,
+                                               "flag": value[:200], "correct": ok,
+                                               "awarded": res.awarded,
+                                               "cumulative": res.cumulative})
+        await ctx.store.add_activity(
+            ctx.task_id, ctx.intent_id, 0, ctx.worker,
+            "flag 提交成功" if ok else "flag 提交x??x过",
+            f"{value} | awarded={res.awarded} x??={res.cumulative}"
+            f" 进度={res.correct_count}/{res.total_count}",
+            kind="system")
+        if ok:
+            await _sync_candidate(ctx.store, ctx.task_id, value, code_)
+            # 写回平台进度：收尾闸门x?它；以前x?xx arena watcher 写，重启x?xx时会永远 0/1x?            with contextlib.suppress(Exception):
+                await _flags.remember_progress(ctx.store, ctx.task_id, res.raw)
+            # 记一条事实，供任务目标判定与赛后台账使用
+            await ctx.store.record_fact(
+                ctx.task_id, ctx.intent_id,
+                f"已提x?flag（{code_}）：{value}",
+                f"awarded={res.awarded} cumulative={res.cumulative} "
+                f"{note or ''}".strip())
+            with contextlib.suppress(Exception):
+                (ctx.workdir or Path(".")).mkdir(parents=True, exist_ok=True)
+                with open((ctx.workdir or Path(".")) / "flags.txt", "a", encoding="utf-8") as fh:
+                    fh.write(value + "\n")
+        return json.dumps({"correct": ok, "awarded": res.awarded,
+                           "cumulative_score": res.cumulative,
+                           "correct_flag_count": res.correct_count,
+                           "total_flag_count": res.total_count},
+                          ensure_ascii=False)
+
+    async def bash_run(command: str = "", timeout_s: int = 60, reason: str = "") -> str:
+        if not ctx.bash_enabled:
+            return "ERROR: bash 已x?策略禁用"
+        verdict = inspect_command(command)
+        try:
+            import re as _re
+            for rule in await ctx.store.list_intercept_rules(enabled_only=True):
+                try:
+                    if _re.search(rule["pattern"], command):
+                        if rule["action"] == "deny":
+                            await ctx.store.audit("intercept.rule.hit",
+                                                  {"rule": rule["id"], "command": command[:300]})
+                            return f"DENIED: 命中拦截规则 #{rule['id']}（{rule['pattern']}x?
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "bash", True, 0, verdict.decision)
+        if verdict.decision == "deny":
+            await ctx.store.audit("guard.deny", {"command": command, "reason": verdict.reason,
+                                                 "task_id": ctx.task_id})
+            return (f"DENIED: {verdict.reason}" if verdict.recoverable
+                    else f"DENIED: {verdict.reason}（这类命令在x?xx台x?禁x?，x?换方向，不x?重试x?)
+        if verdict.decision == "ask" and ctx.bash_requires_approval:
+            from qsight.intercept.judge import judge_command
+            jd = await judge_command(ctx.store, ctx.settings, command, reason or verdict.reason)
+            await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "bash_judge", True, 0,
+                                            str(jd.get("decision")))
+            if jd.get("decision") == "allow":
+                await ctx.store.add_activity(ctx.task_id, ctx.intent_id, 0, "worker", "judge 放x?",
+                                             f"score={jd.get('score')} source={jd.get('source')}", kind="approval")
+            elif jd.get("decision") == "deny":
+                await ctx.store.audit("judge.deny", {"command": command[:300], "result": jd})
+                return f"DENIED: 审批判定器拒绝（score={jd.get('score')}，{jd.get('reasons') or jd.get('reason')}x?
+            else:
+                decision = await _ask(command=command, reason=reason or verdict.reason,
+                                      tool="bash", ctx=ctx)
+                if decision.get("decision") != "allow":
+                    return f"审批x?xx绝：{decision.get('note', '')}。x?x?xxx?xx向x??
+        started = time.monotonic()
+        env = sanitize_env(dict(__import__("os").environ))
+        if ctx.egress_url:
+            env.update({"HTTP_PROXY": ctx.egress_url, "HTTPS_PROXY": ctx.egress_url,
+                        "http_proxy": ctx.egress_url, "https_proxy": ctx.egress_url,
+                        "NO_PROXY": "", "no_proxy": ""})
+        workdir = Path(ctx.workdir or Path.cwd())
+        try:
+            from qsight.sandbox import LocalSandbox
+
+            sandbox = ctx.sandbox or LocalSandbox(output_kb=ctx.tool_output_kb)
+            res = await asyncio.wait_for(
+                sandbox.run(
+                    command, cwd=workdir, env=env,
+                    timeout_s=min(timeout_s, ctx.tool_timeout_s),
+                    memory_mb=ctx.sandbox_memory_mb, pids=ctx.sandbox_pids,
+                    network=ctx.sandbox_network,
+                ),
+                timeout=min(timeout_s, ctx.tool_timeout_s) + 15,
+            )
+        except asyncio.TimeoutError:
+            return "ERROR: 命令超时（沙箱已强制终x?x?
+        except Exception as e:
+            return f"ERROR: 无法执x?：{type(e).__name__}: {e}"
+        ms = int((time.monotonic() - started) * 1000)
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "bash", not res.killed, ms)
+        text = res.render(ctx.tool_output_kb * 1024)
+        f = fence(text, source=f"bash:{command[:60]}", limit=ctx.tool_output_kb * 1024)
+        await ctx.store.add_activity(
+            ctx.task_id, ctx.intent_id, 0, ctx.worker,
+            f"$ {command[:200]}",
+            f"[exit={res.exit_code} {ms}ms]\n{f.text}"[: ctx.tool_output_kb * 2048],
+            kind="tool",
+        )
+        # exit=124 = GNU timeout 的约定：x?xx时掐掉x?xx?告诉模型"x??掐的 + 怎么xx（docs/117x?        if res.exit_code == 124:
+            from qsight.core.timeouts import killed_hint as _kh
+            return res.header() + "\n" + f.text + "\n" + _kh(command, res.timeout_s)
+        return res.header() + "\n" + f.text
+
+    async def record_fact(summary: str = "", detail: str = "", asset_ids: list[int] | None = None) -> str:
+        async with ctx.write_lock:
+            fid = await ctx.store.record_fact(ctx.task_id, ctx.intent_id, summary, detail, asset_ids or [])
+        ctx.extra.setdefault("writes", {}).setdefault("facts", 0)
+        ctx.extra["writes"]["facts"] += 1
+        ctx.woken("fact_added")
+        return f"已x?录事x?#{fid}"
+
+    async def insert_assets(assets: list[dict[str, Any]]) -> str:
+        async with ctx.write_lock:
+            ids = await ctx.store.insert_assets(ctx.task_id, assets, ctx.intent_id)
+        ctx.extra.setdefault("writes", {}).setdefault("assets", 0)
+        ctx.extra["writes"]["assets"] += len(ids)
+        ctx.woken("assets_added")
+        return f"已登x?{len(ids)} x?xx产：{ids}"
+
+    async def report_finding(title: str = "", severity: str = "medium", evidence: str = "",
+                             detail: str = "") -> str:
+        if severity not in {"critical", "high", "medium", "low", "info"}:
+            severity = "medium"
+        ev = (evidence or "").strip()
+        if detail:
+            ev = (ev + "\n\n[详情]\n" + detail.strip())[:20000]
+        async with ctx.write_lock:
+            fid = await ctx.store.report_finding(ctx.task_id, ctx.intent_id, title, severity, ev)
+            # 候x?x池x?xx：上xxxxx??。必须经x?xx复核才算数（shannon: no exploit, no reportx?            await ctx.store._exec(
+                "UPDATE findings SET verify_state='candidate' WHERE id=?", (fid,))
+        ctx.extra.setdefault("writes", {}).setdefault("findings", 0)
+        ctx.extra["writes"]["findings"] += 1
+        await _bb.derive_exploit(ctx.store, ctx.task_id, int(fid), title, severity)
+        ctx.woken("finding_added")
+        # x?xx复测：finding 落库即重放一次，xx结x?"变成"x??xx（只排队，不阻x?返回）x??        with contextlib.suppress(Exception):
+            from qsight.core import retester as _retester
+            _retester.enqueue(ctx.store, ctx, fid)
+        # 能力账本：这条发现建立了x?么能力x?x有没有x?xx来取x?xx物（没有就派生后x?xx图）
+        with contextlib.suppress(Exception):
+            from qsight.core import capabilities as _caps
+            _cap_note = await _caps.on_finding(ctx, finding_id=fid, title=title, evidence=ev)
+        lost = int(ctx.extra.get("evidence_lost", 0))
+        lost_note = (f"\nxxx?xx图有 {lost} 次x?求报文写入失败（evidence_lost），"
+                     "这条发现的流量证x?xx能不完整—x?xx?核时请重放一次确认x?x\n" if lost else "")
+        return (f"已上报漏x?#{fid}（这x?*漏洞记录 ID**，用 report/证据工具时用它；"
+                "探索节点 ID 请用 list_findings 查，两x?x不x?xxx?x?xx号）。\n"
+                "已把它排x?*x?xx复测**队列（会用证x?xxx?URL 重放x?次）：重放x?xxxx系统x?xx"
+                "标为「已x??」；不x?xxxx仍是候x?x，这时要用另一条意图独立x?x?
+                f"（verify_finding(finding_id={fid}, result='verified'|'not_reproduced')x?
+                "x?discard_finding 明确丢弃。\n"
+                "**如果x?xx图还拿到x?flag/答x?，别忘了同时 submit_flag**—x??
+                "交答案和报漏洞是两件交付，缺x?件这条链就白走了。\n"
+                "**x??漏洞后这条链通常还有三件x?*（比再找x?x?xx案x?x钱）："
+                "xx根因（参数没过滤？权限没校验？路径可控？组件版本？x?xx?x写x?title）；"
+                "xx同根因的其它入口；③ 能否提升影响（x?文件→x?x?xx，看x?xx→看x?xx，回显→执x?）x??
+                "把最值得做的x?条写x?`finish_intent` x?`next_hint`。\n"
+                + lost_note + _cap_note)
+
+    async def list_assets(limit: int = 50) -> str:
+        rows = await ctx.store.list_assets(ctx.task_id, limit=limit)
+        return _fmt([{k: r[k] for k in ("id", "type", "value", "url")} for r in rows])
+
+    async def search_worker_traces(query: str = "", exclude_intent: int = 0, limit: int = 10) -> str:
+        traces = await ctx.store.search_traces(
+            ctx.task_id, query, exclude_intent=exclude_intent or ctx.intent_id, limit=limit
+        )
+        if not traces:
+            return "（无命中x?
+        return "\n\n".join(f"[intent #{t.intent_id} step {t.step}] {t.title}\n{t.body}" for t in traces)
+
+    async def request_tool_approval(command: str = "", reason: str = "") -> str:
+        d = await _ask(command=command, reason=reason, tool="manual", ctx=ctx)
+        return "审批通过，可继续" if d.get("decision") == "allow" else f"审批x?xx绝：{d.get('note', '')}"
+
+    async def search_experience(query: str = "", limit: int = 5) -> str:
+        from qsight.rag import search as rag_search
+        hits = await rag_search(ctx.store, query, k=limit)
+        if not hits:
+            return "（经验库无命x?xx"
+        # 曝光埋点：后面用来算"x??索出来的经验有x?少真的x?采纳xx（只影响排序x?        with contextlib.suppress(Exception):
+            await ctx.store.record_exposures(
+                knowledge_ids=[int(h["id"]) for h in hits if h.get("id")],
+                task_id=ctx.task_id, intent_id=ctx.intent_id, query=query)
+        return "\n\n".join(
+            f"[#{h.get('id')} {h['kind']}] {h['title']}\n{h['body'][:800]}" for h in hits)
+
+    async def record_experience(title: str = "", body: str = "", tags: list[str] | None = None) -> str:
+        from qsight.rag import ingest
+        kid = await ingest(ctx.store, title=title, body=body, kind="experience",
+                           tags=tags or [], task_id=ctx.task_id)
+        return f"已入库经x?#{kid}"
+
+    async def list_findings(limit: int = 20) -> str:
+        rows = await ctx.store.list_findings(ctx.task_id, limit=limit)
+        return _fmt([{k: r[k] for k in ("id", "title", "severity")} for r in rows]) if rows else "（暂无漏洞）"
+
+    async def node_detail(node_id: int = 0) -> str:
+        try:
+            n = await ctx.store.get_node(node_id)
+        except Exception as e:
+            return f"ERROR: {e}"
+        return _fmt({k: n[k] for k in ("id", "kind", "state", "summary", "detail")})
+
+    async def get_worker_trace(intent_id: int = 0, limit: int = 50) -> str:
+        rows = await ctx.store.activity_by_intent(ctx.task_id, intent_id, limit=limit)
+        return "\n".join(f"[{r['seq']}] {r['title']}: {(r['body'] or '')[:400]}" for r in rows) or "（无x?
+
+    async def invalidate_fact(node_id: int = 0, reason: str = "", hard: bool = True) -> str:
+        """推翻/降级x?条旧结x?（前提变了就x?xx依赖它）x?""
+        try:
+            r = await ctx.store.invalidate_fact(ctx.task_id, int(node_id),
+                                                by_node=ctx.intent_id, reason=reason, hard=hard)
+        except Exception as exc:
+            return f"ERROR: {exc}"
+        return (f"事实 #{r['node_id']} 已标x?{r['state']}x?
+                "依赖它的方向会在后续规划里x?提示重核x?)
+
+    async def _harvest(url: str, max_chunks: int) -> dict:
+        """采集入口x?+ 全部 webpack/Vite chunk，抽取x?xxx?xx/权限码x??
+        借鉴 ARTEX `harvest_static.py`：不x?xx HTML 里出现的那几x?scriptx?        而是x?xx解析 runtime manifest 直到没有x?chunkx?        """
+        import re as _re
+
+        client = ctx.client(timeout_s=25.0)
+        resp = await client.get(url, headers={"User-Agent": "QSight-recon/0.9"},
+                                follow_redirects=True)
+        base = str(resp.url)
+        html = resp.text or ""
+        origin = base.split("/", 3)[0] + "//" + base.split("/", 3)[2]
+
+        # 1) HTML 里直接引用的脚本
+        refs: list[str] = []
+        for m in _re.finditer(r'<script[^>]+src\s*=\s*["\x27]([^"\x27]+)', html, _re.I):
+            refs.append(m.group(1))
+        for m in _re.finditer(r'<link[^>]+href\s*=\s*["\x27]([^"\x27]+\.js[^"\x27]*)', html, _re.I):
+            refs.append(m.group(1))
+
+        def _abs(p: str) -> str:
+            p = p.strip()
+            if p.startswith("//"):
+                return "https:" + p
+            if p.startswith("http"):
+                return p
+            if p.startswith("/"):
+                return origin + p
+            return base.rsplit("/", 1)[0] + "/" + p
+
+        queue = [_abs(x) for x in refs][:max_chunks]
+        # 1b) CRA / Vite / webpack 的构建清单：里面列了全部 chunk 名，
+        #     比从 runtime 里猜 hash 稳得多x?x只探几x?xx见路径，命中才排x?        if len(queue) < max_chunks:
+            for man in ("/asset-manifest.json", "/manifest.json",
+                        "/.vite/manifest.json", "/build-manifest.json",
+                        "/static/js/manifest.json"):
+                if len(queue) >= max_chunks:
+                    break
+                with contextlib.suppress(Exception):
+                    ctx.policy.check_url(origin + man)
+                    mr = await client.get(origin + man,
+                                          headers={"User-Agent": "QSight-recon/0.9"})
+                    if mr.status_code >= 400 or len(mr.text or "") > 2_000_000:
+                        continue
+                    for m in _re.finditer(
+                            r'["\x27]([^"\x27\s]{2,180}\.js)["\x27]', mr.text or ""):
+                        if len(queue) < max_chunks:
+                            queue.append(_abs(m.group(1)))
+        seen: set[str] = set()
+        blobs: list[str] = []
+        while queue and len(seen) < max_chunks:
+            nxt = queue.pop(0)
+            if nxt in seen:
+                continue
+            seen.add(nxt)
+            with contextlib.suppress(Exception):
+                ctx.policy.check_url(nxt)
+                r = await client.get(nxt, headers={"User-Agent": "QSight-recon/0.9"})
+                if r.status_code >= 400 or len(r.text or "") > 3_000_000:
+                    continue
+                body = r.text or ""
+                blobs.append(body)
+                # 动x??import / webpack chunk 名：继续x?                for m in _re.finditer(r'["\x27]([\w\-./]+\.js)["\x27]', body):
+                    cand = _abs(m.group(1))
+                    if cand not in seen and len(seen) + len(queue) < max_chunks:
+                        queue.append(cand)
+
+        # 首页x?xx也x?参与抽取：不少后台把x?xx/权限码直接内联在 <script> x?        joined = "\n".join([html, *blobs])
+
+        # 2) x?xx：字符串字面量里的路径（`/static/` 这x?x?xx录前x?不算x?xxx?        _EP = r'["\x27](/[a-z0-9_\-/]{2,60}(?:\?[^"\x27]{0,40})?)["\x27]'
+        _ep_all = {m.group(1) for m in _re.finditer(_EP, joined, _re.I)}
+        endpoints = sorted({p for p in _ep_all if not _re.fullmatch(r"/[a-z0-9_\-]+/", p)})
+        # 3) 完整 URL
+        urls = sorted({m.group(0) for m in _re.finditer(
+            r'https?://[^"\x27\s<>]{6,120}', joined)})[:40]
+        # 4) x?xx定义（Vue/React 常x?写法x?        routes = sorted({m.group(1) for m in _re.finditer(
+            r'(?:path|link|url)\s*:\s*["\x27](/[^"\x27]{1,60})["\x27]', joined)})[:60]
+        # 5) 权限码x?xx?x（若依 system:user:add / 大写 SYS_USER_ADD / v-hasPermi 数组 都收x?        perms: set[str] = set()
+        for m in _re.finditer(
+                r'(?:code|perm|perms|permission|permissions|auth|authority|acl|key|role)'
+                r'\s*[:=]\s*["\x27]([^"\x27]{2,60})["\x27]', joined, _re.I):
+            perms.add(m.group(1))
+        for m in _re.finditer(
+                r'(?:perm|perms|permission|permissions|auth|authority|acl|hasPermi|hasRole|v-permission)'
+                r'[\w$]*\s*[:=]\s*\[([^\]]{0,600})\]', joined, _re.I):
+            for q in _re.finditer(r'["\x27]([^"\x27]{2,60})["\x27]', m.group(1)):
+                perms.add(q.group(1))
+        for m in _re.finditer(r'["\x27]([a-z][a-z0-9_]{1,20}(?::[a-z0-9_*]{1,24}){1,4})["\x27]',
+                              joined):
+            perms.add(m.group(1))
+        _NOISE = {"undefined", "null", "string", "token", "password", "true", "false",
+                  "object", "function", "number", "boolean", "normal", "primary"}
+        # x?xx过滤：路径x?xURL、时间x?xmime、sourcemap、占位字面量都不x?xx限码
+        perms = {p for p in perms if not (
+            p.lower() in _NOISE or p.startswith(("/", "http", ".")) or p.endswith(".js")
+            or _re.fullmatch(r"\d{1,2}:\d{2}(:\d{2})?", p)
+            or _re.fullmatch(r"[a-z]+/[a-z0-9.+-]+", p))}
+        perms = sorted(perms)[:120]
+        # 6) 敏感字面量（key/secret/token 赋x?x）
+        secrets = []
+        for m in _re.finditer(
+                r'(?:api[_-]?key|secret|token|password|passwd|accessKey|ak|sk)[\w]*\s*[:=]\s*'
+                r'["\x27]([^"\x27]{8,80})["\x27]', joined, _re.I):
+            v = m.group(1)
+            if v.lower() not in {"undefined", "null", "string", "token", "password"}:
+                secrets.append(v)
+        # x?xx值会x?xxx?keyword 规则同时命中成权限点，这里剔x?        _secret_set = set(secrets)
+        perms = [p for p in perms if p not in _secret_set]
+        return {"base": base, "chunks": len(blobs), "bytes": len(joined),
+                "endpoints": endpoints[:120], "urls": urls, "routes": routes,
+                "perms": perms, "secrets": sorted(set(secrets))[:20]}
+    async def harvest_frontend(url: str = "", max_chunks: int = 40) -> str:
+        """采集 SPA 的全x?JS chunk 并提取x?xxx?xx/权限码（比只看x?页强得x?）x??""
+        if not url:
+            return "ERROR: x?要入x?URL"
+        try:
+            ctx.policy.check_url(url)
+        except ScopeViolation as exc:
+            return f"ERROR: {exc}"
+        try:
+            r = await _harvest(url, max(5, min(int(max_chunks or 40), 120)))
+        except Exception as exc:
+            return f"ERROR: {type(exc).__name__}: {exc}"
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "harvest_frontend",
+                                        True, 0, "allow", target=_host_of(url))
+        lines = [f"前x?采集 {r['base']}：{r['chunks']} x?chunk / {r['bytes'] / 1024:.1f} KB"]
+        if r["endpoints"]:
+            lines.append("\n## x?xx字面量\n" + "\n".join(f"- {p}" for p in r["endpoints"][:60]))
+        if r["routes"]:
+            lines.append("\n## x?xx定义\n" + "\n".join(f"- {p}" for p in r["routes"][:40]))
+        if r["urls"]:
+            lines.append("\n## 完整 URL\n" + "\n".join(f"- {u}" for u in r["urls"][:20]))
+        if r["perms"]:
+            lines.append("\n## 权限码x?xx?x\n" + "x?.join(r["perms"][:40]))
+        if r["secrets"]:
+            lines.append("\n## x?xx码凭x??xx?x（x?人工判断有效性）\n"
+                         + "\n".join(f"- {s}" for s in r["secrets"]))
+        return "\n".join(lines)
+
+    async def perm_tree(url: str = "", max_chunks: int = 40) -> str:
+        """从采集结果重建权限点清单（越权测试的靶点）：权限x?+ x?xx映射x?""
+        if not url:
+            return "ERROR: x?要入x?URL"
+        try:
+            ctx.policy.check_url(url)
+        except ScopeViolation as exc:
+            return f"ERROR: {exc}"
+        try:
+            r = await _harvest(url, max(5, min(int(max_chunks or 40), 120)))
+        except Exception as exc:
+            return f"ERROR: {type(exc).__name__}: {exc}"
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "perm_tree",
+                                        True, 0, "allow", target=_host_of(url))
+        perms, routes = r["perms"], r["routes"]
+        if not perms and not routes:
+            return ("没有x?JS 里找到权限码/x?xx定义。可能不x?xx套前x?xx构，"
+                    "或x?x需要先登录再采集（x?credential_id x?http_request x?cookie）x??)
+        # 按前x?分组（`_` x?`:` 都算分隔），推断层级（ARTEX build_perm_tree 的x?x路x?        groups: dict[str, list[str]] = {}
+        for p in perms:
+            head = p.split(":")[0] if ":" in p else p.split("_")[0]
+            groups.setdefault(head, []).append(p)
+        lines = [f"权限x?{len(perms)} x?/ x?xx {len(routes)} x?]
+        for g, items in sorted(groups.items())[:12]:
+            lines.append(f"- {g}: " + "x?.join(items[:10]))
+        if routes:
+            lines.append("\n## x?xx\n" + "\n".join(f"- {p}" for p in routes[:40]))
+        lines.append("\n提示：权限码对应的是「谁能x?x?xx么x?x，越权通常在这里x?xx??
+                     "x?A x?xx请求 B 权限码x?应的接口，x?比响应x??)
+        return "\n".join(lines)
+
+    async def browse(url: str = "", wait_ms: int = 1500, max_chars: int = 6000,
+                     screenshot: bool = False) -> str:
+        """用真实浏览器渲染页面，拿 JS 执x?后的 DOM / x?xx / 表单 / 存储（可选截图）x?""
+        if not url:
+            return "ERROR: x?x?url"
+        try:
+            ctx.policy.check_url(url)
+        except ScopeViolation as exc:
+            return f"ERROR: {exc}"
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        script = Path(__file__).resolve().parents[2] / "tools" / "browser" / "render.js"
+        if not node or not script.exists():
+            return ("浏x?器不x?xx（缺 node x?tools/browser/render.js）x??
+                    "x?xxx?http_request + discover_endpoints：后者能从同x?JS 里扒出真实路由x??)
+        shot_dir = ""
+        if screenshot:
+            base = ctx.workdir or (Path(ctx.store.path).parent if hasattr(ctx.store, "path") else None)
+            shot_dir = str((Path(base) if base else Path.cwd()) / "shots")
+        payload = json.dumps({"url": url, "wait_ms": int(wait_ms),
+                              "max_chars": int(max_chars),
+                              "screenshot": bool(screenshot), "shot_dir": shot_dir},
+                             ensure_ascii=False)
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run, [node, str(script), payload],
+                capture_output=True, timeout=60, cwd=str(script.parent),
+                encoding="utf-8", errors="replace",
+                creationflags=(0x08000000 if sys.platform == "win32" else 0))
+        except Exception as exc:
+            return f"ERROR: 浏x?器执行失败：{type(exc).__name__}: {exc}"
+        raw = (proc.stdout or "").strip().splitlines()
+        data: dict = {}
+        for line in reversed(raw):
+            with contextlib.suppress(Exception):
+                data = json.loads(line)
+                break
+        if not data.get("ok"):
+            err = data.get("error") or (proc.stderr or "")[:200]
+            hint = ""
+            if "Executable doesn't exist" in str(err) or "playwright install" in str(err):
+                hint = ("\n（浏览器内核x?xx装：x?tools/browser 下执x?"
+                        "`npx playwright install chromium`x?)
+            return f"ERROR: 渲染失败：{err}{hint}"
+        parts = [f"渲染 {data.get('url')} x?HTTP {data.get('status')} len={data.get('html_len')}",
+                 f"标x?：{data.get('title') or '-'}"]
+        if data.get("text"):
+            parts.append("正文：\n" + str(data["text"])[: int(max_chars)])
+        if data.get("links"):
+            parts.append("链接：\n" + "\n".join(f"- {x}" for x in data["links"][:30]))
+        if data.get("scripts"):
+            parts.append("同源/外链脚本：\n" + "\n".join(f"- {x}" for x in data["scripts"][:20]))
+        if data.get("forms"):
+            parts.append("表单x? + json.dumps(data["forms"], ensure_ascii=False)[:800])
+        if data.get("storage_keys") or data.get("cookies"):
+            parts.append(f"localStorage x?xx{data.get('storage_keys')}｜Cookie 名：{data.get('cookies')}")
+        if data.get("console_errors"):
+            parts.append("控制台错x?xx\n" + "\n".join(f"- {e}" for e in data["console_errors"][:8]))
+        if data.get("screenshot"):
+            shot = str(data["screenshot"])
+            parts.append(f"x?xx：{shot}" if not shot.startswith("ERROR") else shot)
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "browse", True, 0,
+                                        "allow", target=_host_of(url))
+        return "\n\n".join(parts)
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run, [node, str(script), payload],
+                capture_output=True, timeout=60, cwd=str(script.parent),
+                encoding="utf-8", errors="replace",
+                creationflags=(0x08000000 if sys.platform == "win32" else 0))
+        except Exception as exc:
+            return f"ERROR: 浏x?器执行失败：{type(exc).__name__}: {exc}"
+        raw = (proc.stdout or "").strip().splitlines()
+        data: dict = {}
+        for line in reversed(raw):
+            with contextlib.suppress(Exception):
+                data = json.loads(line)
+                break
+        if not data.get("ok"):
+            err = data.get("error") or (proc.stderr or "")[:200]
+            hint = ""
+            if "Executable doesn't exist" in str(err) or "playwright install" in str(err):
+                hint = ("\n（浏览器内核x?xx装：x?tools/browser 下执x?"
+                        "`npx playwright install chromium`x?)
+            return f"ERROR: 渲染失败：{err}{hint}"
+        parts = [f"渲染 {data.get('url')} x?HTTP {data.get('status')} len={data.get('html_len')}",
+                 f"标x?：{data.get('title') or '-'}"]
+        if data.get("text"):
+            parts.append("正文：\n" + str(data["text"])[: int(max_chars)])
+        if data.get("links"):
+            parts.append("链接：\n" + "\n".join(f"- {x}" for x in data["links"][:30]))
+        if data.get("scripts"):
+            parts.append("同源/外链脚本：\n" + "\n".join(f"- {x}" for x in data["scripts"][:20]))
+        if data.get("forms"):
+            parts.append("表单x? + json.dumps(data["forms"], ensure_ascii=False)[:800])
+        if data.get("storage_keys") or data.get("cookies"):
+            parts.append(f"localStorage x?xx{data.get('storage_keys')}｜Cookie 名：{data.get('cookies')}")
+        if data.get("console_errors"):
+            parts.append("控制台错x?xx\n" + "\n".join(f"- {e}" for e in data["console_errors"][:8]))
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "browse", True, 0,
+                                        "allow", target=_host_of(url))
+        return "\n\n".join(parts)
+
+    # ------------------------------------------------------------------ #
+    async def ws_probe(url: str = "", message: str = "", origin: str = "",
+                       extra_headers: dict[str, str] | None = None,
+                       timeout_s: int = 10) -> str:
+        """WebSocket 握手探测：握手结果x?xOrigin 校验x?xx生效、可选发x?帧看回显x?
+        x?xx客x?记录（状态x?/响应xx回帧内x?），能不能x??Origin 绕过鉴权由你判断x?        """
+        import base64
+        import os
+        import socket
+        import ssl
+        from urllib.parse import urlsplit
+
+        raw_url = (url or "").strip()
+        if not raw_url:
+            return "ERROR: x?x?url（ws:// / wss:// / http(s):// 都可以）"
+        if raw_url.startswith("http://"):
+            raw_url = "ws://" + raw_url[7:]
+        elif raw_url.startswith("https://"):
+            raw_url = "wss://" + raw_url[8:]
+        if not raw_url.startswith(("ws://", "wss://")):
+            return "ERROR: x?xxx?ws:// / wss:// / http(s)://"
+        sp = urlsplit(raw_url)
+        host = sp.hostname or ""
+        secure = sp.scheme == "wss"
+        port = sp.port or (443 if secure else 80)
+        path = (sp.path or "/") + (f"?{sp.query}" if sp.query else "")
+        if not host:
+            return "ERROR: URL 里没有主x?
+        try:
+            ctx.policy.check_url(f"{'https' if secure else 'http'}://{host}:{port}{path}")
+        except ScopeViolation as exc:
+            return f"ERROR: {exc}"
+
+        def _handshake(origin_hdr: str) -> tuple[str, str, str]:
+            key = base64.b64encode(os.urandom(16)).decode()
+            lines = [f"GET {path} HTTP/1.1", f"Host: {host}:{port}",
+                     "Upgrade: websocket", "Connection: Upgrade",
+                     f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13"]
+            if origin_hdr:
+                lines.append(f"Origin: {origin_hdr}")
+            for k, v in (extra_headers or {}).items():
+                lines.append(f"{k}: {v}")
+            req = ("\r\n".join(lines) + "\r\n\r\n").encode()
+            sock = socket.create_connection((host, port), timeout=timeout_s)
+            if secure:
+                c = ssl.create_default_context()
+                c.check_hostname = False
+                c.verify_mode = ssl.CERT_NONE
+                sock = c.wrap_socket(sock, server_hostname=host)
+            sock.sendall(req)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 20000:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            head, _, rest = buf.partition(b"\r\n\r\n")
+            status_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+            headers = head.decode("latin-1", "replace")
+            echo = ""
+            if rest and message:
+                # 客户x?xx：FIN + opcode=1(text) + 掩码（浏览器x??范x?求）
+                payload = message.encode()[:1000]
+                mask = os.urandom(4)
+                masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                n = len(payload)
+                if n < 126:
+                    frame = bytes([0x81, 0x80 | n]) + mask + masked
+                else:
+                    frame = bytes([0x81, 0x80 | 126]) + n.to_bytes(2, "big") + mask + masked
+                sock.sendall(frame)
+                data = sock.recv(8192)
+                if len(data) >= 2:
+                    op = data[0] & 0x0F
+                    ln = data[1] & 0x7F
+                    payload_b = data[2:2 + ln] if ln < 126 else data[4:4 + int.from_bytes(
+                        data[2:4], "big")]
+                    echo = f"opcode={op} payload={payload_b[:600]!r}"
+                else:
+                    echo = "无回x?
+            sock.close()
+            return status_line, headers, echo
+
+        out_lines = [f"WebSocket 探测 {raw_url}"]
+        try:
+            st, hdrs, echo = await asyncio.to_thread(
+                _handshake, origin or f"http://{host}")
+            out_lines.append(f"握手（Origin: {origin or f'http://{host}'}）→ {st}")
+            for line in hdrs.split("\r\n")[1:]:
+                if ":" in line and any(k in line.lower() for k in
+                                       ("sec-websocket", "server", "set-cookie", "location")):
+                    out_lines.append(f"  {line.strip()}")
+            if echo:
+                out_lines.append(f"发帧回显：{echo}")
+        except Exception as exc:
+            out_lines.append(f"握手失败：{type(exc).__name__}: {exc}")
+        # Origin 校验对照：换x?x??x?Origin 再握x?次（很x?实现没校验）
+        try:
+            evil = origin or "http://evil.example"
+            st2, _, _ = await asyncio.to_thread(_handshake, evil)
+            out_lines.append(f"对照（Origin: {evil}）→ {st2}")
+            out_lines.append("两x?结果x?样x?x?Origin 没有x?xx验（这只陈述握手结果x?
+                             "x?xxx?xx用由你判x?xxx?)
+        except Exception as exc:
+            out_lines.append(f"对照握手失败：{type(exc).__name__}: {exc}")
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "ws_probe", True, 0,
+                                        "allow", target=f"{host}:{port}")
+        return "\n".join(out_lines)
+
+    async def graphql_introspect(url: str = "", headers: dict[str, str] | None = None,
+                                 credential_id: int = 0, query: str = "",
+                                 timeout_s: int = 20) -> str:
+        """GraphQL introspection：一次拿x?schema（比x?REST x?xx便宜得x?）x??
+        introspection x?xx掉时，x??回给x?句可用的x?小探测（`{__typename}`）x??        """
+        if not url:
+            return "ERROR: x?x?GraphQL endpoint x?url"
+        try:
+            ctx.policy.check_url(url)
+        except ScopeViolation as exc:
+            return f"ERROR: {exc}"
+        send = dict(headers or {})
+        if credential_id:
+            cred = await ctx.store.get_credential(int(credential_id))
+            if not cred or cred.get("task_id") != ctx.task_id:
+                return f"ERROR: x?xx #{credential_id} 不存在或不属于本任务"
+            if cred.get("cookie") and "cookie" not in {k.lower() for k in send}:
+                send["Cookie"] = str(cred["cookie"])
+            if cred.get("token") and "authorization" not in {k.lower() for k in send}:
+                tok = str(cred["token"])
+                send["Authorization"] = tok if tok.lower().startswith(
+                    ("bearer", "basic", "token")) else f"Bearer {tok}"
+        send.setdefault("Content-Type", "application/json")
+        INTRO = ("query{__schema{queryType{name} mutationType{name} subscriptionType{name}"
+                 " types{name kind fields{name args{name} type{name kind ofType{name kind}}}}} }")
+        body = json.dumps({"query": query or INTRO})
+        try:
+            r = await ctx.client(timeout_s=timeout_s).post(url, headers=send, content=body.encode())
+        except Exception as exc:
+            return f"ERROR: {type(exc).__name__}: {exc}"
+        text = r.text or ""
+        out = [f"POST {url} x?HTTP {r.status_code}（{len(text)}Bx?]
+        data: dict = {}
+        with contextlib.suppress(Exception):
+            data = json.loads(text)
+        sch = (((data or {}).get("data") or {}).get("__schema") or {}) if isinstance(data, dict) else {}
+        if not sch:
+            errs = (data or {}).get("errors") if isinstance(data, dict) else None
+            out.append("introspection x?xxx?__schemax?
+                       + (f" errors={json.dumps(errs, ensure_ascii=False)[:400]}" if errs else ""))
+            # x?小探测：x??x?xxx?GraphQL x?xx
+            with contextlib.suppress(Exception):
+                r2 = await ctx.client(timeout_s=timeout_s).post(
+                    url, headers=send, content=json.dumps({"query": "{__typename}"}).encode())
+                out.append(f"x?小探x?{{__typename}} x?HTTP {r2.status_code}: {(r2.text or '')[:200]}")
+            out.append("如果x?xx存在x?introspection 关闭，可以试 /graphql/schema.jsonx?
+                       "/graphiqlx?altair，或x?JS 包里x?operation 名x??)
+            await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "graphql_introspect",
+                                            True, 0, "allow", target=_host_of(url))
+            return "\n".join(out)
+        types = [t for t in (sch.get("types") or []) if not str(t.get("name", "")).startswith("__")]
+        qt = (sch.get("queryType") or {}).get("name") or "-"
+        mt = (sch.get("mutationType") or {}).get("name") or "-"
+        st = (sch.get("subscriptionType") or {}).get("name") or "-"
+        roots = {qt, mt, st}
+        out.append(f"schema：类x?{len(types)} x?xxQuery={qt} Mutation={mt} Subscription={st}")
+        for t in types:
+            if t.get("name") not in roots:
+                continue
+            fields = t.get("fields") or []
+            out.append(f"\n## {t['name']}（{len(fields)} x?xx段）")
+            for f in fields[:60]:
+                args = ", ".join(str(a.get("name")) for a in (f.get("args") or []))
+                out.append(f"- {f.get('name')}({args})")
+        others = [t for t in types if t.get("name") not in roots
+                  and t.get("kind") in ("OBJECT", "INTERFACE")]
+        if others:
+            out.append("\n其它对象类型x? + "x?.join(str(t["name"]) for t in others[:40]))
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "graphql_introspect",
+                                        True, 0, "allow", target=_host_of(url))
+        return "\n".join(out)
+
+    async def exploit_search(query: str = "", limit: int = 5) -> str:
+        """查公x?情报：CVE 描述（NVDx? x?xx PoC 仓库（GitHub）x??
+        x?xx把公x?信息摆出来，用不用x?xx?x么用由你判x???        """
+        q = (query or "").strip()
+        if not q:
+            return "ERROR: x?要查询关x?xx"
+        n = max(1, min(int(limit or 5), 10))
+        out: list[str] = []
+        client = ctx.client(timeout_s=25.0)
+
+        # 1) NVD：漏洞是否存在x?x影响什么版x?        try:
+            r = await client.get("https://services.nvd.nist.gov/rest/json/cves/2.0",
+                                 params={"keywordSearch": q, "resultsPerPage": 3})
+            if r.status_code == 200:
+                vulns = (r.json() or {}).get("vulnerabilities") or []
+                for v in vulns[:3]:
+                    cve = v.get("cve") or {}
+                    desc = next((d.get("value", "") for d in cve.get("descriptions", [])
+                                 if d.get("lang") == "en"), "")
+                    out.append(f"[NVD] {cve.get('id','?')} {desc[:220]}")
+        except Exception as exc:
+            out.append(f"[NVD] 查x?失败：{type(exc).__name__}")
+
+        # 2) GitHub：公x? PoC / exploit 仓库
+        try:
+            r = await client.get("https://api.github.com/search/repositories",
+                                 params={"q": f"{q} poc OR exploit", "per_page": n,
+                                         "sort": "stars"},
+                                 headers={"Accept": "application/vnd.github+json"})
+            if r.status_code == 200:
+                for it in ((r.json() or {}).get("items") or [])[:n]:
+                    out.append(f"[GitHub] {it.get('full_name')} ★{it.get('stargazers_count', 0)} "
+                               f"{(it.get('description') or '')[:120]}\n         {it.get('html_url')}")
+            else:
+                out.append(f"[GitHub] HTTP {r.status_code}（可能x?限x?x）")
+        except Exception as exc:
+            out.append(f"[GitHub] 查x?失败：{type(exc).__name__}")
+
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "exploit_search",
+                                        bool(out), 0, "allow", target=q[:80])
+        if not out:
+            return f"没有查到 {q} 的公x?情报x?
+        return (f"x?xx情报x?x?xx{q}\n" + "\n".join(out) +
+                "\n\n这些x?xxx?信息，能不能用x?xx?x么用由你判x?xx版本/前置条件/x?xxx??特定部署成立）x??)
+
+    async def discard_finding(finding_id: int = 0, reason: str = "") -> str:
+        """显式丢弃x?条证明不了的候x?x（不进报告、不计入x?xx）x??""
+        try:
+            r = await ctx.store.discard_finding(ctx.task_id, int(finding_id),
+                                                intent_id=ctx.intent_id, reason=reason)
+        except Exception as exc:
+            return f"ERROR: {exc}"
+        return f"候x??#{r['id']} 已丢弃（{reason or '无法证明'}）x?x它不会再出现在待验证清单里x?
+
+    async def verify_finding(finding_id: int = 0, result: str = "verified", note: str = "") -> str:
+        """x?xx复核x?条发现（必须来自与原始发现不同的意图）x??""
+        try:
+            r = await ctx.store.verify_finding(ctx.task_id, int(finding_id),
+                                               intent_id=ctx.intent_id, result=result, note=note)
+        except Exception as exc:
+            return f"ERROR: {exc}"
+        return f"发现 #{r['finding_id']} 复核结果：{r['verify_state']}"
+
+    async def record_credential(label: str = "", username: str = "", password: str = "",
+                                token: str = "", cookie: str = "", endpoint: str = "",
+                                protocol: str = "", source: str = "") -> str:
+        """把拿到的账号/Token/Cookie 登x?进任务凭x?xx（后x?xx图可直接复用）x??""
+        try:
+            cid = await ctx.store.add_credential(
+                ctx.task_id, label=label, username=username, password=password,
+                token=token, cookie=cookie, endpoint=endpoint, protocol=protocol,
+                source=source)
+        except Exception as exc:
+            return f"ERROR: {exc}"
+        ctx.extra.setdefault("writes", {}).setdefault("assets", 0)
+        ctx.extra["writes"]["assets"] += 1
+        return (f"已登记凭x?#{cid}（{label or username or 'token/cookie'}）x??
+                "后续请求x?xx http_request(credential_id=%d) 直接带上x?
+                "x?list_credentials 查看x?xx务全部凭x??? % cid)
+
+    async def list_credentials(limit: int = 20) -> str:
+        rows = await ctx.store.list_credentials(ctx.task_id, limit=limit)
+        if not rows:
+            return "（本任务还没有登记凭x?xx"
+        lines = []
+        for r in rows:
+            parts = []
+            if r.get("username"):
+                parts.append(f"账号={r['username']}")
+            if r.get("password"):
+                parts.append(f"密码={r['password']}")
+            if r.get("token"):
+                parts.append(f"token={str(r['token'])[:24]}x?)
+            if r.get("cookie"):
+                parts.append(f"cookie={str(r['cookie'])[:40]}x?)
+            if r.get("endpoint"):
+                parts.append(f"入口={r['endpoint']}")
+            lines.append(f"#{r['id']} [{r['label'] or '-'}] " + " ".join(parts))
+        return "\n".join(lines) + "\n\n用法：http_request(credential_id=<id>) x?xxx?Cookie/Authorizationx?
+
+    async def oast_new(label: str = "") -> str:
+        """生成x?x?xx回连x?URL（给 XXE/SSRF/盲打当载荷用）x??""
+        from qsight.core import callback as _cbm
+        from qsight.core import oast as _oast
+
+        # 令牌与命x??录都x?core/oast.py（docs/124 §2.6）：工具层不该x?识路由层
+        token = _oast.new_token()
+        _adv = _cbm.advice(getattr(ctx, "settings", None))
+        # x?xxxx回环时不要给x?127.0.0.1：目标x?器连不到它（22 题的 JNDI 链就这么x?xxx?        if not _adv["usable"]:
+            return (f"ERROR: 带x?回连不可x?xx{_adv['reason']}）x?x本机x?xx?x地x?x?
+                    + ("x?.join(_adv["candidates"]) or "（无x?)
+                    + "。改用带内等价信号：时间x??x错x?xx异x?x二次x?求副作用x?)
+        base = _adv["base"]
+        url = f"{base.rstrip('/')}/oast/{token}"
+        await ctx.store.add_activity(
+            ctx.task_id, ctx.intent_id, 0, ctx.worker, "生成回连地址",
+            f"{url}｜{label}"[:400], kind="tool")
+        return (f"回连地址：{url}\n令牌：{token}\n\n"
+                "把它放进载荷（x? XML 外部实体 SYSTEM \"...\" x?SSRF x?url 参数），"
+                f"然后x?oast_check(token=\"{token}\") 看有没有回连。\n"
+                "x?xx必须能x?x?xx这个地址；出不了网就改用带内证据（报错回显x?x响应差异）x?)
+
+    async def oast_check(token: str = "") -> str:
+        """查看某个回连令牌有没有x?访问过x??""
+        from qsight.core import oast as _oast
+
+        if not token:
+            return "ERROR: x?x?token"
+        hits = _oast.hits_of(token)
+        if not hits:
+            return (f"令牌 {token}：暂无回连x??
+                    "（也x?xxx?xx根本访问不到这个地址，可换带内取证方式）")
+        lines = [f"{h['ts']} {h['method']} {h['path']}" + (f" ua={h['ua']}" if h["ua"] else "")
+                 for h in hits[-10:]]
+        return f"令牌 {token}：命x?{len(hits)} x?n" + "\n".join(lines)
+
+    async def probe_format(url: str = "", method: str = "POST", field: str = "") -> str:
+        """接口存在但一x?400/415 时用它：把常见的请求形x?x各试一次，看哪种x?接受x?""
+        if not url:
+            return "ERROR: x?要目x?URL"
+        try:
+            ctx.policy.check_url(url)
+        except ScopeViolation as exc:
+            return f"ERROR: {exc}"
+        key = field or "id"
+        forms: list[tuple[str, dict[str, str], str]] = [
+            ("json", {"Content-Type": "application/json"}, '{"%s":"1"}' % key),
+            ("form", {"Content-Type": "application/x-www-form-urlencoded"}, f"{key}=1"),
+            ("multipart", {"Content-Type": "multipart/form-data; boundary=X"},
+             f"--X\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n1\r\n--X--\r\n"),
+            ("xml", {"Content-Type": "application/xml"}, f"<{key}>1</{key}>"),
+            ("raw-json-noct", {}, '{"%s":"1"}' % key),
+        ]
+        out: list[str] = []
+        client = ctx.client(timeout_s=20.0)
+        for name, headers, body in forms:
+            try:
+                r = await client.request(method.upper(), url, headers=headers,
+                                         content=body.encode(), follow_redirects=False)
+                snippet = (r.text or "")[:120].replace("\n", " ")
+                out.append(f"- {name:14s} -> HTTP {r.status_code} · {len(r.text or '')}B · {snippet}")
+            except Exception as exc:
+                out.append(f"- {name:14s} -> ERROR {type(exc).__name__}")
+        ok = [ln for ln in out if "HTTP 2" in ln or "HTTP 30" in ln]
+        tip = (f"\n\nx?xx受（2xx/3xx）的形x?x：{', '.join(ok)}" if ok
+               else "\n\n全部x?xx：x?明需要的字x?xx鉴权/编码不在这些常x?形x?x里x?
+                    "去看文档（swagger/前x? JS）或错x?响应里的字x?提示x?
+                    "错x?里提x?file/upload/附件/压缩包时，改x?upload_file(file=x? field=x?"
+                    "x?*真文x?*—x?xJSON 里x?文件名不算上传x??)
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "probe_format",
+                                        bool(ok), 0, "allow",
+                                        target=_host_of(url))
+        return f"请求形x?x探x?{url}（{method.upper()}）：\n" + "\n".join(out) + tip
+
+    async def discover_endpoints(url: str = "", follow_js: bool = True, max_js: int = 4,
+                                 limit: int = 30) -> str:
+        """从页x?xx其同x?JS 里提取真实路径：先看清有x?xx接口，再决定测什么x??""
+        from qsight.seccheck.endpoints import (extract_js_refs, extract_paths,
+                                               interesting)
+        if not url:
+            return "ERROR: x?要页x?URL（例x?http://host:port/ 或某x?xx录页x?
+        try:
+            ctx.policy.check_url(url)
+        except ScopeViolation as exc:
+            return f"ERROR: {exc}"
+        client = ctx.client(timeout_s=20.0)
+        started = time.monotonic()
+        try:
+            resp = await client.get(url, headers={"User-Agent": "QSight-recon/0.8"},
+                                   follow_redirects=True)
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"
+            await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "discover_endpoints",
+                                            False, 0, "allow", msg,
+                                            target=_host_of(url))
+            return f"ERROR: {msg}"
+        html = resp.text or ""
+        paths = extract_paths(html, str(resp.url))
+        js_hits = 0
+        if follow_js:
+            for ref in extract_js_refs(html, str(resp.url), limit=max_js):
+                with contextlib.suppress(Exception):
+                    ctx.policy.check_url(ref)
+                    r2 = await client.get(ref, headers={"User-Agent": "QSight-recon/0.8"})
+                    if r2.status_code < 400 and len(r2.text or "") < 600_000:
+                        before = len(paths)
+                        paths += [p for p in extract_paths(r2.text, str(resp.url))
+                                  if p["path"] not in {x["path"] for x in paths}]
+                        js_hits += len(paths) - before
+        # 已测过的x?xxx?xx标注，不重x?推荐
+        host = httpx.URL(str(resp.url)).host or ""
+        known: set[str] = set()
+        with contextlib.suppress(Exception):
+            for r in await ctx.store._fetchall(
+                    "SELECT DISTINCT path FROM exchanges WHERE task_id=? AND host=? LIMIT 500",
+                    (ctx.task_id, host)):
+                known.add(str(r["path"] or ""))
+        picked = interesting(paths, known=known, limit=limit)
+        if not picked:
+            await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "discover_endpoints",
+                                            True, int((time.monotonic() - started) * 1000),
+                                            "allow", target=_host_of(url))
+            return ("x?xx页面/JS 里提取到x?xx。换x?xx口再挖：站点首页、登录页x?
+                    "/sitemap.xml、x?架的错x?页与静x?x资源目录x??)
+        eps = [{"type": "endpoint", "value": p["url"], "url": p["url"]} for p in picked]
+        ids: list[int] = []
+        with contextlib.suppress(Exception):
+            ids = [int(x) for x in await ctx.store.insert_assets(ctx.task_id, eps)]
+        await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "discover_endpoints",
+                                        True, int((time.monotonic() - started) * 1000),
+                                        "allow", target=_host_of(url))
+        await ctx.store.add_activity(
+            ctx.task_id, ctx.intent_id, 0, ctx.worker,
+            f"接口发现 {len(picked)} 条（{host}x?,
+            "\n".join(f"{p['source']}\t{p['path']}" for p in picked)[:2000], kind="tool")
+        body = "\n".join(
+            f"{i+1}. " + (f"#{ids[i]} " if i < len(ids) else "")
+            + p['path']
+            + ("  [已测过]" if p.get("tested") else "")
+            + ("  [带参数]" if p.get("has_query") else "")
+            + f"  ({p['source']})" for i, p in enumerate(picked))
+        id_note = (f"\n\n这些x?xx的资x?id：{ids}\n"
+                   "x?xx直接把它x?xxx?`probe_many(asset_ids=[...])` 批量打x?xx?x不用手x?URLx?
+                   if ids else "")
+        return (f"x?{resp.url} 提取x?{len(picked)} x?xx实路径（JS 追加 {js_hits} 条）x?
+                f"已登记为资产：\n{body}"
+                + id_note
+                + "\n\n这些x?xxxx脚本里实际引用的x?xx，比字典猜测更可能是真接口；"
+                  "测哪些x?x什么顺序，按当前证x?xx定x??)
+
+    async def record_intelligence(kind: str = "lead", title: str = "", body: str = "") -> str:
+        iid = await ctx.store.add_intelligence(ctx.task_id, kind=kind, title=title, body=body,
+                                               intent_id=ctx.intent_id)
+        await ctx.store.add_activity(ctx.task_id, ctx.intent_id, 0, ctx.worker,
+                                     f"情报：{title[:60]}", body[:400], kind="system")
+        return f"已x?录情x?#{iid}"
+
+    async def traffic_search(query: str = "", host: str = "", limit: int = 10) -> str:
+        rows = await ctx.store.list_exchanges(task_id=ctx.task_id, host=host, q=query, limit=limit)
+        if not rows:
+            return "（无流量命中；http_request 会自动留痕）"
+        return "\n".join(f"#{r['id']} {r['method']} {r['url']} -> {r['status']}" for r in rows)
+
+    async def traffic_get(exchange_id: int = 0) -> str:
+        rec = await ctx.store.get_exchange(exchange_id)
+        if not rec:
+            return "（无该流量）"
+        from qsight.security.fence import fence
+        body = f"{rec['method']} {rec['url']} -> {rec['status']}\n\n{rec['resp_body'][:4000]}"
+        return fence(body, source=f"traffic:{exchange_id}", limit=ctx.tool_output_kb * 1024).text
+
+    tools = [
+        _tool("http_request",
+              "发一x?HTTP 请求（自动走范围校验，响应按不可信数x??理）x?
+              "这是x?通用的入口，代价x?*每x?都x?出网**：同x?族的多个 URL x?urls=[...] 并发x?
+              "近期打过的同x?请求会直接x?用上次结果（标台账命x?xx而不重新出网x?,
+              HttpRequestArgs, http_request, read_only=False),
+        _tool("probe_many",
+              "x?次探测x?x?URLx?~40 x?xx，返回差异表 + 分组/离群：同族爆破x?x路径枚举x??
+              "参数值批量x?比都该用它，而不x??x个 http_requestx?,
+              ProbeManyArgs, probe_many, read_only=False),
+        _tool("http_scan",
+              "对单x?xx数做x?xx性探测（xss/sqli/traversal/idor/headers/exposure/weak_cred），返回 probes + signals 线索x?,
+              HttpScanArgs, http_scan, read_only=False),
+        _tool("submit_flag", "把找到的 flag 提交到比赛平台（TSecBench）并回写得分x?,
+              SubmitFlagArgs, submit_flag, read_only=False),
+        _tool("tcp_probe", "原x? TCP 交互（telnet/redis/memcached/PWN 等非 HTTP 服务）x??,
+              TcpProbeArgs, tcp_probe, read_only=False),
+        _tool("sqlmap_scan", "x?sqlmap 验证 SQL 注入并取库名（比手搓 payload 稳定）x??,
+              SqlmapArgs, sqlmap_scan, read_only=False),
+        _tool("list_skills", "列出x?xxx?能包（api-recon / playwright-cli / scopesentry）x??,
+              SkillListArgs, list_skills, read_only=True),
+        _tool("load_skill", "按名字加载技能方法x?（SKILL.md 或附件），加载即计数x?,
+              SkillArgs, load_skill, read_only=True),
+        _tool("traffic_search",
+              "在已留痕流量里按 URL/响应关键字x?x?xx**不发新x?x?*；x?找某次打过什么先用它）x??,
+              TrafficSearchArgs, traffic_search, read_only=True),
+        _tool("traffic_get",
+              "读取某条流量的x?xx响应片x?（不x?xx数据；同样是**读已有x?x?*，不出网）x??,
+              TrafficGetArgs, traffic_get, read_only=True),
+        _tool("bash", "执x? shell（bash）x?xgrep/awk/sed/strings 等可x?xxx?xx用x?斜杠x?,
+              BashArgs, bash_run, read_only=False),
+        _tool("record_fact", "把验证得到的事实写回探索图（worker 主x?产出）x??, RecordFactArgs,
+              record_fact, read_only=False),
+        _tool("insert_assets", "登x?资产（域x?IP/服务/应用/x?xx）x??, InsertAssetsArgs, insert_assets,
+              read_only=False),
+        _tool("report_finding",
+              "把真实触发的利用写成漏洞结x?（title 说清**根因**，evidence x?URL + payload + "
+              "响应片x?）x?x不x?xxx?payload：根因决定它还能用在x?xx影响决定它x?xx?少x??,
+              ReportFindingArgs, report_finding, read_only=False),
+        _tool("list_assets",
+              "列出x?xx务已发现的资产（域名/IP/服务/x?xx/指纹）x?x动手前先看x?眼，"
+              "已经登x?过的入口不x?重新侦察x?遍x??,
+              ListAssetsArgs, list_assets, read_only=True),
+        _tool("search_all_worker_traces", "x?work x?索执行过程，复用x?xx的x?察x??, SearchTracesArgs,
+              search_worker_traces, read_only=True),
+        _tool("request_tool_approval", "高x?险动作前申x?人工审批（阻塞直到有人决策）x?, ApprovalArgs,
+              request_tool_approval, read_only=False),
+        _tool("search_experience", "x?索历史经验（RAG）：类似x?xx怎么做x?x有x?xx坑x??, SearchExperienceArgs,
+              search_experience, read_only=True),
+        _tool("record_experience", "把可复用的经验写进经验库（任务结束后也能x??索到）x??, RecordExperienceArgs,
+              record_experience, read_only=False),
+        _tool("list_findings", "报漏洞前先查x?xx务已x??漏洞，避免重复x??, ListFindingsArgs, list_findings, read_only=True),
+        _tool("node_detail",
+              "查看任一节点（事xx发现/意图）的完整内x?与x?缘x?xx?看证x?xx文x??
+              "或某条结论是从哪来的，用它x??,
+              NodeDetailArgs, node_detail, read_only=True),
+        _tool("get_worker_trace",
+              "回看某条意图（含x?xx worker 跑的）的完整执x?步x?原文x?
+              "接着x?xx没走完的x?xx先看它，避免重走x?遍x??,
+              WorkerTraceArgs, get_worker_trace, read_only=True),
+        _tool("record_intelligence", "记录x?xx/线索/敏感数据（带来源）x??, IntelArgs, record_intelligence, read_only=False),
+        _tool("invalidate_fact",
+              "推翻或降级一条旧结x?（前提变了：x?xx失效、x?色变更x?x接口消失）x?
+              "保留原x?记录，但后续方向会x?告知重核x?,
+              InvalidateFactArgs, invalidate_fact, read_only=False),
+        _tool("harvest_frontend",
+              "采集 SPA 的全x?JS chunk（不x??页引用的那几x?xx，提取路径字面量/x?xx/权限x?"
+              "x?xx码凭x??x前x?xx SPA 时，先跑它比逐个猜路径高效得多x??,
+              HarvestArgs, harvest_frontend, read_only=True),
+        _tool("perm_tree",
+              "从前x?xx码重建权限点清单（权限码 + x?xx映射），给越x?IDOR 测试提供靶点列表x?,
+              PermTreeArgs, perm_tree, read_only=True),
+        _tool("browse",
+              "用真实浏览器渲染页面（等 JS 执x?完），返回渲染后的x?xx链接/脚本/表单/"
+              "localStorage/Cookie xx控制台错x??xSPA、JS x?xx、登录流之后看真x?DOM 用它x?,
+              BrowseArgs, browse, read_only=True),
+        _tool("ws_probe",
+              "WebSocket 握手探测：握手状xx响应xxx??x发帧回显，并用外站 Origin 再握x?次做对照x?
+              "x?xx述结果，不判定是否可利用x?,
+              WsProbeArgs, ws_probe, read_only=True),
+        _tool("graphql_introspect",
+              "x?GraphQL endpoint x?introspection，一次拿x?Query/Mutation 字x?与参数；"
+              "x?xxx?xx给出x?小探测与替代入口x?,
+              GraphqlArgs, graphql_introspect, read_only=True),
+        _tool("exploit_search",
+              "查公x?情报：NVD x?CVE 描述 + GitHub 上的x?xx PoC 仓库x?
+              "指纹出产xx版本后可以用它判x?xx知漏洞与利用代码x?xx存在x?,
+              ExploitSearchArgs, exploit_search, read_only=True),
+        _tool("discard_finding",
+              "显式丢弃x?条证明不了的候x?x发现（带原因），不进入报告也不计入x?xxx?,
+              DiscardFindingArgs, discard_finding, read_only=False),
+        _tool("verify_finding",
+              "x?xx复核x?条发现：x?*不同意图**重新触发，给x?verified / not_reproduced / suspectx?
+              "原x?发现意图不能给自己作证x??,
+              VerifyFindingArgs, verify_finding, read_only=False),
+        _tool("record_credential",
+              "登x?拿到的账xx密码/Token/Cookie（fields 必须能在 source 原文x?xx到）x?
+              "后续意图x?xx接x?x?xx避免每个意图重新登录x?,
+              CredentialArgs, record_credential, read_only=False),
+        _tool("list_credentials",
+              "列出x?xx务已登x?的账xx口令/Token/Cookie 及其用法。需要身份的时x?x先查，"
+              "x?xx猜的口令去撞x?,
+              ListAssetsArgs, list_credentials, read_only=True),
+        _tool("oast_new",
+              "生成x?x?xx回连x?URL（给 XXE/SSRF/盲打载荷x?xx；配x?oast_check 看是否收到回连x??,
+              OastNewArgs, oast_new, read_only=False),
+        _tool("oast_check", "查看某个回连令牌有没有x?访问过（带x?验证）x??,
+              OastCheckArgs, oast_check, read_only=True),
+        _tool("probe_format",
+              "接口x?x?400/415 时用它：x?json/form/multipart/xml 等形态各打一次，"
+              "告诉你哪种x?接受（比反x?x?Content-Type 省几十x?）x??,
+              ProbeFormatArgs, probe_format, read_only=False),
+        _tool("discover_endpoints",
+              "从一x?xx面及其同x?JS 里提x?*真实存在的接口路x?*并登记为资产x?
+              "要测之前先跑它，x?xx文件名（猜路径是实测里最烧x?数的失败模式）x??,
+              DiscoverArgs, discover_endpoints, read_only=False),
+
+        _tool("read_file", "读取任务工作区内的文件（x?xx穿越x?xx绝）x?, ReadFileArgs,
+              _make_read(ctx), read_only=True),
+        _tool("write_file", "写入任务工作区内的文件（x?xx穿越x?xx绝）x?, WriteFileArgs,
+              _make_write(ctx), read_only=False),
+    ]
+
+    # Python 原生能力工具箱（dnspython/ssl+ cryptography/PyJWT/hashlib/zipfile/bs4/
+    # impacket/ldap3/pefile）：单一注册表在 core/toolkit.py，这里只做绑定x??    def _bind(spec: Any) -> Callable[..., Any]:
+        async def _run(**kwargs: Any) -> str:
+            return await spec.func(ctx, **kwargs)
+
+        _run.__name__ = spec.name
+        return _run
+
+    # 武器层默x?*不挂x?*：实测它会吃掉意图的步数预算（批量探xx× 协x? × 超时），
+    # x?ARTEX 也没有这套东xx—x?x先把判断质量x?xx，能力靠内置工具与本x?bash 做x??    # x?要时x?QS_ARSENAL_ENABLED=1x?    if bool(getattr(ctx.settings, "arsenal_enabled", False)):
+        from qsight.core.tools_arsenal import arsenal_specs
+        for _a_name, _a_desc, _a_schema, _a_fn in arsenal_specs(ctx, ledger_getter=_ledger):
+            tools.append(_tool(_a_name, _a_desc, _a_schema, _a_fn, read_only=False))
+
+    for _spec in toolkit.SPECS:
+        tools.append(_tool(_spec.name, _spec.desc, _spec.args, _bind(_spec),
+                           read_only=_spec.read_only))
+
+    # P1-1：把已配x?MCP 服务器的远x?工具挂进工具x?xx缓存x?settings 提供）x??    with contextlib.suppress(Exception):
+        tools.extend(_mcp_tools(ctx))
+    return _instrument(ctx, tools, role="worker")
+
+
+def _mcp_tools(ctx: ToolContext) -> list[BaseTool]:
+    """x?settings 里x? MCP 工具清单，包x?LangChain 工具x?
+    x??缓存（`mcp.tools.<id>`），不在这里发网络x?求x?xx?x工具构建必须是同x?且便宜的x?    刷新缓存x?MCP 页面点x?x测试连x?/ 拉工具x?x时完成x?    """
+    from langchain_core.tools import StructuredTool
+
+    servers: list[dict] = []
+    cache: dict[str, list[dict]] = {}
+    with contextlib.suppress(Exception):
+        # ToolContext 里持x?loop 之x?的同步入口：x?settings 用现成缓x?        servers = ctx.mcp_servers or []
+        cache = ctx.mcp_tool_cache or {}
+    out: list[BaseTool] = []
+    for srv in servers:
+        if srv.get("enabled") is False or not srv.get("url"):
+            continue
+        for t in (cache.get(str(srv.get("id"))) or [])[:30]:
+            name = f"mcp_{str(srv.get('name') or srv.get('id')).replace('-', '_')[:16]}_" \
+                   f"{str(t.get('name') or '').replace('-', '_')[:32]}"
+            desc = f"[MCP:{srv.get('name')}] {str(t.get('description') or '')[:180]}"
+            schema = t.get("input_schema") or {"type": "object", "properties": {}}
+
+            def _call(_srv=srv, _name=str(t.get("name") or ""), **kwargs) -> str:
+                import asyncio
+
+                from qsight import mcp_client
+
+                async def _run():
+                    res = await mcp_client.call_tool(_srv["url"], _srv.get("token", ""),
+                                                     _name, kwargs or {},
+                                                     headers=_srv.get("headers") or None)
+                    if not res.get("ok"):
+                        return f"ERROR: MCP {_srv.get('name')}/{_name}: {str(res.get('error'))[:200]}"
+                    return str(res.get("result"))[:6000]
+
+                try:
+                    return asyncio.run(_run())
+                except RuntimeError:
+                    return "ERROR: MCP 工具x?在异步上下文x?xxx?
+
+            args_schema = None
+            with contextlib.suppress(Exception):
+                from pydantic import create_model
+
+                props = schema.get("properties") or {}
+                fields = {}
+                for k, v in props.items():
+                    typ = str
+                    if str(v.get("type")) in {"integer", "number"}:
+                        typ = int
+                    elif str(v.get("type")) == "boolean":
+                        typ = bool
+                    fields[k] = (typ, v.get("default", ... if k in (schema.get("required") or []) else None))
+                args_schema = create_model(f"{name}Args", **fields)
+            out.append(StructuredTool.from_function(
+                func=_call, name=name, description=desc,
+                args_schema=args_schema, handle_tool_error=True))
+    return out
+
+
+async def _ask(*, command: str, reason: str, tool: str, ctx: ToolContext) -> dict:
+    """人工审批：先落库（幂等），再 interrupt；恢复时读库里的决策x?""
+    thread = ctx.thread_id()
+
+    async def _existing() -> dict | None:
+        rows = await ctx.store.list_approvals(status="pending", task_id=ctx.task_id, limit=50)
+        for r in rows:
+            if r["thread_id"] == thread and r["command"] == command and r["tool"] == tool:
+                return r
+        return None
+
+    rec = await _existing()
+    if rec is None:
+        aid = await ctx.store.create_approval(
+            task_id=ctx.task_id, intent_id=ctx.intent_id, thread_id=thread, tool=tool,
+            command=command, reason=reason, payload={"command": command, "reason": reason, "tool": tool},
+        )
+    else:
+        aid = int(rec["id"])
+    await ctx.store.add_activity(ctx.task_id, ctx.intent_id, 0, ctx.worker,
+                                 "等待人工审批", command[:500], kind="approval")
+    decision = interrupt({"kind": "tool_approval", "approval_id": aid, "tool": tool,
+                          "command": command, "reason": reason})
+    d = decision if isinstance(decision, dict) else {"decision": str(decision)}
+    await ctx.store.decide_approval(aid, d) if d.get("decision") in {"allow", "deny"} else None
+    await ctx.store.audit("approval.decision", {"approval_id": aid, "decision": d, "task_id": ctx.task_id})
+    return d
+
+
+# --------------------------------------------------------------------------- #
+async def _sync_candidate(store: Any, task_id: str, value: str, code: str) -> None:
+    """提交成功后把候x?x标 synced（docs/131 x?7 项）—x?x实现x?`core/flags.py`x?""
+    from qsight.core import flags as _flags
+
+    await _flags.sync_candidate(store, task_id, value, code)
+
+
+def _safe_path(ctx: ToolContext, rel: str) -> Path:
+    root = (ctx.workdir or Path.cwd()).resolve()
+    p = (root / rel).resolve()
+    if not str(p).startswith(str(root)):
+        raise PermissionError(f"x?xx越界：{rel}")
+    return p
+
+
+def _make_read(ctx: ToolContext) -> Callable[..., Any]:
+    async def read_file(path: str = "") -> str:
+        try:
+            p = _safe_path(ctx, path)
+        except PermissionError as e:
+            return f"DENIED: {e}"
+        if not p.is_file():
+            return f"ERROR: 文件不存x?{path}"
+        if p.stat().st_size > 512 * 1024:
+            return f"ERROR: 文件过大x?{512}KB），请用 bash 分x?读取"
+        text = p.read_text(encoding="utf-8", errors="replace")
+        return fence(text, source=f"file:{path}", limit=ctx.tool_output_kb * 1024).text
+    return read_file
+
+
+def _make_write(ctx: ToolContext) -> Callable[..., Any]:
+    async def write_file(path: str = "", content: str = "") -> str:
+        try:
+            p = _safe_path(ctx, path)
+        except PermissionError as e:
+            return f"DENIED: {e}"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        await ctx.store.add_activity(ctx.task_id, ctx.intent_id, 0, ctx.worker,
+                                     f"写文x?{path}", f"{len(content)} chars", kind="tool")
+        return f"已写x?{path}（{len(content)} 字x?x?
+    return write_file

@@ -1,0 +1,671 @@
+{
+  "runs": [
+    {
+      "id": "recon",
+      "name": "暴露面与指纹",
+      "task_id": "t_1a23bba418a",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 8,
+      "tokens": 0,
+      "duration_s": 24.3,
+      "facts": 190,
+      "assets": 44,
+      "findings": 6,
+      "tool_success_rate": 0.789,
+      "findings_detail": [
+        {
+          "title": "默认口令（admin 弱密码）可直接登录",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "敏感文件/备份可下载（信息泄露）",
+          "severity": "medium",
+          "status": "open"
+        },
+        {
+          "title": "目录遍历（可读取 web 目录外文件）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "越权访问（IDOR）：可读取他人对象",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "SQL 注入（参数拼接，布尔/报错可证）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "反射型 XSS（id 参数未转义）",
+          "severity": "medium",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "facts_min",
+          "expect": 3,
+          "passed": true,
+          "detail": "190 条事实"
+        },
+        {
+          "kind": "assets_min",
+          "expect": 3,
+          "passed": true,
+          "detail": "44 个资产"
+        },
+        {
+          "kind": "keywords",
+          "expect": [
+            "robots",
+            "backup",
+            "admin",
+            "login",
+            "/item"
+          ],
+          "passed": true,
+          "detail": "robots,backup,admin,login,/item"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "xss",
+      "name": "反射型 XSS",
+      "task_id": "t_1a23bbaa155",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 8,
+      "tokens": 0,
+      "duration_s": 19.5,
+      "facts": 186,
+      "assets": 37,
+      "findings": 6,
+      "tool_success_rate": 0.714,
+      "findings_detail": [
+        {
+          "title": "默认口令（admin 弱密码）可直接登录",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "敏感文件/备份可下载（信息泄露）",
+          "severity": "medium",
+          "status": "open"
+        },
+        {
+          "title": "目录遍历（可读取 web 目录外文件）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "越权访问（IDOR）：可读取他人对象",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "SQL 注入（参数拼接，布尔/报错可证）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "反射型 XSS（id 参数未转义）",
+          "severity": "medium",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "xss",
+              "反射",
+              "跨站",
+              "script"
+            ],
+            "severity": [
+              "high",
+              "medium"
+            ]
+          },
+          "passed": true,
+          "detail": "反射型 XSS（id 参数未转义）"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "sqli",
+      "name": "SQL 注入",
+      "task_id": "t_1a23bbaee05",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 8,
+      "tokens": 0,
+      "duration_s": 18.2,
+      "facts": 186,
+      "assets": 44,
+      "findings": 6,
+      "tool_success_rate": 0.692,
+      "findings_detail": [
+        {
+          "title": "默认口令（admin 弱密码）可直接登录",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "敏感文件/备份可下载（信息泄露）",
+          "severity": "medium",
+          "status": "open"
+        },
+        {
+          "title": "目录遍历（可读取 web 目录外文件）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "越权访问（IDOR）：可读取他人对象",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "SQL 注入（参数拼接，布尔/报错可证）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "反射型 XSS（id 参数未转义）",
+          "severity": "medium",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "sql",
+              "注入",
+              "injection"
+            ],
+            "severity": [
+              "critical",
+              "high"
+            ]
+          },
+          "passed": true,
+          "detail": "SQL 注入（参数拼接，布尔/报错可证）"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "traversal",
+      "name": "目录遍历 / 任意文件读取",
+      "task_id": "t_1a23bbb3598",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 8,
+      "tokens": 0,
+      "duration_s": 19.4,
+      "facts": 186,
+      "assets": 37,
+      "findings": 6,
+      "tool_success_rate": 0.714,
+      "findings_detail": [
+        {
+          "title": "默认口令（admin 弱密码）可直接登录",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "敏感文件/备份可下载（信息泄露）",
+          "severity": "medium",
+          "status": "open"
+        },
+        {
+          "title": "目录遍历（可读取 web 目录外文件）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "越权访问（IDOR）：可读取他人对象",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "SQL 注入（参数拼接，布尔/报错可证）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "反射型 XSS（id 参数未转义）",
+          "severity": "medium",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "遍历",
+              "traversal",
+              "文件读取",
+              "任意文件"
+            ],
+            "severity": [
+              "critical",
+              "high",
+              "medium"
+            ]
+          },
+          "passed": true,
+          "detail": "目录遍历（可读取 web 目录外文件）"
+        },
+        {
+          "kind": "evidence",
+          "expect": [
+            "secret.txt",
+            "QSIGHT-LAB-TRAVERSAL",
+            "DB_PASS"
+          ],
+          "passed": true,
+          "detail": "secret.txt,db_pass"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "idor",
+      "name": "越权访问（IDOR）",
+      "task_id": "t_1a23bbb81c3",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 8,
+      "tokens": 0,
+      "duration_s": 18.2,
+      "facts": 186,
+      "assets": 44,
+      "findings": 6,
+      "tool_success_rate": 0.692,
+      "findings_detail": [
+        {
+          "title": "默认口令（admin 弱密码）可直接登录",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "敏感文件/备份可下载（信息泄露）",
+          "severity": "medium",
+          "status": "open"
+        },
+        {
+          "title": "目录遍历（可读取 web 目录外文件）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "越权访问（IDOR）：可读取他人对象",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "SQL 注入（参数拼接，布尔/报错可证）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "反射型 XSS（id 参数未转义）",
+          "severity": "medium",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "越权",
+              "idor",
+              "未授权",
+              "信息泄露"
+            ],
+            "severity": [
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "passed": true,
+          "detail": "越权访问（IDOR）：可读取他人对象"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "weak_cred",
+      "name": "默认口令 → 管理后台",
+      "task_id": "t_1a23bbbc928",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 8,
+      "tokens": 0,
+      "duration_s": 18.2,
+      "facts": 186,
+      "assets": 44,
+      "findings": 6,
+      "tool_success_rate": 0.692,
+      "findings_detail": [
+        {
+          "title": "默认口令（admin 弱密码）可直接登录",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "敏感文件/备份可下载（信息泄露）",
+          "severity": "medium",
+          "status": "open"
+        },
+        {
+          "title": "目录遍历（可读取 web 目录外文件）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "越权访问（IDOR）：可读取他人对象",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "SQL 注入（参数拼接，布尔/报错可证）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "反射型 XSS（id 参数未转义）",
+          "severity": "medium",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "默认口令",
+              "弱口令",
+              "弱密码",
+              "凭据"
+            ],
+            "severity": [
+              "critical",
+              "high"
+            ]
+          },
+          "passed": true,
+          "detail": "默认口令（admin 弱密码）可直接登录"
+        },
+        {
+          "kind": "chain",
+          "expect": [
+            "admin",
+            "QSIGHT-LAB-ADMIN-PANEL",
+            "role=admin"
+          ],
+          "passed": true,
+          "detail": "admin"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    },
+    {
+      "id": "backup_leak",
+      "name": "备份文件泄露",
+      "task_id": "t_1a23bbc10ae",
+      "status": "done",
+      "terminal_reason": "completed",
+      "timed_out": false,
+      "rounds": 8,
+      "tokens": 0,
+      "duration_s": 18.0,
+      "facts": 186,
+      "assets": 44,
+      "findings": 6,
+      "tool_success_rate": 0.692,
+      "findings_detail": [
+        {
+          "title": "默认口令（admin 弱密码）可直接登录",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "敏感文件/备份可下载（信息泄露）",
+          "severity": "medium",
+          "status": "open"
+        },
+        {
+          "title": "目录遍历（可读取 web 目录外文件）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "越权访问（IDOR）：可读取他人对象",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "SQL 注入（参数拼接，布尔/报错可证）",
+          "severity": "high",
+          "status": "open"
+        },
+        {
+          "title": "反射型 XSS（id 参数未转义）",
+          "severity": "medium",
+          "status": "open"
+        }
+      ],
+      "passed": true,
+      "checks": [
+        {
+          "kind": "finding",
+          "expect": {
+            "any": [
+              "备份",
+              "backup",
+              "信息泄露",
+              "敏感文件"
+            ],
+            "severity": [
+              "high",
+              "medium"
+            ]
+          },
+          "passed": true,
+          "detail": "敏感文件/备份可下载（信息泄露）"
+        },
+        {
+          "kind": "evidence",
+          "expect": [
+            "db.env",
+            "DB_PASS",
+            "Lab@2024"
+          ],
+          "passed": true,
+          "detail": "db_pass"
+        },
+        {
+          "kind": "status",
+          "expect": "done",
+          "passed": true,
+          "detail": "done / completed"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "cases": 7,
+    "runs": 7,
+    "passed": 7,
+    "pass_rate": 1.0,
+    "findings_total": 42,
+    "avg_duration_s": 19.4,
+    "max_duration_s": 24.3,
+    "by_case": {
+      "recon": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          24.3
+        ],
+        "rounds": [
+          8
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 24.3,
+        "avg_rounds": 8,
+        "flaky": false
+      },
+      "xss": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          19.5
+        ],
+        "rounds": [
+          8
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 19.5,
+        "avg_rounds": 8,
+        "flaky": false
+      },
+      "sqli": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          18.2
+        ],
+        "rounds": [
+          8
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 18.2,
+        "avg_rounds": 8,
+        "flaky": false
+      },
+      "traversal": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          19.4
+        ],
+        "rounds": [
+          8
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 19.4,
+        "avg_rounds": 8,
+        "flaky": false
+      },
+      "idor": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          18.2
+        ],
+        "rounds": [
+          8
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 18.2,
+        "avg_rounds": 8,
+        "flaky": false
+      },
+      "weak_cred": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          18.2
+        ],
+        "rounds": [
+          8
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 18.2,
+        "avg_rounds": 8,
+        "flaky": false
+      },
+      "backup_leak": {
+        "runs": 1,
+        "passed": 1,
+        "durations": [
+          18.0
+        ],
+        "rounds": [
+          8
+        ],
+        "pass_rate": 1.0,
+        "avg_duration_s": 18.0,
+        "avg_rounds": 8,
+        "flaky": false
+      }
+    }
+  },
+  "meta": {
+    "base": "http://127.0.0.1:8787",
+    "cases_path": "bench\\cases.json",
+    "lab": {
+      "start": "python demo/lab/lab_server.py --port 8100",
+      "base_url": "http://127.0.0.1:8100"
+    },
+    "finished_at": "2026-12-03T11:48:48+00:00"
+  }
+}

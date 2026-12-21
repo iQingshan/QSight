@@ -1,0 +1,65 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="440" viewBox="0 0 1600 440" role="img" aria-label="QSight — Evidence-first autonomous security assessment platform">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#05070d"/><stop offset="0.55" stop-color="#0a1020"/><stop offset="1" stop-color="#07141a"/>
+    </linearGradient>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="0.55" stop-color="#b9e8ff"/><stop offset="1" stop-color="#68f0d0"/>
+    </linearGradient>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#3dd6ff"/><stop offset="1" stop-color="#8c7dff"/>
+    </linearGradient>
+    <radialGradient id="glowA" cx="0.18" cy="0.2" r="0.6"><stop offset="0" stop-color="#1ac7ff" stop-opacity="0.25"/><stop offset="1" stop-color="#1ac7ff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="glowB" cx="0.9" cy="0.8" r="0.55"><stop offset="0" stop-color="#7b61ff" stop-opacity="0.22"/><stop offset="1" stop-color="#7b61ff" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="64" height="64" patternUnits="userSpaceOnUse"><path d="M64 0H0V64" fill="none" stroke="#9ecbff" stroke-opacity="0.055"/></pattern>
+    <filter id="soft"><feGaussianBlur stdDeviation="22"/></filter>
+    <style>
+      .eyebrow { font: 600 15px/1.2 'Segoe UI', Arial, sans-serif; letter-spacing: 4px; fill: #7da8bd; }
+      .brand { font: 800 146px/1 'Segoe UI', Arial, sans-serif; letter-spacing: -8px; fill: url(#brand); }
+      .tag { font: 500 25px/1.5 'Segoe UI', Arial, sans-serif; fill: #c8d9e7; }
+      .small { font: 500 16px/1.4 'Segoe UI', Arial, sans-serif; fill: #688196; }
+      .mono { font: 600 14px/1.4 Consolas, Monaco, monospace; fill: #8be9d2; letter-spacing: 1.6px; }
+      .node { font: 600 16px/1.4 'Segoe UI', Arial, sans-serif; fill: #d9e9f5; }
+      .dim { font: 500 13px/1.4 Consolas, Monaco, monospace; fill: #6f879b; }
+    </style>
+  </defs>
+  <rect width="1600" height="440" fill="url(#bg)"/>
+  <rect width="1600" height="440" fill="url(#grid)"/>
+  <rect width="1600" height="440" fill="url(#glowA)"/>
+  <rect width="1600" height="440" fill="url(#glowB)"/>
+  <path d="M0 372H1600" stroke="url(#line)" stroke-opacity="0.35"/>
+  <path d="M0 373H930" stroke="url(#line)" stroke-width="2"/>
+
+  <!-- brand mark -->
+  <g transform="translate(74 70)">
+    <rect x="0" y="0" width="72" height="72" rx="20" fill="#0b1724" stroke="#2a7b98" stroke-opacity="0.8"/>
+    <path d="M38 18a20 20 0 1 0 14 34l10 10" fill="none" stroke="#72e7d1" stroke-width="7" stroke-linecap="round"/>
+    <circle cx="39" cy="39" r="5" fill="#e8fbff"/>
+  </g>
+
+  <text x="168" y="86" class="eyebrow">AUTONOMOUS SECURITY ASSESSMENT PLATFORM</text>
+  <text x="160" y="205" class="brand">QSight</text>
+  <text x="168" y="270" class="tag">Evidence-first autonomy, engineered as a recoverable state machine.</text>
+  <text x="168" y="306" class="small">Goal → Evidence → Proof → Impact → Report  ·  Scope-safe by design  ·  Built to resume, verify and explain.</text>
+
+  <!-- state machine motif -->
+  <g transform="translate(1130 88)">
+    <rect x="0" y="0" width="400" height="266" rx="22" fill="#06111a" fill-opacity="0.72" stroke="#2c4d62" stroke-opacity="0.8"/>
+    <text x="28" y="38" class="mono">TASK_LIFECYCLE</text>
+    <line x1="28" y1="54" x2="372" y2="54" stroke="#234151"/>
+    <g>
+      <circle cx="48" cy="96" r="6" fill="#61e3ce"/><text x="70" y="101" class="node">Triage</text><text x="255" y="101" class="dim">10m · coverage</text>
+      <circle cx="48" cy="139" r="6" fill="#47bfff"/><text x="70" y="144" class="node">Deep dive</text><text x="255" y="144" class="dim">evidence-gated</text>
+      <circle cx="48" cy="182" r="6" fill="#8b7dff"/><text x="70" y="187" class="node">Verify</text><text x="255" y="187" class="dim">deterministic first</text>
+      <circle cx="48" cy="225" r="6" fill="#ffd166"/><text x="70" y="230" class="node">Report</text><text x="255" y="230" class="dim">proof + gaps</text>
+    </g>
+    <path d="M48 104V131M48 147V174M48 190V217" stroke="#2d5b73" stroke-width="2"/>
+  </g>
+
+  <!-- footer chips -->
+  <g transform="translate(168 350)">
+    <rect x="0" y="0" width="120" height="30" rx="15" fill="#0b1a25" stroke="#275166"/><text x="19" y="20" class="dim">0.4.0-beta.1</text>
+    <rect x="132" y="0" width="94" height="30" rx="15" fill="#0b1a25" stroke="#275166"/><text x="151" y="20" class="dim">Python 3.11+</text>
+    <rect x="238" y="0" width="122" height="30" rx="15" fill="#0b1a25" stroke="#275166"/><text x="256" y="20" class="dim">LangGraph · FastAPI</text>
+  </g>
+</svg>

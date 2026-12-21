@@ -1,0 +1,36 @@
+services:
+  qsight:
+    build: .
+    image: qsight:local
+    container_name: qsight
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      QS_HOST: 0.0.0.0
+      QS_PORT: "8787"
+      QS_DATA_DIR: /data
+      QS_SKILLS_DIR: /data/skills
+      QS_LLM_PROVIDER: ${QS_LLM_PROVIDER:-mock}
+      QS_LLM_MODEL: ${QS_LLM_MODEL:-}
+      QS_LLM_API_KEY: ${QS_LLM_API_KEY:-}
+      QS_LLM_BASE_URL: ${QS_LLM_BASE_URL:-}
+      QS_REQUIRE_LOGIN: ${QS_REQUIRE_LOGIN:-false}
+      QS_ADMIN_PASSWORD: ${QS_ADMIN_PASSWORD:-}
+      QS_JWT_SECRET: ${QS_JWT_SECRET:-}
+      QS_ALLOW_PRIVATE_TARGETS: ${QS_ALLOW_PRIVATE_TARGETS:-false}
+      QS_BASH_REQUIRES_APPROVAL: "true"
+    volumes:
+      - ./data:/data
+    # 安全加固
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 4g
+    pids_limit: 512
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
