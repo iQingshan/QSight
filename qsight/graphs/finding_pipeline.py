@@ -198,6 +198,17 @@ async def process_finding(ctx: Any, finding_id: int) -> None:
                                            {"finding_id": fid, "result": "verified",
                                             "note": "自动 LLM 复测复现"},
                                            actor="verifier", ref=f"finding:{fid}")
+                else:
+                    # docs/359 P0-2：复测 reproduced 但 proof gate 不足 → 写显式 gap，
+                    # 不能把“复现成功”静默丢成 candidate/suspect。
+                    from qsight.core.proof_gate import record_proof_gap
+
+                    await record_proof_gap(
+                        store, tid, fid, source="retester.reproduced",
+                        detail="复测 reproduced，但 finding 缺少 proof_level>=3 + "
+                               "evidence_quotes（或有反证），未升级 verified；"
+                               "请用 verify_finding(positive/negative/oracle/proof_level/"
+                               "evidence_quotes) 补全。")
             elif has_report:
                 await _clear_tries(store, tid, fid)
                 return                                  # 已 verified 且有报告 → 无需处理

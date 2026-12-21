@@ -451,6 +451,7 @@ def _finding_line(f: dict[str, Any], proofs: dict[int, list[dict[str, Any]]],
     return (
         f"- **#{fid}** [{_severity(f) or 'unknown'}] {_txt(f.get('title'), 140)} — {label}；"
         f"verify_state=`{_state(f)}`，impact_state=`{_txt(f.get('impact_state') or 'suspected', 40)}`，"
+        f"disposition=`{_txt(f.get('disposition') or f.get('status') or 'open', 20)}`，"
         f"proof_level={int(f.get('proof_level') or 0)}，report={'有' if report_chars else '缺失'}"
         f"（{report_chars} 字符）；证据引用：{ref_text}"
     )

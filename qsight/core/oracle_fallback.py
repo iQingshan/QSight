@@ -8,12 +8,12 @@ has been tried and none separated the positive/negative controls:
 * the failure is recorded as an **oracle failure** (its own ledger, plus a
   narrow ``negative_evidence`` record when a store is available).  It is never
   written as a stable ``oracle_gate`` control, so the gate stays shut;
-* the response suggests the next oracle *type* to try (``callback`` / ``file``
-  / ``boolean`` / ``timing``) with a concrete next action; once the same
-  oracle/predicate/modes fails again, or the hypothesis has burned through its
-  bounded attempts, the current hypothesis is **blocked** via
+* the response suggests at most **one** explicit fallback oracle *type*
+  (``callback`` / ``file`` / ``boolean`` / ``timing``) with a concrete next
+  action; once that one fallback is used and fails again (or the same plan is
+  repeated), the current hypothesis is **blocked** via
   ``hypothesis_engine.block_hypothesis`` and the next action points at
-  ``hypothesis_engine.next_action`` / ``unblock_mainline``;
+  ``hypothesis_engine.next_action`` / ``unblock_mainline`` / a new oracle type;
 * identical retries are bounded: the runtime refuses to re-probe an exhausted
   plan unless the caller explicitly asks for one bounded ``retry``; a repeated
   plan is escalated to a block instead of looping.
@@ -45,9 +45,11 @@ PENDING_TTL_S = 1800.0
 #: are exhausted.  ``timing`` is deliberately distinct from the auto ``time``
 #: mode: it means a re-calibrated, explicitly-thresholded timing oracle.
 FALLBACK_TYPES = ("callback", "file", "boolean", "timing")
-#: One new/retuned attempt per fallback type + the original auto attempt; an
-#: identical repeat is stopped earlier (see ``same_fingerprint_before``).
-MAX_FAILURES_PER_HYPOTHESIS = len(FALLBACK_TYPES) + 1
+#: Unstable -> only ONE explicit fallback is allowed.  A second exhausted
+#: failure in the same hypothesis/plan scope must switch hypothesis or oracle
+#: type instead of being offered another fallback.
+MAX_FALLBACKS_PER_HYPOTHESIS = 1
+MAX_FAILURES_PER_HYPOTHESIS = MAX_FALLBACKS_PER_HYPOTHESIS + 1
 FALLBACK_LABELS = {
     "callback": "带外回调 oracle（callback / OAST）",
     "file": "本地文件/落盘标记 oracle（file）",
@@ -614,9 +616,11 @@ async def record_oracle_failure(
 
     used_type = normalize_fallback_type(fallback_type)
     params_sig = _params_signature(plan)
-    base_fp = _fingerprint(session_id=session_id, epoch=epoch, target=target,
-                           predicate=predicate, oracle_kind=oracle_kind,
-                           tried_modes=tried_modes, params_sig=params_sig)
+    # ``base_fp`` must match ``oracle_fallback.plan_fingerprint(plan, transport)``
+    # (used by ``blocked_plan``): use the plan's full mode_order instead of the
+    # possibly subset ``tried_modes`` so re-planning identical arguments is
+    # detected as the same plan.
+    base_fp = plan_fingerprint(plan, transport)
     fp_modes = list(tried_modes)
     if used_type:
         fp_modes.append(f"fallback:{used_type}")
@@ -638,23 +642,43 @@ async def record_oracle_failure(
     suggestions = suggest_oracle_types(
         tried_modes=tried_for_suggest, already_suggested=prior_suggested, match=match)
 
-    escalate = (same_before >= 1
-                or failures_before + 1 >= MAX_FAILURES_PER_HYPOTHESIS
-                or not suggestions)
+    fallbacks_used = failures_before
+    fallback_allowed = bool(fallbacks_used < MAX_FALLBACKS_PER_HYPOTHESIS)
+    escalate = (same_before >= 1 or not fallback_allowed or not suggestions)
     if same_before >= 1:
         why = "同一 oracle/判据/模式组合已经失败过，禁止原样重复"
-    elif failures_before + 1 >= MAX_FAILURES_PER_HYPOTHESIS:
-        why = f"当前假设已累计 {MAX_FAILURES_PER_HYPOTHESIS} 次 oracle 失败"
+        if not fallback_allowed:
+            why += "；唯一一次 fallback 已用尽，必须换 hypothesis 或换 oracle 类型"
+    elif not fallback_allowed:
+        why = (f"唯一一次 fallback 已用尽（允许 {MAX_FALLBACKS_PER_HYPOTHESIS} 次）；"
+               "必须换 hypothesis 或换 oracle 类型")
     elif not suggestions:
         why = "没有未尝试的 fallback oracle 类型"
     else:
-        why = "自动切换 oracle 类型"
+        why = "允许一次显式 fallback：自动切换 oracle 类型"
 
     seq = _as_int(doc.get("seq"), 0) + 1
     fallback = suggestions[0] if (not escalate and suggestions) else None
     blocked = False
     block_error = ""
     mainline_evidence = False
+    plan_binding: dict[str, str] = {}
+    try:
+        from qsight.core import oracle_gate as _gate
+
+        plan_binding = _gate.plan_binding(plan, transport)
+        # Any later same-plan unstable result revokes/downgrades old stable
+        # records (runtime also appends an explicit unstable downgrade record).
+        _gate.invalidate_stable(
+            ctx, fingerprint=plan_binding.get("fingerprint", ""),
+            plan_hash=plan_binding.get("plan_hash", ""),
+            session_id=plan_binding.get("session_id", ""),
+            target=plan_binding.get("target", ""),
+            predicate=plan_binding.get("predicate", ""),
+            reason=f"later same-plan unstable (oracle failure #{seq}): {why}",
+            now=ts)
+    except Exception:                                             # noqa: BLE001
+        plan_binding = {}
     event: dict[str, Any] = {
         "id": seq,
         "at": _now_iso(ts),
@@ -664,6 +688,8 @@ async def record_oracle_failure(
         "epoch": epoch,
         "fingerprint": fp,
         "base_fingerprint": base_fp,
+        "plan_hash": plan_binding.get("plan_hash", ""),
+        "plan_fingerprint": plan_binding.get("fingerprint", ""),
         "scope_key": scope_key,
         "target": target,
         "predicate": predicate,
@@ -677,6 +703,11 @@ async def record_oracle_failure(
         "hypothesis_id": hid,
         "hypothesis": claim,
         "fallback_type": str(fallback["type"]) if fallback else "",
+        "fallback_allowed": bool(not escalate and fallback is not None),
+        "fallback_limit": MAX_FALLBACKS_PER_HYPOTHESIS,
+        "fallbacks_used": fallbacks_used,
+        "fallbacks_remaining": (max(0, MAX_FALLBACKS_PER_HYPOTHESIS - fallbacks_used)
+                                if not escalate else 0),
         "suggested_types": [str(s["type"]) for s in suggestions],
         "suggestions": suggestions[:4],
         "attempt_before": failures_before,
@@ -719,6 +750,10 @@ async def record_oracle_failure(
             "reason": why,
             "fallback_type": "",
             "fallback": None,
+            "fallback_allowed": False,
+            "fallback_limit": MAX_FALLBACKS_PER_HYPOTHESIS,
+            "fallbacks_used": fallbacks_used,
+            "fallbacks_remaining": 0,
             "hypothesis_id": hid,
             "hypothesis": claim,
             "blocked": bool(blocked),
@@ -743,6 +778,10 @@ async def record_oracle_failure(
             "reason": why,
             "fallback_type": str(fallback["type"]),
             "fallback": fallback,
+            "fallback_allowed": True,
+            "fallback_limit": MAX_FALLBACKS_PER_HYPOTHESIS,
+            "fallbacks_used": fallbacks_used,
+            "fallbacks_remaining": max(0, MAX_FALLBACKS_PER_HYPOTHESIS - fallbacks_used),
             "hypothesis_id": hid,
             "hypothesis": claim,
             "blocked": False,
@@ -895,6 +934,10 @@ async def respond_to_unstable(
         "next_action": na,
         "fallback": na.get("fallback"),
         "fallback_type": str(na.get("fallback_type") or ""),
+        "fallback_allowed": bool(na.get("fallback_allowed")),
+        "fallback_limit": int(na.get("fallback_limit") or MAX_FALLBACKS_PER_HYPOTHESIS),
+        "fallbacks_used": int(na.get("fallbacks_used") or 0),
+        "fallbacks_remaining": int(na.get("fallbacks_remaining") or 0),
         "next_oracle_type": str(event.get("next_oracle_type") or ""),
         "suggested_types": list(event.get("suggested_types") or []),
         "tried_modes": list(event.get("tried_modes") or []),
@@ -997,7 +1040,7 @@ async def pending_for_task(
 async def blocked_plan(
     ctx: Any = None, plan: Mapping[str, Any] | None = None,
     transport: Mapping[str, Any] | None = None, *, store: Any = None,
-    task_id: str = "",
+    task_id: str = "", hypothesis_id: str = "",
 ) -> dict[str, Any] | None:
     """Return an unresolved block event for the *same* plan fingerprint, if any.
 
@@ -1005,15 +1048,30 @@ async def blocked_plan(
     arguments (a fresh ``oracle_auto`` state) cannot bypass the block and loop.
     Changing predicate / modes / mode_params / target_epoch changes the
     fingerprint and is allowed; an explicit ``retry`` does not override a block.
+    Supplying a different ``hypothesis_id`` also releases the block (the
+    documented "one fallback then switch hypothesis or oracle type" escape).
     """
     store = store or getattr(ctx, "store", None)
     tid = str(task_id or getattr(ctx, "task_id", "") or "")
     if store is None or not tid or not isinstance(plan, Mapping):
         return None
     fp = plan_fingerprint(plan, transport)
+    current_hid = str(hypothesis_id or "")
     doc = await load_document(store, tid)
     for event in reversed(doc.get("events") or []):
-        if event.get("resolved") or not event.get("blocked"):
+        if event.get("resolved"):
+            continue
+        event_hid = str(event.get("hypothesis_id") or "")
+        if current_hid and event_hid and event_hid != current_hid:
+            continue
+        na = event.get("next_action") if isinstance(event.get("next_action"), Mapping) else {}
+        # A blocked hypothesis is the primary signal.  Even without a store/
+        # hypothesis id, the second failure (unique fallback used up) must stop
+        # identical re-planning of the same base plan.
+        fallback_exhausted = (
+            na.get("fallback_allowed") is False
+            and str(na.get("kind") or "") in (KIND_BLOCK, KIND_NEW_DIRECTION))
+        if not event.get("blocked") and not fallback_exhausted:
             continue
         if str(event.get("base_fingerprint") or event.get("fingerprint") or "") == fp:
             return dict(event)
@@ -1073,6 +1131,9 @@ def summarize_document(doc: Mapping[str, Any] | None) -> dict[str, Any]:
         "last_kind": str(last_na.get("kind") or ""),
         "tried_modes": list((last or {}).get("tried_modes") or []),
         "failure_codes": list((last or {}).get("failure_codes") or []),
+        "fallback_limit": int((chosen or {}).get("fallback_limit") or MAX_FALLBACKS_PER_HYPOTHESIS),
+        "fallbacks_used": int((chosen or {}).get("fallbacks_used") or 0),
+        "fallback_allowed": bool((chosen or {}).get("fallback_allowed")),
         "suggested_types": list((chosen or {}).get("suggested_types") or []),
         "hypothesis_id": str((chosen or {}).get("hypothesis_id") or ""),
         "pending": bool(pending),
@@ -1092,6 +1153,9 @@ def compact_fallback(na_or_event: Mapping[str, Any] | None) -> dict[str, Any]:
         "kind": str(na.get("kind") or ""),
         "action": _short(na.get("action"), 420),
         "fallback_type": str(na.get("fallback_type") or ""),
+        "fallback_allowed": bool(na.get("fallback_allowed")),
+        "fallback_limit": int(na.get("fallback_limit") or MAX_FALLBACKS_PER_HYPOTHESIS),
+        "fallbacks_used": int(na.get("fallbacks_used") or 0),
         "hypothesis_id": str(na.get("hypothesis_id") or ""),
         "blocked": bool(na.get("blocked", False)),
         "gate_bypassed": False,
@@ -1101,7 +1165,8 @@ def compact_fallback(na_or_event: Mapping[str, Any] | None) -> dict[str, Any]:
 
 __all__ = [
     "SCHEMA_VERSION", "ORACLE_FAILURE_MEMO_KEY", "FALLBACK_TYPES",
-    "FAILURE_CODES", "MAX_EVENTS", "MAX_FAILURES_PER_HYPOTHESIS", "MAX_CLAIMS",
+    "FAILURE_CODES", "MAX_EVENTS", "MAX_FALLBACKS_PER_HYPOTHESIS",
+    "MAX_FAILURES_PER_HYPOTHESIS", "MAX_CLAIMS",
     "KIND_SWITCH", "KIND_BLOCK", "KIND_NEW_DIRECTION", "KIND_REPLAN",
     "KIND_FIX_CONTROLS", "KIND_STABLE", "normalize_fallback_type", "setting_key",
     "load_document", "save_document", "get_document", "suggest_oracle_types",

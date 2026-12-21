@@ -219,6 +219,64 @@ def verify_epoch(epoch: Any, session_id: Any, target: Any, target_epoch: Any = "
         return False
 
 
+#: Extraction keys that describe the *plan* (configuration) rather than the
+#: mutable progress of a run.  ``plan_hash`` deliberately ignores ``position``,
+#: ``offset``, ``status``, ``result`` and timestamps so the identity of a plan
+#: stays stable across plan -> run -> extract.
+_PLAN_HASH_EXTRACTION_KEYS = (
+    "strategy", "prefix", "charset", "target_file", "probe_template",
+    "chunk_size", "max_length", "expected_length", "stop_suffix",
+    "max_total_candidates",
+)
+
+
+def plan_identity(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Canonical configuration of an oracle plan (no volatile progress fields)."""
+    ext = plan.get("extraction") if isinstance(plan.get("extraction"), Mapping) else {}
+    ext_cfg = {key: ext.get(key) for key in _PLAN_HASH_EXTRACTION_KEYS
+               if key in ext}
+    metadata = plan.get("metadata") if isinstance(plan.get("metadata"), Mapping) else {}
+    return {
+        "version": plan.get("version"),
+        "session_id": str(plan.get("session_id") or ""),
+        "target": str(plan.get("target") or ""),
+        "target_epoch": str(plan.get("target_epoch") or ""),
+        "epoch": str(plan.get("epoch") or ""),
+        "predicate": str(plan.get("predicate") or ""),
+        "template": str(plan.get("template") or ""),
+        "repeats": plan.get("repeats"),
+        "min_repeats": plan.get("min_repeats"),
+        "max_repeats": plan.get("max_repeats"),
+        "mode_order": list(plan.get("mode_order") or []),
+        "modes": plan.get("modes") or {},
+        "skipped_modes": plan.get("skipped_modes") or {},
+        "metadata": dict(metadata),
+        "extraction": ext_cfg,
+    }
+
+
+def plan_hash(plan: Mapping[str, Any]) -> str:
+    """Stable content hash of an oracle plan (target + predicate + controls).
+
+    Used both for the result cache/dedupe key and to bind a stable gate record
+    to the exact plan that produced it.  Volatile extraction progress and
+    timestamps are excluded.
+    """
+    blob = json.dumps(plan_identity(plan), sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"), default=str)
+    return "oph_" + hashlib.sha256(blob.encode("utf-8", "ignore")).hexdigest()[:24]
+
+
+def oracle_fingerprint(*, session_id: Any, epoch: Any, target: Any,
+                       predicate: Any, plan_hash: Any) -> str:
+    """Gate fingerprint binding one plan identity to session + target epoch."""
+    raw = "\x1f".join([
+        str(session_id or ""), str(epoch or ""), str(target or ""),
+        str(predicate or ""), str(plan_hash or ""),
+    ])
+    return "ofp_" + hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()[:20]
+
+
 # --------------------------------------------------------------------------- #
 # observation normalisation / classification
 # --------------------------------------------------------------------------- #
@@ -2177,6 +2235,11 @@ def record_gate_control(
     neg_vals = list(measurements.get("negative") or [])
     plan_scopes = sorted(str(x) for x in (scopes if scopes is not None
                                           else _scopes_for_target(plan.get("target"))))
+    p_hash = plan_hash(plan)
+    fingerprint = oracle_fingerprint(
+        session_id=plan.get("session_id", ""), epoch=plan_epoch,
+        target=plan.get("target", ""), predicate=plan.get("predicate", ""),
+        plan_hash=p_hash)
     record: dict[str, Any] = {
         "predicate": str(plan.get("predicate") or ""),
         "oracle_type": f"auto:{mode_key}",
@@ -2202,6 +2265,10 @@ def record_gate_control(
         "target": str(plan.get("target") or ""),
         "target_epoch": str(plan.get("target_epoch") or ""),
         "effective_rule": dict(verdict.get("effective_rule") or {}),
+        "plan_hash": p_hash,
+        "fingerprint": fingerprint,
+        "plan_fingerprint": fingerprint,
+        "invalidated": False,
     }
     from qsight.core import oracle_gate
 
@@ -2297,6 +2364,9 @@ __all__ = [
     "B64_ALPHABET",
     "make_epoch",
     "verify_epoch",
+    "plan_identity",
+    "plan_hash",
+    "oracle_fingerprint",
     "design_controls",
     "plan_experiment",
     "validate_experiment",

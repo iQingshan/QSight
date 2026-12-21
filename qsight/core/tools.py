@@ -1559,6 +1559,11 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
     # ---------------- oracle lab ----------------
     async def run_oracle(**kw: Any) -> str:
         """Oracle Lab：正/负对照各重复 ≥3 次；稳定后同目标才放行盲 oracle 批量提取。"""
+        _act = str(kw.get("action") or "control").strip().lower() or "control"
+        if _act in ("control", "plan", "auto"):
+            _pre = _oracle_gate.preflight_oracle_call(ctx, _act, kw)
+            if _pre:
+                return _pre
         return await _oracle_gate.run_oracle_tool(
             ctx, http_probe=http_request, bash_probe=bash_run, **kw)
 
@@ -1760,7 +1765,8 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
         return f"已登记 {len(ids)} 个资产：{ids}"
 
     async def report_finding(title: str = "", severity: str = "medium", evidence: str = "",
-                             detail: str = "") -> str:
+                             detail: str = "", vulnclass: str = "", root_cause: str = "",
+                             endpoint: str = "", parameter: str = "") -> str:
         """上报漏洞（带证据；会自动排一次复测）。"""
         if severity not in {"critical", "high", "medium", "low", "info"}:
             severity = "medium"
@@ -1772,11 +1778,27 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
         async with ctx.write_lock:
             _report_ex = getattr(ctx.store, "report_finding_ex", None)
             if _report_ex is not None:
-                _merge_res = await _report_ex(ctx.task_id, ctx.intent_id, title, severity, ev)
+                _identity_kw = {
+                    "vulnclass": str(vulnclass or ""), "root_cause": str(root_cause or ""),
+                    "endpoint": str(endpoint or ""), "parameter": str(parameter or ""),
+                }
+                if any(_identity_kw.values()):
+                    _merge_res = await _report_ex(
+                        ctx.task_id, ctx.intent_id, title, severity, ev, **_identity_kw)
+                else:
+                    _merge_res = await _report_ex(
+                        ctx.task_id, ctx.intent_id, title, severity, ev)
                 fid = int(_merge_res.get("id") or 0)
                 _merged = bool(_merge_res.get("merged"))
             else:
-                fid = await ctx.store.report_finding(ctx.task_id, ctx.intent_id, title, severity, ev)
+                if any((vulnclass, root_cause, endpoint, parameter)):
+                    fid = await ctx.store.report_finding(
+                        ctx.task_id, ctx.intent_id, title, severity, ev,
+                        vulnclass=str(vulnclass or ""), root_cause=str(root_cause or ""),
+                        endpoint=str(endpoint or ""), parameter=str(parameter or ""))
+                else:
+                    fid = await ctx.store.report_finding(
+                        ctx.task_id, ctx.intent_id, title, severity, ev)
             if not _merged:
                 # 新 finding 才进入候选态；同根因合并绝不能把 canonical 的
                 # verified/suspect 状态降回 candidate。
@@ -2147,6 +2169,9 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
         # 这一整类意图永远收不了口，反复重派（5 条同义意图）。
         # 复核不是“再发一次同样的请求”：verified 必须带正/负对照和
         # 因果 oracle；否则只会把验证码提示/形状差异当成密码有效（hfsz #214）。
+        # 验证器 verdict 用 reproduced；统一别名到 verified（仍要过下面的证据门禁）。
+        if str(result or "").strip().lower() in ("reproduced", "reproducible"):
+            result = "verified"
         if str(result) == "verified" and (
                 not str(positive or "").strip() or not str(negative or "").strip()
                 or not str(oracle or "").strip()):
@@ -2517,6 +2542,9 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
               "各重复 ≥3 次；全命中/全不命中且重复一致才判 stable，之后同目标才允许批量提取。action=\"auto\" 自动完成 plan+对照+写入 oracle_gate+首块提取（modes 按 file/status/length/time 回退，probe_template 自定义逐候选探针）；之后 run_oracle(action=\"extract\", max_chunks=1) 自动推进分块提取并返回 state={...} 进度；action=plan/run/chunk/apply/status/reset 可手动控制；action=\"control\"（默认）是旧用法。"
               "HTTP 探针走 http_request（范围/egress 原样校验）；bash 探针走 bash（守卫/沙箱原样生效）。"
               "可传 prefix（已知固定前缀）自动生成 fixed-prefix/base64/hex 的逐候选 match 表。",
+              "预检：缺 predicate/positive/negative 直接拒绝（不建计划/不登记/不探测）；"
+              "同 target+predicate+plan hash 重复调用返回 duplicate_result 不重跑；"
+              "不稳定只允许一次 fallback，之后必须换 hypothesis/oracle 类型。",
               RunOracleArgs, run_oracle),
         _tool("record_fact", "记录一条事实（结论/观察）。同一摘要合并证据，不重复计数。",
               RecordFactArgs, record_fact),

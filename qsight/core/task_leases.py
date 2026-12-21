@@ -238,7 +238,17 @@ def owner_is_dead_local(owner: Any) -> bool:
             handle = ctypes.windll.kernel32.OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
             if handle:
+                # On Windows a terminated/lingering PID may still return a
+                # handle from OpenProcess (observed after force-kill).  Ask
+                # for the executable name: a real live process resolves it,
+                # a zombie/exited PID fails.
+                buf = ctypes.create_unicode_buffer(1024)
+                size = wintypes.DWORD(1024)
+                ok = ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                    handle, 0, buf, ctypes.byref(size))
                 ctypes.windll.kernel32.CloseHandle(handle)
+                if not ok:
+                    return True
                 return False
             err = int(ctypes.get_last_error() or 0)
             # Access denied means the PID exists but belongs to another account.

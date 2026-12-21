@@ -99,7 +99,8 @@ MAX_TRIED_PROBES = 80
 MAX_INGESTED = 120
 MAX_TEXT = 400
 _WRAPUP_STAGE_REASONS = {"stage_budget_exhausted", "max_ticks", "probe_budget_exhausted",
-                         "mainline_closed", "no_probe_candidates", "negative_evidence"}
+                         "mainline_closed", "no_probe_candidates", "negative_evidence",
+                         "convergence_ready"}
 
 ActionKind = Literal["mainline_step", "evidence_probe", "start_mainline", "wrapup", "none"]
 StageName = Literal["recon", "exploit", "verify", "wrapup"]
@@ -1222,6 +1223,139 @@ async def _bump_record(store: Any, tid: str, kind: str, delta: int = 1) -> None:
             await save_state(store, tid, st)
 
 
+async def _emit_evidence_event(
+    store: Any,
+    tid: str,
+    rec: Mapping[str, Any],
+    evidence: Any,
+    *,
+    step_id: Any = None,
+    kind: str = "",
+    source: str = SOURCE_TAG,
+    supports: bool = True,
+    note: Any = "",
+) -> bool:
+    """Mirror one recorded mainline evidence into the append-only event stream.
+
+    Failure is swallowed: the event stream is an observability layer and must
+    never break evidence writeback (docs/357 P2 / docs/359 P1-1).
+    """
+    with contextlib.suppress(Exception):
+        from qsight.core import evidence_events as _eev
+
+        entries = rec.get("evidence") if isinstance(rec.get("evidence"), list) else []
+        last = entries[-1] if entries and isinstance(entries[-1], Mapping) else {}
+        ev_text = str(last.get("text") or "").strip()
+        if not ev_text and isinstance(evidence, str):
+            ev_text = evidence.strip()
+        if not ev_text:
+            return False
+        await _eev.evidence_added(
+            store, tid, last.get("id") or 0, summary=ev_text[:600],
+            source=str(source or SOURCE_TAG),
+            ref=(f"step:{step_id}" if step_id else ""),
+            actor="solver_controller",
+            payload={"kind": str(kind or "solver_evidence"),
+                     "step_id": str(step_id or ""),
+                     "polarity": "support" if supports else "contradict",
+                     "note": str(note or "")[:300]})
+        return True
+    return False
+
+
+async def _refresh_runtime_views(
+    store: Any,
+    tid: str,
+    *,
+    tick: int = 0,
+    evidence_summary: Mapping[str, Any] | None = None,
+    evidence_context: str = "",
+    reason: str = "tick",
+) -> dict[str, Any]:
+    """docs/359 P1-1: make the cognition hooks durable on the real task path.
+
+    Runs on every solver tick and after ``record_evidence``.  Each block is
+    independent: one failing hook never prevents the others or the tick itself.
+    """
+    out: dict[str, Any] = {"reason": str(reason or "tick"), "task_id": tid}
+    from qsight.core import state_keys as _sk
+
+    # 1) information-value snapshot -> task.info_value.<tid>
+    try:
+        from qsight.core import info_value as _iv
+
+        doc = await _iv.snapshot(store, tid, limit=10) or {}
+        stored = None
+        with contextlib.suppress(Exception):
+            stored = await store.get_setting(_sk.task_key("info_value", tid), None)
+        out["info_value"] = {
+            "ok": bool(stored is not None or doc),
+            "persisted": bool(stored is not None),
+            "candidates": len(doc.get("candidates") or []),
+            "generated_at": str(doc.get("generated_at") or ""),
+        }
+    except Exception as exc:                                  # noqa: BLE001
+        out["info_value"] = {"ok": False, "persisted": False,
+                             "error": f"{type(exc).__name__}:{exc}"}
+
+    # 2) append-only evidence events + projections -> task.evidence_events.*
+    try:
+        from qsight.core import evidence_events as _eev
+
+        ensured = await _eev.ensure_stream(store, tid) or {}
+        sync = await _eev.sync_from_store(store, tid) or {}
+        proj = await _eev.project(store, tid) or {}
+        # docs/359 的排查口径把 planner 投影写成 task.evidence_events_planner_view.*；
+        # 这里额外落一份顶层别名，内容与 canonical .planner_view 完全相同。
+        if isinstance(proj.get("planner_view"), Mapping):
+            with contextlib.suppress(Exception):
+                await store.set_setting(
+                    _sk.task_key("evidence_events_planner_view_alias", tid),
+                    dict(proj["planner_view"]))
+        out["evidence_events"] = {
+            "ok": True,
+            "created_stream": bool(ensured.get("created")),
+            "appended": int(sync.get("appended") or 0),
+            "event_count": int(proj.get("event_count") or 0),
+            "seq": int(proj.get("seq") or 0),
+        }
+    except Exception as exc:                                  # noqa: BLE001
+        out["evidence_events"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"}
+
+    # 3) evidence applicability snapshot -> task.evidence_applicability.<tid>
+    try:
+        from qsight.core import evidence_applicability as _ea
+
+        summary = dict(evidence_summary) if isinstance(evidence_summary, Mapping) else None
+        context_text = str(evidence_context or "")
+        if summary is None:
+            ev = await _ea.evaluate_task(store, tid)
+            summary = ev.summary()
+            context_text = (_ea.render_planner_context(ev, limit=3, max_chars=480)
+                            if summary.get("total") else "")
+        doc = {
+            "schema": 1,
+            "task_id": tid,
+            "generated_at": _now_iso(),
+            "tick": int(tick or 0),
+            "reason": str(reason or "tick"),
+            "summary": summary,
+            "context": context_text[:1200],
+        }
+        await store.set_setting(_sk.task_key("evidence_applicability", tid), doc)
+        out["evidence_applicability"] = {
+            "ok": True,
+            "total": int(summary.get("total") or 0),
+            "applicable": int(summary.get("applicable") or 0),
+            "invalidated": int(summary.get("invalidated") or 0),
+            "tick": int(tick or 0),
+        }
+    except Exception as exc:                                  # noqa: BLE001
+        out["evidence_applicability"] = {
+            "ok": False, "error": f"{type(exc).__name__}:{exc}"}
+    return out
+
+
 async def record_negative(store: Any, task_id: Any, **kwargs: Any) -> dict[str, Any]:
     """记录一条负证据（委托 ``negative_evidence.record_negative``），并计入控制器账本。"""
     from qsight.core import negative_evidence as _ne
@@ -1290,24 +1424,11 @@ async def record_evidence(
     await _bump_record(store, tid, "evidence")
     rec = pub if isinstance(pub, dict) else {"mainline": pub}
     # docs/357 P2：控制器记录的证据同步写入 append-only 事件流（失败不影响返回值）。
+    await _emit_evidence_event(store, tid, rec, evidence, step_id=step_id, kind=kind,
+                               source=source, supports=bool(supports), note=note)
+    # docs/359 P1-1：记录证据后立即刷新 info_value / 事件投影 / 适用性快照。
     with contextlib.suppress(Exception):
-        from qsight.core import evidence_events as _eev
-
-        entries = rec.get("evidence") if isinstance(rec.get("evidence"), list) else []
-        last = entries[-1] if entries and isinstance(entries[-1], Mapping) else {}
-        ev_text = str(last.get("text") or "").strip()
-        if not ev_text and isinstance(evidence, str):
-            ev_text = evidence.strip()
-        if ev_text:
-            await _eev.evidence_added(
-                store, tid, last.get("id") or 0, summary=ev_text[:600],
-                source=str(source or SOURCE_TAG),
-                ref=(f"step:{step_id}" if step_id else ""),
-                actor="solver_controller",
-                payload={"kind": str(kind or "solver_evidence"),
-                         "step_id": str(step_id or ""),
-                         "polarity": "support" if supports else "contradict",
-                         "note": str(note or "")[:300]})
+        await _refresh_runtime_views(store, tid, reason="record_evidence")
     return rec
 
 
@@ -1426,12 +1547,16 @@ async def _ingest_results(
             attempted = True
             try:
                 step_id = result.get("step_id") if "step_id" in result else None
-                await _eb.record_evidence(
+                pub = await _eb.record_evidence(
                     store, tid, ev_text[:1200], step_id=step_id, kind="worker_evidence",
                     source=source, supports=not bool(refuted),
                     note=_clip_text(se.get("oracle") or "", 300),
                     data={"intent_id": result.get("intent_id"),
                           "terminal": result.get("terminal")})
+                await _emit_evidence_event(
+                    store, tid, pub if isinstance(pub, Mapping) else {}, ev_text[:1200],
+                    step_id=step_id, kind="worker_evidence", source=source,
+                    supports=not bool(refuted), note=_clip_text(se.get("oracle") or "", 300))
                 _bump("evidence")
                 out["evidence"].append({
                     "intent_id": result.get("intent_id"),
@@ -1723,6 +1848,33 @@ async def _do_tick(
         bh_doc=bh_doc, he_doc=he_doc, he_next=he_next, ws_snap=ws_snap,
         wr_plan=wr_plan, neg_summary=neg_summary)
     analysis["evidence"] = evidence_summary
+    # docs/359 P1-4：覆盖/验证/报告就绪信号（只读评估；只有显式配置 auto_cutoff 才允许收口）。
+    convergence: dict[str, Any] = {}
+    try:
+        from qsight.core import task_convergence as _tconv
+
+        convergence = await _tconv.assess_readiness(
+            store, tid, settings=settings, config=config)
+        with contextlib.suppress(Exception):
+            await store.set_setting(_tconv.readiness_key(tid), convergence)
+    except Exception as exc:                                  # noqa: BLE001
+        errors.append(f"task_convergence:{type(exc).__name__}:{exc}")
+    analysis["convergence"] = convergence
+    _conv_goal = convergence.get("goal") if isinstance(convergence.get("goal"), Mapping) else {}
+    _conv_cov = convergence.get("coverage") if isinstance(convergence.get("coverage"), Mapping) else {}
+    _conv_ver = convergence.get("verified") if isinstance(convergence.get("verified"), Mapping) else {}
+    _conv_rep = convergence.get("report") if isinstance(convergence.get("report"), Mapping) else {}
+    convergence_brief = {
+        "ready": bool(convergence.get("ready")),
+        "cutoff_ready": bool(convergence.get("cutoff_ready")),
+        "should_stop": bool(convergence.get("should_stop")),
+        "reason": str(convergence.get("reason") or ""),
+        "open_ended": bool(_conv_goal.get("open_ended")),
+        "coverage": float(_conv_cov.get("coverage") or 0),
+        "verified": int(_conv_ver.get("verified") or 0),
+        "high_medium_verified": int(_conv_ver.get("high_medium_verified") or 0),
+        "report_ready": bool(_conv_rep.get("ready")),
+    }
 
     # 3) 主线现状（读既有 API）
     ml: dict[str, Any] | None = None
@@ -1759,6 +1911,11 @@ async def _do_tick(
             break
         stage_, _why = nxt
         stage_reason = _why
+        stage_advanced = True
+    # 就绪且被显式允许自动收口 → 强制收口阶段；开放式目标默认 should_stop=False。
+    if convergence.get("should_stop") and stage_ != STAGE_WRAPUP:
+        stage_ = STAGE_WRAPUP
+        stage_reason = "convergence_ready"
         stage_advanced = True
 
     # 5) 自动换线硬闸门 + 配置 auto_recover（只在允许时交给 planner_round）
@@ -2296,7 +2453,19 @@ async def _do_tick(
         "tried_probes": len(tried),
         "evidence": evidence_summary,
         "evidence_context": evidence_context,
+        "convergence": convergence_brief,
     }
+    # docs/359 P1-1：把 info_value / evidence_events / evidence_applicability
+    # 真正落到 settings（每轮 tick 都刷新；单块失败不影响其它块）。
+    runtime_views: dict[str, Any] = {}
+    try:
+        runtime_views = await _refresh_runtime_views(
+            store, tid, tick=now_tick, evidence_summary=evidence_summary,
+            evidence_context=evidence_context, reason="tick")
+    except Exception as exc:                                  # noqa: BLE001
+        runtime_views = {"error": f"{type(exc).__name__}:{exc}"}
+        errors.append(f"runtime_views:{type(exc).__name__}:{exc}")
+    state["runtime_views"] = runtime_views
     errors = errors[-8:]
     state["errors"] = errors
 
@@ -2358,6 +2527,8 @@ async def _do_tick(
         "analysis": analysis,
         "evidence": evidence_summary,
         "evidence_context": evidence_context,
+        "convergence": convergence,
+        "runtime_views": runtime_views,
         "oracle_fallback": dict(analysis.get("oracle_fallback") or {}),
         "records": dict(saved.get("records") or {}),
         "ingested": ingested_summary,
@@ -2541,6 +2712,34 @@ def render(tick_or_state: Mapping[str, Any] | None, *, max_chars: int = 1800) ->
     gl = _gate_line(gates)
     if gl:
         lines.append(f"- 硬闸门：{gl}")
+    # docs/359 P1-4：覆盖/验证/报告就绪信号（只提示，不替代上面的唯一 NextAction；
+    # 开放式目标默认不自动收口，只有显式配置 auto_cutoff 才会 should_stop=True）。
+    _conv = data.get("convergence") if isinstance(data.get("convergence"), Mapping) else {}
+    if not _conv and lt:
+        _conv = lt.get("convergence") if isinstance(lt.get("convergence"), Mapping) else {}
+    if _conv:
+        _c_cov = _conv.get("coverage")
+        if isinstance(_c_cov, Mapping):
+            _c_cov = _c_cov.get("coverage")
+        _c_ver = _conv.get("verified")
+        if isinstance(_c_ver, Mapping):
+            _c_ver = _c_ver.get("verified")
+        _c_rep = _conv.get("report")
+        if isinstance(_c_rep, Mapping):
+            _c_rep = _c_rep.get("ready")
+        _c_goal = _conv.get("goal")
+        if isinstance(_c_goal, Mapping):
+            _c_goal = _c_goal.get("open_ended")
+        try:
+            _c_cov_pct = f"{float(_c_cov or 0) * 100:.0f}%"
+        except Exception:                                      # noqa: BLE001
+            _c_cov_pct = "?"
+        lines.append(
+            f"- 收敛/就绪：覆盖 {_c_cov_pct} ｜ verified {_c_ver or 0} ｜ 报告 "
+            f"{'ready' if _c_rep else '未就绪'} ｜ 开放式目标={'是' if _c_goal else '否'}"
+            f" ｜ cutoff_ready={'是' if _conv.get('cutoff_ready') else '否'}"
+            f" ｜ should_stop={'是' if _conv.get('should_stop') else '否'}"
+            f"（{_conv.get('reason') or '?'}）")
     if auto:
         if auto.get("recovered"):
             lines.append(
@@ -2613,22 +2812,33 @@ async def _append_planner_blocks(store: Any, task_id: Any, text: str, *,
         return text
     blocks: list[str] = []
     used = len(text)
-    for module_name, kwargs in (
+    specs = (
         ("info_value", {"limit": 3}),
         ("evidence_events", {}),
-    ):
+    )
+    for idx, (module_name, kwargs) in enumerate(specs):
         room = cap - used - 2
-        if room < 100:
+        # 首块仍要求至少 100 字符余量（保持旧行为：余量太小时完全不追加）；
+        # 一旦开始追加，后续块共享剩余空间，允许缩小到 60 以保证两个投影都出现。
+        if room < (100 if idx == 0 else 60):
             break
+        # docs/359 P1-1：两个投影块都要有机会进入实际 planner prompt。
+        # 之前 info_value 先吃掉全部余量后 events 因 room<100 被跳过；改为在剩余
+        # 块之间公平分配（单块时仍可用完全部余量），最终仍严格 <= max_chars。
+        left = len(specs) - idx
+        share = room if left <= 1 else max(60, room // left)
         with contextlib.suppress(Exception):
             module = __import__(f"qsight.core.{module_name}", fromlist=["render_planner_hint"])
             block = await module.render_planner_hint(
-                store, task_id, max_chars=min(360, room), **kwargs)
+                store, task_id, max_chars=min(360, share), **kwargs)
             block = str(block or "").strip()
             if not block:
                 continue
-            if len(block) > room:
-                block = block[: max(0, room - 1)].rstrip() + "…"
+            room_now = cap - used - 2
+            if room_now <= 0:
+                break
+            if len(block) > room_now:
+                block = block[: max(0, room_now - 1)].rstrip() + "…"
             blocks.append(block)
             used += 2 + len(block)
     if not blocks:

@@ -182,9 +182,29 @@ def build_retester_graph(*, model: BaseChatModel, store: Any, ctx: ToolContext,
         _title = str((state.get("finding") or {}).get("title") or "")
         verdict = decide_verdict_with_finding(text, evidence, tool_text, _title)
         fid = int(state["finding_id"])
-        status = {"fixed": "fixed", "reproduced": "open", "unknown": "unknown"}[verdict]
-        await store._exec("UPDATE findings SET status=?, updated_at=datetime('now') WHERE id=?",
-                          (status, fid))
+        # docs/359 P1-3：fixed / open 是 disposition，不是 verify_state；且只有
+        # proof-backed verified finding 才能被独立复测标 fixed（candidate 不得标 fixed）。
+        status = "open"
+        disp_result: dict = {}
+        if verdict == "fixed":
+            disp_result = await store.set_finding_disposition(
+                str((state.get("finding") or {}).get("task_id") or ""), fid, "fixed",
+                independent_retest=True,
+                note=f"LLM 独立复测确认已修复：{text[:300]}")
+            status = "fixed" if disp_result.get("ok") else str(
+                disp_result.get("status") or "open")
+            if not disp_result.get("ok"):
+                from qsight.core.proof_gate import record_proof_gap
+
+                await record_proof_gap(
+                    store, str((state.get("finding") or {}).get("task_id") or ""), fid,
+                    source="retester.fixed",
+                    detail=str(disp_result.get("reason") or "fixed 需要 verified+proof"))
+        elif verdict == "reproduced":
+            disp_result = await store.set_finding_disposition(
+                str((state.get("finding") or {}).get("task_id") or ""), fid, "open",
+                independent_retest=True, note="LLM 独立复测仍可复现 → disposition=open")
+            status = "open"
         await store.audit("finding.retest.result", {"finding_id": fid, "verdict": verdict,
                                                     "evidence": text[:500]})
         await store.record_retest_result(retest_id=int(state.get("retest_id") or 0),

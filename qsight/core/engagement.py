@@ -431,6 +431,20 @@ async def evidence_for(store: Any, task_id: str, kind: str) -> tuple[bool, str]:
             a = tuple(a[0])
         return await store._fetchone(sql, a)
 
+    # docs/359 P0-1：目标自动证明只认 verified+proof finding / 有效 ProofObject
+    # （以及平台 flag 进度）；2xx、资产数、finding 计数都不再单独构成 proof。
+    try:
+        _proof_findings = await _og.proof_backed_findings(store, task_id, limit=50)
+    except Exception:                                        # noqa: BLE001
+        _proof_findings = []
+    try:
+        _proof_objects = await _og.validated_proof_objects(store, task_id, limit=8)
+    except Exception:                                        # noqa: BLE001
+        _proof_objects = []
+    _has_proof = bool(_proof_findings or _proof_objects)
+    _proof_why = (f"verified+proof finding {len(_proof_findings)} 条 / "
+                  f"有效 ProofObject {len(_proof_objects)} 个")
+
     if kind == "fingerprint":
         # assets 没有 task_id 列（通过 task_assets 关联）—— 以前这里 SQL 直接报
         # `no such column: task_id`，被上层 suppress 吞掉 → revalidate 永远跑不完（docs/231）。
@@ -447,8 +461,11 @@ async def evidence_for(store: Any, task_id: str, kind: str) -> tuple[bool, str]:
         x = int(d.get("x") or 0)
         f = await _og.observed_fact_count(
             store, task_id, any_of=("endpoint", "指纹", "框架", "server"))
-        # docs/246：仅"资产登记"不算可达性证明（scope 一填就有）；要指纹事实或真实 2xx/3xx 流量。
-        return (x >= 1 or f >= 1, f"资产 {a} 个 / 指纹事实 {f} 条 / 2xx-3xx 流量 {x} 条")
+        # docs/359 P0-1：2xx/资产/observed 事实计数不再自动证明可达/指纹目标；
+        # 必须有 verified+proof finding 或有效 ProofObject。计数只用于说明。
+        return (_has_proof,
+                f"{_proof_why}；资产 {a} 个 / 指纹事实 {f} 条 / 2xx-3xx 流量 {x} 条"
+                "（后三者不作为 proof）")
 
     if kind == "access":
         # docs/230：权限类目标必须**真的拿到东西**——已复核 + 文本里出现"拿权"证据词
@@ -460,16 +477,17 @@ async def evidence_for(store: Any, task_id: str, kind: str) -> tuple[bool, str]:
                "登录成功", "成功登录", "已登录", "拿到会话", "获得会话", "会话已获取",
                "管理员权限", "管理员身份", "后台权限", "后台登录", "越权访问后台",
                "越权读取", "跨用户", "跨租户")
-        conds = " OR ".join(
-            f"lower(COALESCE(title,'')||' '||COALESCE(evidence,'')) LIKE '%{m.lower()}%'"
-            for m in _mk)
-        r = await one(
-            "SELECT COUNT(*) n FROM findings WHERE task_id=? AND verify_state='verified'"
-            " AND COALESCE(proof_level,0)>=3"
-            " AND TRIM(COALESCE(evidence_quotes,''))<>''"
-            f" AND ({conds})", task_id)
-        n = int((r or {"n": 0})["n"] or 0)
-        return (n >= 1, f"权限类硬证据（verified+proof 且写明拿权/执行/登录成功）{n} 条")
+        n = 0
+        for _r in _proof_findings:
+            _blob = f"{_r.get('title') or ''} {_r.get('evidence') or ''}".lower()
+            if any(m.lower() in _blob for m in _mk):
+                n += 1
+        # 有效 ProofObject 本身也是 proof（docs/359：finding verified OR proof object valid）
+        for _p in _proof_objects:
+            _claim = str(_p.get("claim") or "").lower()
+            if any(m.lower() in _claim for m in _mk):
+                n += 1
+        return (n >= 1, f"权限类硬证据（verified+proof finding / 有效 ProofObject）{n} 条")
 
     if kind == "findall":
         # 全面评估类目标：**看覆盖面和检查面，不看是否拿到 flag/权限**（docs/248 P0-1）。
@@ -505,47 +523,43 @@ async def evidence_for(store: Any, task_id: str, kind: str) -> tuple[bool, str]:
             " AND status BETWEEN 200 AND 399", task_id)
         p = int((r or {"p": 0})["p"] or 0)
         n = int((r or {"p": 0, "n": 0})["n"] or 0)
-        return (p >= 3, f"活入口 {p} 个（2xx/3xx 请求 {n} 条）")
+        # docs/359 P0-1：2xx 命中的入口数不能证明目标；需 verified+proof 或证明证书。
+        return (_has_proof,
+                f"{_proof_why}；活入口 {p} 个 / 2xx-3xx {n} 条（仅作覆盖说明，不作 proof）")
 
     if kind == "vuln_chain":
         # docs/327：candidate/suspect（或 verified 但无 proof）的高/中危 finding
         # 只是"疑点"，不能证明"已确认一条可复现利用链/PoC"。必须 verified+proof。
-        r = await one(
-            "SELECT COUNT(*) n FROM findings WHERE task_id=? AND COALESCE(evidence,'')<>''"
-            " AND COALESCE(traffic_refs,'[]') NOT IN ('','[]')"
-            " AND verify_state='verified' AND COALESCE(proof_level,0)>=3"
-            " AND TRIM(COALESCE(evidence_quotes,''))<>''", task_id)
-        n = int((r or {"n": 0})["n"] or 0)
-        return (n >= 1, f"带真实流量的 verified+proof 漏洞 {n} 条")
+        n_linked = sum(1 for r in _proof_findings if r.get("traffic_refs"))
+        n = n_linked + len(_proof_objects)
+        return (n >= 1, f"带真实流量/证据引用的 verified+proof finding {n_linked} 条 / "
+                        f"有效 ProofObject {len(_proof_objects)} 个")
 
     if kind == "impact":
         # docs/327：不再因为 severity=high 或"曾经 verified"就证明影响。
-        r = await one(
-            "SELECT COUNT(*) n FROM findings WHERE task_id=? AND verify_state='verified'"
-            " AND COALESCE(proof_level,0)>=3"
-            " AND TRIM(COALESCE(evidence_quotes,''))<>''", task_id)
-        n = int((r or {"n": 0})["n"] or 0)
-        return (n >= 1, f"verified+proof 漏洞 {n} 条")
+        n = len(_proof_findings) + len(_proof_objects)
+        return (n >= 1, f"verified+proof 漏洞 {len(_proof_findings)} 条 / "
+                        f"有效 ProofObject {len(_proof_objects)} 个")
 
     if kind == "dump":
         # docs/222 P0-2：不再硬要求 critical/high —— 越权/信息泄露挖出来大多是 medium，
-        # 只要"已复核（verified）且带证据"就算证明。
-        r = await one(
-            "SELECT COUNT(*) n FROM findings WHERE task_id=? AND COALESCE(evidence,'')<>''"
-            " AND ((verify_state='verified' AND COALESCE(proof_level,0)>=3"
-            "       AND TRIM(COALESCE(evidence_quotes,''))<>'')"
-            "      OR status IN ('correct','synced'))", task_id)
-        n = int((r or {"n": 0})["n"] or 0)
-        return (n >= 1, f"已复核（verified+proof）/已确认漏洞 {n} 条")
+        # 只要"已复核（verified+proof）或有效 ProofObject"就算证明。
+        n = len(_proof_findings) + len(_proof_objects)
+        return (n >= 1, f"已复核（verified+proof）finding {len(_proof_findings)} 条 / "
+                        f"有效 ProofObject {len(_proof_objects)} 个")
 
     if kind == "report":
-        # docs/322：报告/结论事实同样只算可复核 observed；未观察事实不能证明报告类目标。
+        # docs/322/359：报告/结论事实只算可复核 observed；且必须同时有
+        # verified+proof finding 或有效 ProofObject —— 仅「有 finding 数 / 有报告事实」
+        # 不再自动证明报告类目标。
         r = await one(
             "SELECT COUNT(*) fd FROM findings WHERE task_id=?", (task_id,))
         fd = int((r or {"fd": 0})["fd"] or 0)
         f = await _og.observed_fact_count(
             store, task_id, any_of=("report", "报告", "结论"))
-        return (f >= 1 and fd >= 1, f"报告/结论事实 {f} 条，漏洞 {fd} 条")
+        return (f >= 1 and _has_proof,
+                f"报告/结论 observed 事实 {f} 条；{_proof_why}；"
+                f"finding 总数 {fd} 条（仅计数，不作 proof）")
 
     return (False, "")
 

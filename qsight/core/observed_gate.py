@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import re
@@ -123,6 +124,83 @@ async def verified_finding_ids(store: Any, task_id: str, ids: list[int]) -> set[
         "SELECT id FROM findings WHERE task_id=? AND verify_state='verified'"
         f" AND id IN ({marks})", (task_id, *ids))
     return {int(r["id"]) for r in (rows or [])}
+
+
+async def proof_backed_findings(store: Any, task_id: str, *,
+                                limit: int = 50) -> list[dict[str, Any]]:
+    """本任务当前可用于目标证明的 verified + proof-backed finding。
+
+    docs/359 P0-1：目标自动证明只认这类 finding（或有效 ProofObject / 平台
+    flag 进度 / oracle verdict+evidence）；2xx、资产数、finding 计数都不算 proof。
+    ``disposition=fixed`` 的 finding 不再是当前可复现证明，排除。
+    """
+    from qsight.core.proof_gate import proof_sufficient
+
+    rows = await store._fetchall(
+        "SELECT id, title, severity, verify_state, impact_state, evidence, evidence_quotes,"
+        " proof_level, proof_basis, traffic_refs, verify_note, COALESCE(disposition,'open') disposition"
+        " FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'"
+        " AND COALESCE(verify_state,'')='verified'"
+        " AND COALESCE(proof_level,0)>=3 AND TRIM(COALESCE(evidence_quotes,''))<>''"
+        " AND COALESCE(disposition,'open')<>'fixed'"
+        " ORDER BY id DESC LIMIT ?", (task_id, int(limit)))
+    out: list[dict[str, Any]] = []
+    for r in rows or []:
+        item = dict(r)
+        if not proof_sufficient(item.get("proof_level"), item.get("evidence_quotes")):
+            continue
+        raw_refs = item.get("traffic_refs")
+        if isinstance(raw_refs, str):
+            try:
+                raw_refs = json.loads(raw_refs or "[]")
+            except Exception:
+                raw_refs = []
+        refs: list[int] = []
+        for value in raw_refs if isinstance(raw_refs, (list, tuple)) else []:
+            with contextlib.suppress(TypeError, ValueError):
+                eid = int(value)
+                if eid > 0 and eid not in refs:
+                    refs.append(eid)
+        item["traffic_refs"] = refs
+        out.append(item)
+    return out
+
+
+async def validated_proof_objects(store: Any, task_id: str, *,
+                                  limit: int = 8) -> list[dict[str, Any]]:
+    """返回本任务中通过哈希链 + 离线策略 + 库内证据校验的 ProofObject 摘要。"""
+    try:
+        from qsight.core import proof_object as _po
+
+        chain = await _po.get_proof_chain(store, task_id)
+        if not chain:
+            return []
+        chain_result = await _po.verify_stored_chain(store, task_id, require_verified=False)
+        if not chain_result.ok:
+            return []
+        out: list[dict[str, Any]] = []
+        for p in reversed(chain):
+            if len(out) >= max(1, int(limit or 8)):
+                break
+            off = _po.offline_verify(p, require_verified=True)
+            if not (off.ok and off.verified):
+                continue
+            against = await _po.verify_against_store(
+                store, task_id, p, require_verified=True)
+            if not against.ok:
+                continue
+            out.append({
+                "proof_id": str(p.proof_id or ""),
+                "digest": str(p.certificate_digest or ""),
+                "claim": str(p.claim or ""),
+                "finding_id": int(p.finding_id or 0),
+                "proof_level": int(p.proof_level or 0),
+                "proof_basis": str(p.proof_basis or ""),
+                "evidence_refs": list(p.evidence_refs or []),
+            })
+        return out
+    except Exception:
+        return []
 
 
 async def provenance_facts(store: Any, task_id: str, *, limit: int = 500) -> list[dict]:

@@ -110,6 +110,7 @@ __all__ = [
     "verify_chain",
     "planner_view",
     "audit_view",
+    "ensure_stream",
     "project",
     "projections",
     "render_planner_view",
@@ -974,6 +975,29 @@ async def project(store: Any, task_id: Any) -> dict[str, Any]:
 
 #: Alias: a projection is exactly what ``project`` returns.
 projections = project
+
+
+async def ensure_stream(store: Any, task_id: Any) -> dict[str, Any]:
+    """Persist an (possibly empty) stream document if the key does not exist yet.
+
+    ``project`` always writes the derived views, but with zero events the stream
+    key itself used to stay absent.  The task tick calls this so
+    ``task.evidence_events.<tid>`` is observable even before the first event.
+    """
+    tid = str(task_id or "").strip()
+    if not tid:
+        return {"task_id": "", "seq": 0, "event_count": 0, "created": False}
+    async with _lock_for(store, tid):
+        raw: Any = None
+        with contextlib.suppress(Exception):
+            raw = await store.get_setting(stream_key(tid), None)
+        stream = await _load_stream(store, tid)
+        created = False
+        if raw is None:
+            await _persist_stream(store, tid, stream)
+            created = True
+        return {"task_id": tid, "seq": _int(stream.get("seq")),
+                "event_count": len(stream.get("events") or []), "created": created}
 
 
 async def planner_view(store: Any, task_id: Any, *, refresh: bool = False) -> dict[str, Any]:

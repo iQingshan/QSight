@@ -436,6 +436,23 @@ class StoreBase:
             if _pcol not in fcols3:
                 await self.db.execute(_psql)
                 fcols3 = set(fcols3) | {_pcol}
+        # docs/359 P0-2/P1-3：finding 的独立 disposition 与结构化根因身份 /
+        # affected_endpoints。老库补列；旧 status 的映射在 normalize_finding_dispositions
+        # 中显式完成（fixed + candidate → verify_state=not_reproduced）。
+        for _dcol, _dsql in (
+            ("disposition", "ALTER TABLE findings ADD COLUMN disposition TEXT NOT NULL DEFAULT 'open'"),
+            ("target", "ALTER TABLE findings ADD COLUMN target TEXT NOT NULL DEFAULT ''"),
+            ("endpoint", "ALTER TABLE findings ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''"),
+            ("parameter", "ALTER TABLE findings ADD COLUMN parameter TEXT NOT NULL DEFAULT ''"),
+            ("vulnclass", "ALTER TABLE findings ADD COLUMN vulnclass TEXT NOT NULL DEFAULT ''"),
+            ("root_cause", "ALTER TABLE findings ADD COLUMN root_cause TEXT NOT NULL DEFAULT ''"),
+            ("dedupe_key", "ALTER TABLE findings ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT ''"),
+            ("root_cause_key", "ALTER TABLE findings ADD COLUMN root_cause_key TEXT NOT NULL DEFAULT ''"),
+            ("affected_endpoints", "ALTER TABLE findings ADD COLUMN affected_endpoints TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if _dcol not in fcols3:
+                await self.db.execute(_dsql)
+                fcols3 = set(fcols3) | {_dcol}
         # 经验曝光/采纳率：检索出去的条目有没有真的被用上（只用于排序与统计）
         await self.db.execute(
             "CREATE TABLE IF NOT EXISTS knowledge_exposure ("

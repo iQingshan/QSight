@@ -20,7 +20,8 @@ from qsight.core.proof_gate import (
     proof_sufficient, transient_auth_failure,
 )
 from qsight.core.terminal import NotFound
-from qsight.db.rows import (_curl_from_exchange, _finding_entity,
+from qsight.db.rows import (_curl_from_exchange, _finding_endpoint_paths,
+                            _finding_entity, _finding_identity, _finding_parse_params,
                             _finding_same_cause, _finding_same_root)
 from qsight.db.base import (
     READ_POOL, StoreBase, _ACT_NOISE, _FILE_SUFFIX, _HOST_RE, _KEY_NOISE, _TLD,
@@ -114,6 +115,55 @@ def _finding_endpoint_labels(text: Any) -> list[str]:
     return labels
 
 
+def _finding_json_list(value: Any) -> list[str]:
+    """把 affected_endpoints 列（JSON 字符串 / list）归一成去重字符串列表。"""
+    raw = value
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else []
+        except Exception:
+            raw = []
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        text = str(item or "").strip().lower()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _finding_identity_from_row(row: dict[str, Any]) -> dict[str, Any]:
+    """给既有 finding 行重建结构化身份（旧行没有列时退回标题/证据提取）。"""
+    return _finding_identity(
+        str(row.get("title") or ""), str(row.get("evidence") or ""),
+        target=str(row.get("target") or ""), endpoint=str(row.get("endpoint") or ""),
+        parameter=str(row.get("parameter") or ""),
+        vulnclass=str(row.get("vulnclass") or ""),
+        root_cause=str(row.get("root_cause") or ""),
+    )
+
+
+def _finding_identity_fields(identity: dict[str, Any], *,
+                             endpoints: Iterable[Any] = ()) -> dict[str, Any]:
+    """把身份 dict 变成可直接落库的列值（affected_endpoints 为 JSON）。"""
+    merged_eps: list[str] = []
+    for item in list(identity.get("endpoints") or []) + list(endpoints or []):
+        text = str(item or "").strip().lower()
+        if text and text not in merged_eps:
+            merged_eps.append(text)
+    return {
+        "target": str(identity.get("target") or "")[:255],
+        "endpoint": str(identity.get("endpoint") or "")[:500],
+        "parameter": str(identity.get("parameter") or "")[:500],
+        "vulnclass": str(identity.get("vulnclass") or "")[:120],
+        "root_cause": str(identity.get("root_cause") or "")[:255],
+        "dedupe_key": str(identity.get("dedupe_key") or "")[:500],
+        "root_cause_key": str(identity.get("root_cause_key") or "")[:500],
+        "affected_endpoints": json.dumps(merged_eps[:40], ensure_ascii=False),
+    }
+
+
 class FindingsRepo(StoreBase):
     """findings 域方法。全部通过 StoreBase 的连接与写锁工作。"""
 
@@ -138,7 +188,8 @@ class FindingsRepo(StoreBase):
             raise ValueError("复核必须来自不同意图：原始发现意图不能给自己作证")
         requested = str(result or "")
         state = {"verified": "verified", "not_reproduced": "not_reproduced",
-                 "suspect": "suspect"}.get(requested, "suspect")
+                 "suspect": "suspect", "reproduced": "verified",
+                 "reproducible": "verified"}.get(requested.strip().lower(), "suspect")
         has_proof_update = bool(proof_level or proof_basis or evidence_quotes or counterevidence)
         # 未传 proof 字段时保留 finding 上已有证明；传了则按本次提交的值判定。
         eff_level = (max(0, min(4, int(proof_level or 0))) if has_proof_update
@@ -403,6 +454,143 @@ class FindingsRepo(StoreBase):
             (str(note or "")[:1000], ts, task_id, int(finding_id)))
         return {"finding_id": int(finding_id), "verify_state": "verified",
                 "downgraded": False}
+    async def set_finding_disposition(
+        self, task_id: str, finding_id: int, disposition: str, *,
+        note: str = "", independent_retest: bool = False,
+        intent_id: int = 0, source: str = "",
+    ) -> dict:
+        """设置独立的处置状态 disposition（open / fixed / accepted）。
+
+        docs/359 P0-3/P1-3：``disposition`` 与 ``verify_state`` / ``impact_state``
+        分离。``fixed`` 只有在 finding 本身是 proof-backed verified 时才允许设置：
+        candidate / unverified / suspect 不得标 fixed（否则就是“处置覆盖验证状态”）。
+        这是唯一允许写 fixed 的入口；旧的 ``status`` 同步写入以兼容旧读取方。
+        """
+        disp = str(disposition or "").strip().lower()
+        if disp == "risk_accepted":
+            disp = "accepted"
+        if disp not in ("open", "fixed", "accepted"):
+            raise ValueError(f"非法 disposition：{disposition!r}（只允许 open/fixed/accepted）")
+        row = await self._fetchone(
+            "SELECT * FROM findings WHERE id=? AND task_id=?", (int(finding_id), task_id))
+        if not row:
+            raise ValueError(f"发现 #{finding_id} 不属于本任务")
+        current = dict(row)
+        cur_disp = str(current.get("disposition") or "").strip().lower() or "open"
+        old_state = str(current.get("verify_state") or "").strip().lower() or "unverified"
+        _note = str(note or "")[:800]
+        if disp == "fixed":
+            proof_ok = proof_sufficient(current.get("proof_level"), current.get("evidence_quotes"))
+            if old_state != "verified" or not proof_ok:
+                reason = (
+                    f"fixed 需要 proof-backed verified finding；当前 verify_state={old_state}, "
+                    f"proof_level={current.get('proof_level')}, "
+                    f"evidence_quotes={'有' if str(current.get('evidence_quotes') or '').strip() else '无'}"
+                    " → 不标 fixed（candidate/unverified 不得标 fixed）")
+                await self.add_activity(
+                    task_id, int(intent_id or 0), 0, "system",
+                    "处置未生效（fixed 需要已验证+proof）",
+                    f"finding #{finding_id} 保持 disposition={cur_disp}：{reason}"
+                    + (f"；{_note}" if _note else ""), kind="system")
+                return {"ok": False, "finding_id": int(finding_id),
+                        "disposition": cur_disp, "verify_state": old_state,
+                        "status": str(current.get("status") or ""), "reason": reason}
+        ts = now()
+        extra_note = _note
+        if disp == "fixed":
+            extra_note = ((extra_note + "\n") if extra_note else "") + (
+                "处置=fixed（独立复测确认修复）" if independent_retest
+                else "处置=fixed（调用方确认修复；未标记 independent_retest）")
+        async with self._write_lock:
+            await self.db.execute(
+                "UPDATE findings SET disposition=?, status=?, verify_note=?, updated_at=?"
+                " WHERE task_id=? AND id=?",
+                (disp, disp, ((str(current.get("verify_note") or "")
+                               + ("\n" if extra_note else "") + extra_note)[:1000]),
+                 ts, task_id, int(finding_id)))
+            await self.db.commit()
+        if cur_disp != disp or disp in ("fixed", "accepted"):
+            await self.add_activity(
+                task_id, int(intent_id or 0), 0, "system",
+                f"处置更新：{cur_disp} → {disp}",
+                f"finding #{finding_id} disposition={disp}；verify_state 保持 {old_state}"
+                + (f"；{_note}" if _note else ""), kind="system")
+        return {"ok": True, "finding_id": int(finding_id), "disposition": disp,
+                "verify_state": old_state, "status": disp,
+                "previous_disposition": cur_disp,
+                "independent_retest": bool(independent_retest)}
+    async def normalize_finding_dispositions(self, task_id: str = "") -> int:
+        """docs/359 P1-3：把 disposition / verify_state / impact_state 归一。
+
+        显式迁移映射（只用于历史数据 / 直接写 status 的旧路径）：
+        * legacy ``status`` → ``disposition``：fixed→fixed；accepted/risk_accepted→accepted；
+          其余（open/unknown/空）→open；merged 行保留 status=merged。
+        * ``disposition=fixed`` 且 ``verify_state`` 不是 verified（candidate/unverified/
+          suspect/未设置）→ ``verify_state=not_reproduced``、``impact_state=suspected``；
+          即 fixed 不再与 candidate/unverified 共存。已验证且 proof 充分的 fixed 保留。
+        * 非 merged 行的 legacy ``status`` 与 disposition 同步（open/fixed/accepted）。
+
+        幂等；返回被改写的行数。
+        """
+        scope = " AND task_id=?" if task_id else ""
+        extra: tuple[Any, ...] = (task_id,) if task_id else ()
+        ts = now()
+        changed = 0
+        async with self._write_lock:
+            # 1) 补空 disposition（按 legacy status 映射）
+            cur = await self.db.execute(
+                "UPDATE findings SET disposition=CASE lower(COALESCE(status,''))"
+                " WHEN 'fixed' THEN 'fixed' WHEN 'accepted' THEN 'accepted'"
+                " WHEN 'risk_accepted' THEN 'accepted' ELSE 'open' END"
+                " WHERE COALESCE(disposition,'')=''" + scope, extra)
+            changed += max(0, int(cur.rowcount or 0))
+            # 2) 旧代码直接写 status=fixed/accepted → 映射到 disposition
+            cur = await self.db.execute(
+                "UPDATE findings SET disposition='fixed'"
+                " WHERE lower(COALESCE(status,''))='fixed'"
+                " AND COALESCE(disposition,'')<>'fixed' AND COALESCE(status,'')<>'merged'"
+                + scope, extra)
+            changed += max(0, int(cur.rowcount or 0))
+            cur = await self.db.execute(
+                "UPDATE findings SET disposition='accepted'"
+                " WHERE lower(COALESCE(status,'')) IN ('accepted','risk_accepted')"
+                " AND COALESCE(disposition,'')<>'accepted'"
+                " AND COALESCE(status,'')<>'merged'" + scope, extra)
+            changed += max(0, int(cur.rowcount or 0))
+            # 3) 显式迁移：fixed 与 candidate/unverified/suspect 不共存
+            cur = await self.db.execute(
+                "SELECT id, verify_state, COALESCE(verify_note,'') verify_note FROM findings"
+                " WHERE disposition='fixed' AND COALESCE(status,'')<>'merged'"
+                " AND lower(COALESCE(verify_state,'')) NOT IN ('verified','not_reproduced')"
+                + scope, extra)
+            rows = await cur.fetchall()
+            for r in rows or []:
+                old_state = str(r["verify_state"] or "unverified")
+                _suf = (f"\n[状态迁移] legacy fixed + verify_state={old_state} → "
+                        "verify_state=not_reproduced（fixed 不得与 candidate/unverified 共存）")
+                note = (str(r["verify_note"] or "")[:max(0, 1000 - len(_suf))] + _suf)[:1000]
+                await self.db.execute(
+                    "UPDATE findings SET verify_state='not_reproduced',"
+                    " impact_state='suspected', verify_note=?, updated_at=? WHERE id=?",
+                    (note, ts, int(r["id"])))
+                changed += 1
+            # 4) fixed + verified 但 proof 不足 → 先降为 suspect（proof gate），
+            #    再按迁移映射成 not_reproduced；这里兜底一次。
+            cur = await self.db.execute(
+                "UPDATE findings SET verify_state='not_reproduced',"
+                " impact_state='suspected', updated_at=?"
+                " WHERE disposition='fixed' AND COALESCE(verify_state,'')='verified' AND "
+                + INSUFFICIENT_PROOF_SQL + scope, (ts, *extra))
+            changed += max(0, int(cur.rowcount or 0))
+            # 5) 非 merged 行的 status 与 disposition 同步
+            cur = await self.db.execute(
+                "UPDATE findings SET status=disposition, updated_at=?"
+                " WHERE COALESCE(status,'')<>'merged'"
+                " AND disposition IN ('open','fixed','accepted')"
+                " AND lower(COALESCE(status,''))<>disposition" + scope, (ts, *extra))
+            changed += max(0, int(cur.rowcount or 0))
+            await self.db.commit()
+        return changed
     async def reconcile_proof_consistency(self, task_id: str = "") -> int:
         """修复历史上 proof 不足却仍为 verified / vulnerable 的 finding。
 
@@ -446,7 +634,14 @@ class FindingsRepo(StoreBase):
                         " WHERE id=?", (ts, int(_r["id"])))
                     n_capped += 1
             await self.db.commit()
-        return max(0, n_verified) + max(0, n_impact) + n_capped
+        # docs/359 P1-3：proof 裁决之后再归一 disposition/verify_state/impact_state
+        #（例如 fixed + 无 proof verified 先被降为 suspect，再映射为 not_reproduced）。
+        n_norm = 0
+        try:
+            n_norm = int(await self.normalize_finding_dispositions(task_id) or 0)
+        except Exception:                                    # noqa: BLE001
+            pass
+        return max(0, n_verified) + max(0, n_impact) + n_capped + n_norm
     async def unreviewed_findings(self, task_id: str, *, min_severity: str = "high",
                                   limit: int = 8) -> list[dict]:
         """未复核的高危发现（planner 用来决定要不要派复核意图）。"""
@@ -490,7 +685,7 @@ class FindingsRepo(StoreBase):
         self, task_id: str, canonical_id: int, duplicate_ids: Iterable[int] = (),
         *, evidence: str = "", title: str = "", severity: str = "", note: str = "同根因合并",
         intent_id: int = 0, traffic_refs: Iterable[int] | None = None,
-        repro: str = "",
+        repro: str = "", identity: dict[str, Any] | None = None,
     ) -> dict:
         """Merge rows into the canonical finding. Caller must hold ``_write_lock``."""
         row = await self._fetchone(
@@ -515,6 +710,57 @@ class FindingsRepo(StoreBase):
             dups.append(dict(drow))
         rows = [canonical] + dups
         ts = now()
+
+        # docs/359 P0-2：结构化根因身份与 affected endpoints 列表（跨端点同根因合并）。
+        canon_identity = _finding_identity_from_row(canonical)
+        new_identity = dict(identity or _finding_identity(title, evidence))
+        merged_identity = dict(canon_identity)
+        for key in ("target", "endpoint", "vulnclass", "root_cause"):
+            if not str(merged_identity.get(key) or "").strip():
+                merged_identity[key] = new_identity.get(key) or ""
+        if (not str(canonical.get("root_cause") or "").strip()
+                and new_identity.get("explicit_root_cause")):
+            merged_identity["root_cause"] = new_identity.get("root_cause") or ""
+        # 参数取并集（同根因合并后参数可能覆盖多个入口）
+        merged_params: list[str] = []
+        for source in [canonical, *dups]:
+            for name in _finding_parse_params(source.get("parameter") or ""):
+                if name not in merged_params:
+                    merged_params.append(name)
+        for name in new_identity.get("params") or []:
+            if name not in merged_params:
+                merged_params.append(name)
+        merged_identity["parameter"] = ",".join(merged_params)
+        merged_identity["params"] = merged_params
+        merged_identity["dedupe_key"] = "|".join((
+            str(merged_identity.get("target") or ""),
+            str(merged_identity.get("endpoint") or ""),
+            ",".join(merged_params),
+            str(merged_identity.get("vulnclass") or ""),
+            str(merged_identity.get("root_cause") or ""),
+        ))
+        merged_identity["root_cause_key"] = "|".join((
+            str(merged_identity.get("target") or ""),
+            ",".join(merged_params),
+            str(merged_identity.get("vulnclass") or ""),
+            str(merged_identity.get("root_cause") or ""),
+        ))
+        merged_endpoints: list[str] = []
+        for source in [canonical, *dups]:
+            for ep in _finding_json_list(source.get("affected_endpoints")):
+                if ep not in merged_endpoints:
+                    merged_endpoints.append(ep)
+            for ep in _finding_endpoint_paths(
+                    f"{source.get('title') or ''}\n{source.get('evidence') or ''}"):
+                if ep not in merged_endpoints:
+                    merged_endpoints.append(ep)
+        for ep in list(new_identity.get("endpoints") or []) + list(
+                _finding_endpoint_paths(f"{title}\n{evidence}")):
+            if ep and ep not in merged_endpoints:
+                merged_endpoints.append(ep)
+        identity_cols = _finding_identity_fields(
+            merged_identity, endpoints=merged_endpoints)
+        affected_endpoints = _finding_json_list(identity_cols["affected_endpoints"])
 
         # severity: escalate only, never let a duplicate lower the canonical level.
         merged_severity = str(canonical.get("severity") or "medium").strip().lower()
@@ -545,7 +791,19 @@ class FindingsRepo(StoreBase):
         if new_labels:
             merged_evidence = _finding_append_text(
                 merged_evidence, "；".join(new_labels[:20]), "合并受影响端点")
-        affected_endpoints = _finding_endpoint_labels(merged_evidence)[:30]
+        for label in _finding_endpoint_labels(merged_evidence):
+            for ep in (_finding_endpoint_paths(label) or [label.strip().lower()]):
+                if ep and ep not in affected_endpoints:
+                    affected_endpoints.append(ep)
+        affected_endpoints = affected_endpoints[:40]
+        identity_cols["affected_endpoints"] = json.dumps(
+            affected_endpoints, ensure_ascii=False)
+        merged_disposition = str(canonical.get("disposition") or "").strip().lower()
+        if merged_disposition not in ("open", "fixed", "accepted"):
+            old_status = str(canonical.get("status") or "").strip().lower()
+            merged_disposition = (
+                "fixed" if old_status == "fixed" else
+                "accepted" if old_status in ("accepted", "risk_accepted") else "open")
 
         # proof / verify state: keep canonical verification; only adopt a duplicate's
         # verification when it is actually proof-backed (never lower a verified row).
@@ -640,11 +898,17 @@ class FindingsRepo(StoreBase):
             "UPDATE findings SET title=?, severity=?, evidence=?, evidence_quotes=?,"
             " counterevidence=?, traffic_refs=?, repro=?, report=?, proof_level=?,"
             " proof_basis=?, verify_state=?, verified_by=?, verify_note=?, impact_state=?,"
+            " target=?, endpoint=?, parameter=?, vulnclass=?, root_cause=?,"
+            " dedupe_key=?, root_cause_key=?, affected_endpoints=?, disposition=?,"
             " updated_at=? WHERE task_id=? AND id=?",
             (merged_title, merged_severity, merged_evidence[:80000], merged_quotes,
              merged_counter, _dumps(merged_refs), merged_repro, merged_report,
              max_level, proof_basis[:80], verify_state, verified_by, verify_note[:1000],
-             impact_state, ts, task_id, int(canonical_id)))
+             impact_state, identity_cols["target"], identity_cols["endpoint"],
+             identity_cols["parameter"], identity_cols["vulnclass"],
+             identity_cols["root_cause"], identity_cols["dedupe_key"],
+             identity_cols["root_cause_key"], identity_cols["affected_endpoints"],
+             merged_disposition, ts, task_id, int(canonical_id)))
         merged_note = f"\n[已并入 #{int(canonical_id)}]"[:1000]
         for r in dups:
             note_value = (str(r.get("verify_note") or "") + merged_note)[:1000]
@@ -671,7 +935,7 @@ class FindingsRepo(StoreBase):
         duplicate_ids: Iterable[int] | int | None = None,
         *, evidence: str = "", title: str = "", severity: str = "", note: str = "同根因合并",
         intent_id: int = 0, traffic_refs: Iterable[int] | None = None,
-        repro: str = "",
+        repro: str = "", identity: dict[str, Any] | None = None,
     ) -> dict:
         """显式合并同根因发现：把 ``duplicate_ids`` 并入 ``canonical_id``。
 
@@ -695,7 +959,7 @@ class FindingsRepo(StoreBase):
             result = await self._merge_findings_unlocked(
                 task_id, canonical_id, ids, evidence=evidence, title=title,
                 severity=severity, note=note, intent_id=intent_id,
-                traffic_refs=traffic_refs, repro=repro)
+                traffic_refs=traffic_refs, repro=repro, identity=identity)
         refs = result.get("merged_ids") or []
         detail = (f"#{result['id']} ← " + "、".join(f"#{x}" for x in refs)) if refs else f"#{result['id']}"
         await self.add_activity(
@@ -704,7 +968,11 @@ class FindingsRepo(StoreBase):
         return result
 
     async def report_finding_ex(self, task_id: str, intent_id: int, title: str,
-                               severity: str, evidence: str = "") -> dict:
+                               severity: str, evidence: str = "", *,
+                               target: str = "", endpoint: str = "",
+                               parameter: Any = "", vulnclass: str = "",
+                               root_cause: str = "",
+                               affected_endpoints: Iterable[Any] | None = None) -> dict:
         """上报发现并返回 ``{id, merged, ...}``；重复时调用 ``merge_findings`` 路径。
 
         ``report_finding`` 保留返回 int 的旧签名；工具层用本方法识别 merged，
@@ -713,6 +981,19 @@ class FindingsRepo(StoreBase):
         ts = now()
         title = str(title or "").strip()
         evidence = str(evidence or "")
+        identity = _finding_identity(
+            title, evidence, target=str(target or ""), endpoint=str(endpoint or ""),
+            parameter=parameter, vulnclass=str(vulnclass or ""),
+            root_cause=str(root_cause or ""))
+        if affected_endpoints:
+            eps = list(identity.get("endpoints") or [])
+            for item in affected_endpoints:
+                for ep in (_finding_endpoint_paths(str(item))
+                           or [str(item or "").strip().lower()]):
+                    if ep and ep not in eps:
+                        eps.append(ep)
+            identity["endpoints"] = eps
+        identity_cols = _finding_identity_fields(identity)
         fid = 0
         merged_result: dict | None = None
         new_refs: list[int] = []
@@ -724,8 +1005,11 @@ class FindingsRepo(StoreBase):
                     "SELECT * FROM findings WHERE task_id=?"
                     " AND COALESCE(status,'') <> 'merged' ORDER BY id", (task_id,))
                 for row in rows or []:
-                    if _finding_same_cause(title, evidence, str(row["title"] or ""),
-                                           str(row["evidence"] or "")):
+                    if _finding_same_cause(
+                            title, evidence, str(row["title"] or ""),
+                            str(row["evidence"] or ""),
+                            a_identity=identity,
+                            b_identity=_finding_identity_from_row(dict(row))):
                         matches.append(dict(row))
             if matches:
                 canonical_id = int(matches[0]["id"])
@@ -737,7 +1021,7 @@ class FindingsRepo(StoreBase):
                 merged_result = await self._merge_findings_unlocked(
                     task_id, canonical_id, dup_ids, evidence=evidence, title=title,
                     severity=severity, note="同根因合并", intent_id=intent_id,
-                    traffic_refs=new_refs, repro=new_repro)
+                    traffic_refs=new_refs, repro=new_repro, identity=identity)
                 fid = canonical_id
             else:
                 # 证据绑定：按 evidence 里的 URL 匹配最近的真实请求（最多 5 条）
@@ -748,9 +1032,15 @@ class FindingsRepo(StoreBase):
                     new_repro = "\n\n".join(_curl_from_exchange(e) for e in exs if e)
                 cur = await self.db.execute(
                     "INSERT INTO findings(task_id,intent_id,title,severity,evidence,traffic_refs,"
-                    "repro,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    "repro,created_at,updated_at,target,endpoint,parameter,vulnclass,"
+                    "root_cause,dedupe_key,root_cause_key,affected_endpoints,disposition,status)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (task_id, intent_id, title, severity, evidence, _dumps(new_refs),
-                     new_repro, ts, ts),
+                     new_repro, ts, ts, identity_cols["target"], identity_cols["endpoint"],
+                     identity_cols["parameter"], identity_cols["vulnclass"],
+                     identity_cols["root_cause"], identity_cols["dedupe_key"],
+                     identity_cols["root_cause_key"], identity_cols["affected_endpoints"],
+                     "open", "open"),
                 )
                 await self.db.commit()
                 fid = int(cur.lastrowid or 0)
@@ -768,10 +1058,13 @@ class FindingsRepo(StoreBase):
         return {
             "id": fid, "canonical_id": fid, "merged": False, "merged_ids": [],
             "severity": severity, "traffic_refs": new_refs,
+            "affected_endpoints": _finding_json_list(identity_cols["affected_endpoints"]),
+            "dedupe_key": identity_cols["dedupe_key"],
+            "root_cause_key": identity_cols["root_cause_key"],
         }
 
     async def report_finding(self, task_id: str, intent_id: int, title: str, severity: str,
-                             evidence: str = "") -> int:
+                             evidence: str = "", **identity_kwargs: Any) -> int:
         """上报漏洞；同根因重复会自动并入既有 canonical finding（不再新建行）。
 
         判定规则见 ``qsight.db.rows._finding_same_cause``：同标题 / 同实体 /
@@ -779,7 +1072,8 @@ class FindingsRepo(StoreBase):
         均合并；显式不同的入口、参数、凭据或权限保持独立。
         同时把"复现它的流量"绑定到 ``traffic_refs``（按 URL 匹配最近请求）。
         """
-        result = await self.report_finding_ex(task_id, intent_id, title, severity, evidence)
+        result = await self.report_finding_ex(
+            task_id, intent_id, title, severity, evidence, **identity_kwargs)
         return int(result["id"])
     async def finding_groups(self, task_id: str = "") -> list[dict]:
         """按资产维度聚合漏洞：先由 finding.intent → intent.assets 找资产，找不到则归到任务级。"""
@@ -872,4 +1166,12 @@ class FindingsRepo(StoreBase):
             rows = await self._fetchall(
                 "SELECT * FROM findings WHERE 1=1" + merged_sql
                 + " ORDER BY id DESC LIMIT ?", (limit,))
-        return [dict(r) for r in rows]
+        out: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            if "affected_endpoints" in item:
+                # docs/359 P0-2：对外返回受影响端点列表（DB 里是 JSON 字符串）。
+                item["affected_endpoints"] = _finding_json_list(
+                    item.get("affected_endpoints"))
+            out.append(item)
+        return out

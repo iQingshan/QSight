@@ -71,6 +71,14 @@ TASK_KEYS = {
     "evidence_events": "task.evidence_events.{task_id}",
     "evidence_events_planner_view": "task.evidence_events.{task_id}.planner_view",
     "evidence_events_audit_view": "task.evidence_events.{task_id}.audit_view",
+    # docs/359 列出的顶层前缀别名（与 .planner_view 同一份投影；兼容按前缀排查/测试）
+    "evidence_events_planner_view_alias": "task.evidence_events_planner_view.{task_id}",
+    # docs/359 P1-1：证据适用性/冲突最新快照（solver_controller tick / record_evidence 写；诊断读）
+    "evidence_applicability": "task.evidence_applicability.{task_id}",
+    # docs/359 P1-4：覆盖/验证/报告就绪与自动收口信号（task_convergence 写；诊断/planner 读）
+    "readiness": "task.readiness.{task_id}",
+    # docs/359 P1-3：任务诊断汇总（task_diagnostics 可选持久化；CLI/API 读）
+    "diagnostics": "task.diagnostics.{task_id}",
     # docs/358 P0：长程任务唯一状态（longhorizon_state.py 写/读；计划/计数/预算/租约/报告状态都在这一份 JSON 里）
     "longhorizon_state": "task.longhorizon_state.{task_id}",
 }

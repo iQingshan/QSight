@@ -94,6 +94,52 @@ def verified_with_proof(row: Mapping[str, Any] | Any) -> bool:
     return str(state or "").strip().lower() == "verified" and proof_sufficient(level, quotes)
 
 
+async def record_proof_gap(store: Any, task_id: str, finding_id: int, *,
+                           source: str = "", detail: str = "",
+                           intent_id: int = 0) -> None:
+    """验证/复测确认成功、但 proof gate 不足以升级 verified 时留下显式缺口。
+
+    docs/359 P0-2：不能把「验证成功但 finding 仍 candidate/suspect」静默掉。
+    写一条可检索的 system activity（标题同时带中文与 ``proof gap``），并把简短
+    原因追加到 finding.verify_note。全部是 best-effort，失败不影响主流程。
+    """
+    import contextlib
+
+    fid = int(finding_id or 0)
+    reason = str(detail or "").strip()[:700]
+    body = (f"finding #{fid} 验证成功但未升级 verified（proof gap）"
+            + (f"｜来源：{source}" if source else "")
+            + (f"｜{reason}" if reason else ""))
+    with contextlib.suppress(Exception):
+        await store.add_activity(
+            task_id, int(intent_id or 0), 0, "system",
+            "验证回写缺口（proof gap）", body[:900], kind="system")
+    with contextlib.suppress(Exception):
+        from qsight.core import event_log as _elog
+
+        await _elog.append(
+            store, task_id, "finding.proof_gap",
+            {"finding_id": fid, "source": str(source or "")[:80],
+             "detail": reason[:400]},
+            actor="system", ref=f"finding:{fid}")
+    if not fid:
+        return
+    with contextlib.suppress(Exception):
+        row = await store._fetchone(
+            "SELECT COALESCE(verify_note,'') verify_note FROM findings WHERE task_id=? AND id=?",
+            (task_id, fid))
+        if row is not None:
+            old = str(row["verify_note"] or "")
+            suffix = "[" + (f"proof gap:{source} " if source else "proof gap ") + (
+                reason or "proof gate 不足") + "]"
+            suffix = suffix[:240]
+            if suffix not in old:
+                new = (old[:max(0, 1000 - len(suffix) - 1)] + "\n" + suffix)[:1000]
+                await store._exec(
+                    "UPDATE findings SET verify_note=? WHERE task_id=? AND id=?",
+                    (new, task_id, fid))
+
+
 # --------------------------------------------------------------------------- #
 # Weak/default credential grading (docs/326)
 # --------------------------------------------------------------------------- #

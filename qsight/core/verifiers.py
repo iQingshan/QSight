@@ -46,10 +46,311 @@ async def _write_verify(ctx: Any, finding_id: int, note: str) -> dict[str, Any] 
         # proof_level/evidence_quotes 时，即使 note 里写了关键词也会被
         # store 的证明门禁降为 suspect。
         _state = str(r.get("verify_state") or "suspect")
+        if _state != "verified" and fid and hasattr(ctx.store, "add_activity"):
+            from qsight.core.proof_gate import record_proof_gap
+
+            await record_proof_gap(
+                ctx.store, ctx.task_id, fid, source="verifier.writeback",
+                detail="验证器自动写回缺少结构化正/负对照、oracle、proof_level、"
+                       "evidence_quotes，proof gate 未放行。")
         return {"finding_id": fid, "verify_state": _state,
                 "gate": "verified" if _state == "verified" else "suspect"}
     except Exception as exc:                                  # noqa: BLE001
         return {"finding_id": fid, "error": str(exc)[:220]}
+
+
+def _sqli_probe_request(url: str, body_template: str, cond: str, *, encoded: bool = False) -> tuple[str, str]:
+    """把 {{cond}} 替换成具体 SQL 条件，返回 (url, body)。"""
+    if encoded:
+        cond_url = quote(cond, safe="")
+        return (url.replace("{{cond}}", cond_url) if "{{cond}}" in url else url,
+                body_template.replace("{{cond}}", cond) if "{{cond}}" in body_template else body_template)
+    return (url.replace("{{cond}}", cond) if "{{cond}}" in url else url,
+            body_template.replace("{{cond}}", cond) if "{{cond}}" in body_template else body_template)
+
+
+async def _resolve_linked_finding(ctx: Any, url: str, mode: str) -> tuple[int, list[int]]:
+    """verify_sqli 没显式给 finding_id 时，按 URL 路径 + SQLi 语义找唯一 linked finding。"""
+    from urllib.parse import urlsplit
+
+    base = str(url or "").replace("{{cond}}", "1").split("?", 1)[0]
+    try:
+        path = (urlsplit(base).path or "").strip().lower()
+    except Exception:
+        path = ""
+    if not path or path == "/":
+        return 0, []
+    rows = await ctx.store._fetchall(
+        "SELECT id, intent_id, title, evidence, COALESCE(report,'') report, verify_state,"
+        " COALESCE(vulnclass,'') vulnclass, COALESCE(root_cause,'') root_cause,"
+        " COALESCE(parameter,'') parameter, COALESCE(endpoint,'') endpoint,"
+        " COALESCE(target,'') target"
+        " FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'"
+        " AND COALESCE(verify_state,'') NOT IN ('verified','discarded','not_reproduced')"
+        " ORDER BY id DESC LIMIT 200", (ctx.task_id,))
+    cands: list[int] = []
+    _cand_rows: dict[int, Any] = {}
+    for r in rows or []:
+        blob = f"{r['title'] or ''}\n{r['evidence'] or ''}\n{r['report'] or ''}".lower()
+        if path not in blob:
+            continue
+        if not any(k in blob for k in ("sql", "注入", "injection", "sqli")):
+            continue
+        cands.append(int(r["id"]))
+        _cand_rows[int(r["id"])] = r
+    _my_intent = int(getattr(ctx, "intent_id", 0) or 0)
+    # 优先选择另一条意图产出的 candidate（verify_finding 的独立性约束）。
+    cands.sort(key=lambda cid: int(_cand_rows[cid]["intent_id"] or 0) == _my_intent)
+    if len(cands) == 1:
+        return cands[0], cands
+    if len(cands) > 1:
+        # 老库里遗留的同根因重复（#10/#12）未合并时：只有确认它们同根因才
+        # 选一个 canonical 继续；否则不猜，写 gap 让人工/显式 finding_id 指定。
+        from qsight.db.rows import _finding_identity, _finding_identity_match
+
+        idents = {
+            cid: _finding_identity(
+                str(_cand_rows[cid]["title"] or ""), str(_cand_rows[cid]["evidence"] or ""),
+                target=str(_cand_rows[cid]["target"] or ""),
+                endpoint=str(_cand_rows[cid]["endpoint"] or ""),
+                parameter=str(_cand_rows[cid]["parameter"] or ""),
+                vulnclass=str(_cand_rows[cid]["vulnclass"] or ""),
+                root_cause=str(_cand_rows[cid]["root_cause"] or ""))
+            for cid in cands}
+        first = idents[cands[0]]
+        if all(_finding_identity_match(first, idents[cid]) for cid in cands[1:]):
+            return cands[0], cands
+    return 0, cands
+
+
+async def _promote_sqli_finding(
+    ctx: Any, finding_id: int, *, url: str, method: str, body_template: str,
+    target_expr: str, mode: str, out: str, requests: int, reps: int,
+    t_true: dict[str, Any], t_false: dict[str, Any],
+) -> dict[str, Any] | None:
+    """verify_sqli 复现成功后的回写：proof gate 通过则升级 verified，否则写 gap。
+
+    docs/359 P0-2：提取到数据（有正/负对照 + oracle + 证据引用）就必须把 linked
+    finding 推到 verified，不允许「验证成功但 finding 仍 candidate」。
+    """
+    from qsight.core.proof_gate import record_proof_gap, proof_sufficient
+
+    fid = int(finding_id or 0)
+    cands: list[int] = []
+    if not fid:
+        fid, cands = await _resolve_linked_finding(ctx, url, mode)
+        if not fid:
+            await record_proof_gap(
+                ctx.store, ctx.task_id, 0, source="verify_sqli",
+                detail=(f"verify_sqli({mode}) 复现并提取到 {out[:120]!r}，但没有 linked "
+                        "finding（未传 finding_id，按 URL 路径匹配到 "
+                        f"{cands if cands else '0 条候选'}）；先 report_finding 或显式传 finding_id。"),
+                intent_id=int(getattr(ctx, "intent_id", 0) or 0))
+            return {"finding_id": 0, "verify_state": "", "gate": "gap",
+                    "promoted": False, "gap": "no_linked_finding",
+                    "candidate_ids": cands}
+    row = await ctx.store._fetchone(
+        "SELECT * FROM findings WHERE task_id=? AND id=?", (ctx.task_id, fid))
+    if not row:
+        await record_proof_gap(
+            ctx.store, ctx.task_id, fid, source="verify_sqli",
+            detail=f"verify_sqli 复现成功（extracted={out[:120]!r}），但 finding #{fid} "
+                   "不存在/不属于本任务。")
+        return {"finding_id": fid, "verify_state": "", "gate": "gap",
+                "promoted": False, "gap": "finding_not_found"}
+    finding = dict(row)
+    if int(finding.get("intent_id") or 0) == int(getattr(ctx, "intent_id", 0) or 0):
+        await record_proof_gap(
+            ctx.store, ctx.task_id, fid, source="verify_sqli",
+            detail=f"verify_sqli 复现成功（extracted={out[:120]!r}），但复核意图与原始发现意图相同；"
+                   "独立复核必须来自另一条意图。")
+        return {"finding_id": fid, "verify_state": str(finding.get("verify_state") or ""),
+                "gate": "gap", "promoted": False, "gap": "same_intent"}
+    if (str(finding.get("verify_state") or "") == "verified"
+            and proof_sufficient(finding.get("proof_level"), finding.get("evidence_quotes"))):
+        if str(finding.get("disposition") or "").strip().lower() == "fixed":
+            with contextlib.suppress(Exception):
+                await ctx.store.set_finding_disposition(
+                    ctx.task_id, fid, "open",
+                    intent_id=int(getattr(ctx, "intent_id", 0) or 0),
+                    note="verify_sqli 再次复现成功 → disposition 重新打开")
+        return {"finding_id": fid, "verify_state": "verified", "gate": "verified",
+                "promoted": False, "already_verified": True}
+
+    u_true, b_true = _sqli_probe_request(url, body_template, "1=1", encoded=True)
+    u_false, b_false = _sqli_probe_request(url, body_template, "1=2", encoded=True)
+    sig_t = t_true.get("sig")
+    sig_f = t_false.get("sig")
+    sha_t = str(sig_t[2] if isinstance(sig_t, (tuple, list)) and len(sig_t) >= 3 else "")
+    sha_f = str(sig_f[2] if isinstance(sig_f, (tuple, list)) and len(sig_f) >= 3 else "")
+    body_t = str(t_true.get("body") or "")
+    body_f = str(t_false.get("body") or "")
+    status_t = int(t_true.get("status") or 0)
+    status_f = int(t_false.get("status") or 0)
+    len_t = int(t_true.get("len") or len(body_t))
+    len_f = int(t_false.get("len") or len(body_f))
+    ex_t = ex_f = 0
+    try:
+        if hasattr(ctx.store, "add_exchange"):
+            ex_t = int(await ctx.store.add_exchange(
+                task_id=ctx.task_id, method=method, url=u_true, status=status_t,
+                req_body=b_true[:4000], resp_body=body_t[:8000],
+                intent_id=int(getattr(ctx, "intent_id", 0) or 0)))
+            ex_f = int(await ctx.store.add_exchange(
+                task_id=ctx.task_id, method=method, url=u_false, status=status_f,
+                req_body=b_false[:4000], resp_body=body_f[:8000],
+                intent_id=int(getattr(ctx, "intent_id", 0) or 0)))
+    except Exception:
+        pass
+    exchange_refs = [f"exchange:{x}" for x in (ex_t, ex_f) if x]
+    if ex_t or ex_f:
+        try:
+            _raw_refs = finding.get("traffic_refs")
+            if isinstance(_raw_refs, str):
+                _raw_refs = json.loads(_raw_refs or "[]")
+            _refs: list[int] = []
+            for _v in _raw_refs if isinstance(_raw_refs, (list, tuple)) else []:
+                with contextlib.suppress(TypeError, ValueError):
+                    _eid = int(_v)
+                    if _eid > 0 and _eid not in _refs:
+                        _refs.append(_eid)
+            for _eid in (ex_t, ex_f):
+                if _eid and int(_eid) not in _refs:
+                    _refs.append(int(_eid))
+            await ctx.store._exec(
+                "UPDATE findings SET traffic_refs=?, updated_at=datetime('now')"
+                " WHERE task_id=? AND id=?",
+                (json.dumps(_refs[:60]), ctx.task_id, fid))
+            finding["traffic_refs"] = json.dumps(_refs[:60])
+        except Exception:
+            pass
+    extract_line = (f"verify_sqli({mode}) target_expr={target_expr[:160]} "
+                    f"extracted={out[:240]} requests={requests}")
+    baseline_t = (f"true_baseline(1=1): HTTP {status_t} len={len_t} sha1={sha_t[:16]} "
+                  f"body={body_t[:160]!r}")
+    baseline_f = (f"false_baseline(1=2): HTTP {status_f} len={len_f} sha1={sha_f[:16]} "
+                  f"body={body_f[:160]!r}")
+    record = ("\n\n[verify_sqli 独立复现｜proof_level=3]\n" + extract_line
+              + "\n" + baseline_t + "\n" + baseline_f
+              + ("\n" + " ".join(exchange_refs) if exchange_refs else ""))
+    old_ev = str(finding.get("evidence") or "")
+    if extract_line not in old_ev:
+        new_ev = (old_ev + record)[:80000]
+        await ctx.store._exec(
+            "UPDATE findings SET evidence=?, updated_at=datetime('now') WHERE task_id=? AND id=?",
+            (new_ev, ctx.task_id, fid))
+        finding["evidence"] = new_ev
+    # 可审计的验证记录（即使 finding 回写随后被 critic 拒绝，证据仍在）
+    act_body = "\n".join((extract_line, baseline_t, baseline_f,
+                          " ".join(exchange_refs)))[:1800]
+    act_id = 0
+    try:
+        seq = await ctx.store.add_activity(
+            ctx.task_id, int(getattr(ctx, "intent_id", 0) or 0), 0, "system",
+            "verify_sqli 独立复现（SQL 盲注提取）", act_body, kind="system")
+        arow = await ctx.store._fetchone(
+            "SELECT id FROM activity WHERE task_id=? AND seq=?", (ctx.task_id, int(seq or 0)))
+        act_id = int(arow["id"]) if arow else 0
+    except Exception:
+        act_id = 0
+    quotes_parts = [extract_line]
+    body_quote_t = body_t.strip()[:80]
+    body_quote_f = body_f.strip()[:80]
+    if len(body_quote_t) >= 4:
+        quotes_parts.append(body_quote_t)
+    if len(body_quote_f) >= 4 and body_quote_f != body_quote_t:
+        quotes_parts.append(body_quote_f)
+    evidence_quotes = "\n".join(dict.fromkeys(quotes_parts))[:4000]
+    oracle_txt = (
+        "SQL 布尔盲注 oracle：同一请求模板下 1=1 与 1=2 分别命中不同的响应指纹；"
+        f"substr(({target_expr[:120]}),pos,1) 为真时命中 1=1 基线、为假时命中 1=2 基线，"
+        f"逐字符二分提取得到 {out[:80]!r}；这是数据库条件控制的差异，不是状态码差异。")
+    note = (
+        f"verify_sqli({mode}) 独立复现：{extract_line[:220]}\n"
+        f"正对照：1=1 命中 true 基线（HTTP {status_t}, len={len_t}, sha1={sha_t[:16]}）\n"
+        f"负对照：1=2 命中 false 基线（HTTP {status_f}, len={len_f}, sha1={sha_f[:16]}）\n"
+        f"oracle：{oracle_txt[:420]}"
+    )[:1000]
+    try:
+        result = await ctx.store.verify_finding(
+            ctx.task_id, fid, intent_id=int(getattr(ctx, "intent_id", 0) or 0),
+            result="verified", note=note, proof_level=3,
+            proof_basis="executed-live", evidence_quotes=evidence_quotes,
+            counterevidence="")
+    except Exception as exc:                                   # noqa: BLE001
+        await record_proof_gap(
+            ctx.store, ctx.task_id, fid, source="verify_sqli",
+            detail=f"verify_sqli 复现成功，但 verify_finding 写回失败：{type(exc).__name__}: {exc}")
+        return {"finding_id": fid, "verify_state": "", "gate": "gap",
+                "promoted": False, "gap": "verify_error", "error": str(exc)[:200]}
+    state = str(result.get("verify_state") or "suspect")
+    if state != "verified":
+        _issues = ", ".join(str(x) for x in (result.get("critique") or {}).get("issue_codes", [])[:6])
+        await record_proof_gap(
+            ctx.store, ctx.task_id, fid, source="verify_sqli",
+            detail=f"verify_sqli({mode}) 已提取 {out[:120]}，但 store proof gate/critic "
+                   f"未放行为 verified（state={state}"
+                   + (f", issues={_issues}" if _issues else "") + "）。")
+        return {"finding_id": fid, "verify_state": state, "gate": "gap",
+                "promoted": False, "gap": "proof_gate", "critique": result.get("critique") or {}}
+    if str(finding.get("disposition") or "").strip().lower() == "fixed":
+        # 独立复现成功说明漏洞仍在 → 重新打开 disposition（不覆盖 verify_state）。
+        with contextlib.suppress(Exception):
+            await ctx.store.set_finding_disposition(
+                ctx.task_id, fid, "open", intent_id=int(getattr(ctx, "intent_id", 0) or 0),
+                note="verify_sqli 再次复现成功 → disposition 重新打开")
+    proof_id = ""
+    proof_error = ""
+    try:
+        from qsight.core import proof_object as _po
+
+        claim = str(finding.get("title") or f"finding #{fid}")
+        scope = url or (str(finding.get("evidence") or "").split(" ")[0] or f"finding:{fid}")
+        refs = [f"finding:{fid}"]
+        if act_id:
+            refs.append(f"activity:{act_id}")
+        refs.extend(exchange_refs)
+        proof = _po.build_proof_object(
+            claim=claim[:300], scope_asset=scope[:512],
+            minimal_request=f"{str(method).upper()} {u_true} body={b_true[:400]}"[:4000],
+            positive_control=f"1=1 → {baseline_t}"[:1000],
+            negative_control=f"1=2 → {baseline_f}"[:1000],
+            oracle=oracle_txt[:2000],
+            proof_level=3, proof_basis="executed-live",
+            evidence_refs=refs[:12], quotes=quotes_parts,
+            retests=[f"verify_sqli {mode}: requests={requests}, repeats={reps}, "
+                     "true/false 基线指纹不同"],
+            verifier=f"verify_sqli:intent:{int(getattr(ctx, 'intent_id', 0) or 0)}",
+            created_by=str(getattr(ctx, "worker", "") or "verify_sqli"),
+            task_id=str(ctx.task_id or ""), finding_id=int(fid),
+            extra={"intent_id": int(getattr(ctx, "intent_id", 0) or 0),
+                   "source": "verify_sqli", "mode": mode,
+                   "target_expr": target_expr[:300], "extracted": out[:500]},
+        )
+        stored = await _po.store_proof(
+            ctx.store, ctx.task_id, proof, require_verified=True,
+            actor=str(getattr(ctx, "worker", "") or "verify_sqli"),
+            intent_id=int(getattr(ctx, "intent_id", 0) or 0))
+        proof_id = str(stored.proof_id or "")
+        if proof_id:
+            suffix = f"\nproof_id={proof_id} proof_digest={stored.certificate_digest}"
+            nrow = await ctx.store._fetchone(
+                "SELECT COALESCE(verify_note,'') verify_note FROM findings"
+                " WHERE task_id=? AND id=?", (ctx.task_id, fid))
+            old_note = str(nrow["verify_note"] or "") if nrow else ""
+            await ctx.store._exec(
+                "UPDATE findings SET verify_note=? WHERE task_id=? AND id=?",
+                ((old_note[:max(0, 1000 - len(suffix))] + suffix)[:1000], ctx.task_id, fid))
+    except Exception as exc:                                   # noqa: BLE001
+        proof_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+        await record_proof_gap(
+            ctx.store, ctx.task_id, fid, source="verify_sqli.proof_object",
+            detail=f"finding 已升级 verified，但 ProofObject 生成失败：{proof_error}")
+    return {"finding_id": fid, "verify_state": "verified", "gate": "verified",
+            "promoted": True, "proof_id": proof_id,
+            "proof_error": proof_error,
+            "evidence_refs": refs if 'refs' in locals() else exchange_refs,
+            "extracted_chars": len(out)}
 
 
 class VerifySSRFArgs(BaseModel):
@@ -241,19 +542,23 @@ async def verify_sqli(ctx: Any, url: str = "", method: str = "GET",
         vals: list[dict[str, Any]] = []
         for _ in range(reps):
             requests += 1
-            r = await _http_one(ctx, method, u, headers=headers or {}, body=b, timeout=timeout)
+            r = await _http_one(ctx, method, u, headers=headers or {}, body=b, timeout=timeout,
+                                body_limit=2000)
             vals.append(r)
         oks = [x for x in vals if x.get("ok")]
         if not oks:
             return {"ok": False, "error": vals[0].get("error") if vals else "no response"}
         if mode == "time":
             ms = statistics.median([float(x.get("ms") or 0) for x in oks])
-            return {"ok": True, "ms": ms, "status": oks[0].get("status")}
+            return {"ok": True, "ms": ms, "status": oks[0].get("status"),
+                    "len": oks[0].get("len"),
+                    "body": str(oks[0].get("body") or "")}
         # 布尔模式：用状态/长度/响应体摘要做签名
         sigs = [(int(x.get("status") or 0), int(x.get("len") or 0),
                  hashlib.sha1(str(x.get("body") or "").encode("utf-8", "replace")).hexdigest())
                 for x in oks]
-        return {"ok": True, "sig": sigs[0], "status": oks[0].get("status")}
+        return {"ok": True, "sig": sigs[0], "status": oks[0].get("status"),
+                "len": oks[0].get("len"), "body": str(oks[0].get("body") or "")}
 
     t_true = await probe("1=1")
     t_false = await probe("1=2")
@@ -315,14 +620,19 @@ async def verify_sqli(ctx: Any, url: str = "", method: str = "GET",
         out += found
     writeback = None
     if out:
-        writeback = await _write_verify(
-            ctx, finding_id, f"verify_sqli({mode}) extracted={out[:200]} requests={requests}")
+        # docs/359 P0-2：提取成功 = 独立复现成功。传/可解析到 linked finding 时走
+        # proof gate 升级 verified；proof 不足或没有 linked finding 时写显式 gap。
+        writeback = await _promote_sqli_finding(
+            ctx, finding_id, url=url, method=method, body_template=body_template,
+            target_expr=target_expr, mode=mode, out=out, requests=requests, reps=reps,
+            t_true=t_true, t_false=t_false)
     return json.dumps({"kind": "sqli", "verdict": "reproduced" if out else "unknown",
                        "mode": mode, "target_expr": target_expr, "extracted": out,
                        "requests": requests,
                        "true_baseline": t_true, "false_baseline": t_false,
                        "writeback": writeback,
-                       "note": "提取值仍需 worker 用 report_finding/verify_finding 写入结构化证据；"
+                       "note": "提取值已作为结构化证据回写 linked finding（含正/负对照、oracle、"
+                               "证据引用）；若 writeback.gate=gap 则见 activity 的 proof gap。"
                                "time 模式需 target SQL 自行包含 randomblob/SLEEP 延迟表达式"},
                       ensure_ascii=False)[:8000]
 

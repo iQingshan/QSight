@@ -374,48 +374,60 @@ async def derive_next_intents(store: Any, settings: Any, *, task_id: str,
 async def auto_prove_goals(store: Any, task_id: str, ov: Any) -> int:
     """按可观测判据把目标标 proven（通用规则，不依赖模型）。
 
-    b-01 的死循环根因：目标「确认 X 的可达服务与指纹」早就成立
-    （200 ×3154、指纹已拿到），但 goal 一直 open → planner 每轮围绕它派单。
-    规则只看可观测证据面，不含任何题目知识。
+    docs/359 P0-1：目标自动证明只认真正被证明过的证据，**不认** 2xx/资产数/
+    finding 数量：
+      * ``verified`` + ``proof_level>=3`` + 非空 ``evidence_quotes`` 的 finding；
+      * 通过哈希链 + 离线策略 + 库内证据校验的 ProofObject 证书；
+      * 平台权威 flag 进度（评测模式；不是请求数推断）。
+    仅 「有请求 / 有资产 / 有 finding」 不再自动 proof；证明不了的目标保留
+    ``goal evidence gap``，由 verify_finding / verify_sqli / ProofObject / judge
+    继续补证。
     """
     open_goals = [g for g in ov.goals if g.state != "proven"]
     if not open_goals:
         return 0
+    from qsight.core import observed_gate as _og_auto
+
+    # 只把 proof-backed verified finding / 有效 ProofObject 当自动证明依据。
+    try:
+        findings = await _og_auto.proof_backed_findings(store, task_id, limit=50)
+    except Exception:
+        findings = []
+    try:
+        proofs = await _og_auto.validated_proof_objects(store, task_id, limit=8)
+    except Exception:
+        proofs = []
+    proof_by_finding: dict[int, dict] = {}
+    for _p in proofs:
+        _fid = int(_p.get("finding_id") or 0)
+        if _fid and _fid not in proof_by_finding:
+            proof_by_finding[_fid] = _p
+    # 仅用于「goal evidence gap」说明：这些计数**不参与** hit 判定。
     ok_resp = 0
     with contextlib.suppress(Exception):
         row = await store._fetchone(
             "SELECT COUNT(*) c FROM exchanges WHERE task_id=? AND status BETWEEN 200 AND 399",
             (task_id,))
         ok_resp = int((row["c"] if row else 0) or 0)
-    assets: dict[str, int] = {}
-    with contextlib.suppress(Exception):
-        for r in await store._fetchall(
-                "SELECT a.type t, COUNT(*) c FROM task_assets ta JOIN assets a"
-                " ON a.id=ta.asset_id WHERE ta.task_id=? GROUP BY a.type", (task_id,)):
-            assets[str(r["t"])] = int(r["c"] or 0)
-    n_find = 0
-    with contextlib.suppress(Exception):
-        row = await store._fetchone("SELECT COUNT(*) c FROM findings WHERE task_id=?",
-                                    (task_id,))
-        n_find = int((row["c"] if row else 0) or 0)
-    n_cand = 0
+    n_asset = 0
     with contextlib.suppress(Exception):
         row = await store._fetchone(
-            "SELECT COUNT(*) c FROM flag_candidates WHERE task_id=?", (task_id,))
-        n_cand = int((row["c"] if row else 0) or 0)
-    surf = (assets.get("endpoint", 0) + assets.get("form", 0)
-            + assets.get("param", 0) + assets.get("host", 0))
-    # docs/322：自动证明也必须落到 observed 记录；只把 observed_fact_ok 的事实当依据，
-    # 未观察事实（模型自述 / 输入回显）永远不能触发"目标自动证明"。
-    obs_facts: list[dict] = []
+            "SELECT COUNT(*) c FROM task_assets WHERE task_id=?", (task_id,))
+        n_asset = int((row["c"] if row else 0) or 0)
+    n_find = 0
     with contextlib.suppress(Exception):
-        from qsight.core import observed_gate as _og_auto
-
-        obs_facts = [r for r in await _og_auto.provenance_facts(store, task_id, limit=500)
-                     if r.get("observed_ok")]
-    # 平台权威进度（"c/t"）：这是**唯一**能证明"拿到 flag"类目标的证据。
-    # 没有它时目标永远 open，规划者就会一直派"去拿第一个 flag"——b-01 已经
-    # 在平台拿到 1/4，目标却还挂着，于是 32 分钟里反复读同一个文件。
+        row = await store._fetchone(
+            "SELECT COUNT(*) c FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'",
+            (task_id,))
+        n_find = int((row["c"] if row else 0) or 0)
+    candidate_ids: list[int] = []
+    with contextlib.suppress(Exception):
+        for _r in await store._fetchall(
+                "SELECT id FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'"
+                " AND COALESCE(verify_state,'') NOT IN ('verified','discarded','not_reproduced')"
+                " ORDER BY id DESC LIMIT 20", (task_id,)):
+            candidate_ids.append(int(_r["id"]))
+    # 平台权威进度（"c/t"）：这是唯一能证明「拿到 flag」类目标的自动依据。
     bench_c = bench_t = 0
     with contextlib.suppress(Exception):
         raw = await store.get_setting(_sk.task_key("bench_flags", task_id), "")
@@ -423,91 +435,140 @@ async def auto_prove_goals(store: Any, task_id: str, ov: Any) -> int:
         if m:
             bench_c, bench_t = int(m.group(1)), int(m.group(2))
 
+    _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    _findings_sorted = sorted(
+        findings,
+        key=lambda r: (_SEV_RANK.get(str(r.get("severity") or "").lower(), 9),
+                       0 if str(r.get("impact_state") or "") == "impact-proven" else 1,
+                       -int(r.get("id") or 0)))
+
+    def _goal_tokens(text: str) -> list[str]:
+        """目标里明确点名的 URL/路径 token（用于限定候选证据）。"""
+        raw = str(text or "")
+        toks: list[str] = []
+        for m in re.findall(r"https?://[^\s'\"<>，。；）)]+|(?<![\w:])/[A-Za-z0-9_./%-]{2,}", raw):
+            tok = m.rstrip(".,;:，。；）)]").lower()
+            if tok and tok not in toks:
+                toks.append(tok)
+        return toks
+
+    def _finding_blob(item: dict) -> str:
+        return f"{item.get('title') or ''}\n{item.get('evidence') or ''}".lower()
+
+    def _pick_proofs(goal_text: str, selected_fids: set[int]) -> list[dict]:
+        toks = _goal_tokens(goal_text)
+        out: list[dict] = []
+        for p in proofs:
+            if int(p.get("finding_id") or 0) in selected_fids:
+                continue
+            if toks:
+                blob = " ".join(str(x) for x in (p.get("evidence_refs") or [])) \
+                    + " " + str(p.get("claim") or "")
+                if not any(tok in blob.lower() for tok in toks):
+                    continue
+            out.append(p)
+            if len(out) >= 2:
+                break
+        return out
+
     proved = 0
-    #: 目标一旦要求"利用结果"（而不只是"看清目标"），侦察类判据（2xx 数、资产数）
-    #: 就不构成证据。历史缺陷：goal「确认 /item?id= 端点存在 SQL 注入」命中了关键词
-    #: 「端点」，于是 `surf>=3` 把它直接证明成"已达成"，随后又被证伪退回 ——
-    #: 目标状态在原地翻烙饼，planner 永远不知道该往哪推（docs/96 §10）。
-    _EXPLOIT_ASK = ("注入", "越权", "绕过", "读取", "执行", "上传", "凭据", "口令", "密码",
-                    "登录", "利用", "写入", "删除", "篡改", "伪造", "获取", "拿到", "flag")
+    proven_ids: set[int] = set()
     for g in open_goals:
         text = str(g.text or "")
-        hit = False
-        # 只自动证明**纯侦察类**里程碑：
-        #   * 可达/指纹 —— 有任意 2xx/3xx 就成立
-        #   * 枚举入口 —— 已有 ≥3 个可交互面
-        # 「验证输入点 / 拿凭据」不自动证明：漏洞存在 ≠ 目标达成
-        # （实测误判：a-05 只发现一个可疑点就被判"全部目标达成 → 任务完成"）。
-        # 「拿 flag」类只在平台进度能对上时证明——那是平台的权威数据，不是推断。
-        _scout_only = not any(k in text.lower() for k in _EXPLOIT_ASK)
-        if _scout_only and any(k in text for k in ("可达", "存活", "指纹", "识别", "服务可达")):
-            hit = ok_resp >= 1
-        elif _scout_only and any(k in text for k in ("枚举", "入口", "参数发现", "接口", "端点")):
-            # 仅凭模型插入的资产不够：还必须有真实 2xx/3xx 或 observed 事实作依据。
-            hit = surf >= 3 and (ok_resp >= 1 or bool(obs_facts))
-        elif "flag" in text.lower():
-            firstish = bool(re.search(r"(第一个|首个|任一|任意一?个|至少一?个|一个\s*flag|1\s*个)",
-                                     text, re.I))
-            allish = bool(re.search(r"(全部|所有|全量|\d+\s*个|完整)", text))
-            if bench_t and bench_c >= bench_t:
-                hit = True                      # 满分 → 任何 flag 目标都成立
-            elif bench_c >= 1 and firstish and not allish:
-                hit = True                      # 已得分 → "拿到第一个"成立
-            # 注意：**不要**在没有平台进度时把 flag 目标判成"不适用"。
-            # 试过这条路：本地靶场能因此收尾，但真实评测里"没拿到 flag 却标 goals_proven"
-            # 就是假完成 —— 比一直跑到预算耗尽更糟（test_finalize_never_marks_done 守着这条）。
-        if not hit:
-            continue
-        # 构造能落到真实记录上的证明依据；走统一 observed 门禁（不是 system 逃逸）。
         evidence = ""
-        system_src = ""
-        if "flag" in text.lower():
-            evidence = (f"目标自动证明：平台已接受 flag（进度 {bench_c}/{bench_t}）；"
-                        f"2xx/3xx={ok_resp} 资产={surf}")
-            system_src = "auto_prove_goals.platform_progress"
-        else:
-            _ex = None
-            if ok_resp >= 1:
-                with contextlib.suppress(Exception):
-                    _ex = await store._fetchone(
-                        "SELECT id, status FROM exchanges WHERE task_id=?"
-                        " AND status BETWEEN 200 AND 399 ORDER BY id LIMIT 1", (task_id,))
-            if _ex is not None:
-                evidence = (f"目标自动证明：真实响应 exchange:{int(_ex['id'])}"
-                            f"（HTTP {_ex['status']}）；2xx/3xx={ok_resp} 资产={surf}")
-            else:
-                _kw = [k for k in ("指纹", "可达", "入口", "端点", "接口", "参数", "枚举",
-                                   "server", "endpoint")
-                       if k in text.lower()]
-                _fact = next(
-                    (r for r in obs_facts
-                     if _kw and any(k in f"{r.get('summary') or ''} {r.get('detail') or ''}".lower()
-                                    for k in _kw)), None)
-                _fact = _fact or (obs_facts[0] if obs_facts else None)
-                if _fact is None:
+        source = ""
+        _is_flag_goal = "flag" in text.lower()
+        # A) flag 目标：只认平台权威进度；不掺 2xx/资产计数。
+        if _is_flag_goal and bench_t:
+            firstish = bool(re.search(
+                r"(第一个|首个|任一|任意一?个|至少一?个|一个\s*flag|1\s*个)", text, re.I))
+            allish = bool(re.search(r"(全部|所有|全量|\d+\s*个|完整)", text))
+            hit = False
+            if bench_c >= bench_t:
+                hit = True
+            elif bench_c >= 1 and firstish and not allish:
+                hit = True
+            if hit:
+                evidence = (f"目标自动证明：平台已接受 flag（权威进度 {bench_c}/{bench_t}）；"
+                            "依据为平台进度记录，不是请求数/资产数/finding 数推断")
+                source = "auto_prove_goals.platform_progress"
+        # B) verified+proof finding / 有效 ProofObject。flag 目标不走这里：
+        # 没拿到平台进度时，绝不能因为别的 verified finding 把 flag 目标标 proven。
+        if not _is_flag_goal and not evidence and (findings or proofs):
+            toks = _goal_tokens(text)
+            selected: list[dict] = []
+            for item in _findings_sorted:
+                if toks and not any(tok in _finding_blob(item) for tok in toks):
                     continue
-                evidence = (f"目标自动证明：见 #{int(_fact['id'])} 的 observed 事实；"
-                            f"2xx/3xx={ok_resp} 资产={surf}")
+                selected.append(item)
+                if len(selected) >= 3:
+                    break
+            picked_proofs = _pick_proofs(text, {int(x["id"]) for x in selected})
+            if selected or picked_proofs:
+                parts: list[str] = []
+                cite_refs: list[str] = []
+                for item in selected:
+                    fid = int(item.get("id") or 0)
+                    p = proof_by_finding.get(fid)
+                    frag = (f"verified finding #{fid}"
+                            f"（verify_state=verified, impact_state="
+                            f"{item.get('impact_state') or 'suspected'}, "
+                            f"proof_level={int(item.get('proof_level') or 0)}）")
+                    if p:
+                        frag += f" proof:{p['proof_id']}"
+                    refs = [f"exchange:{eid}" for eid in (item.get("traffic_refs") or [])[:3]]
+                    if refs:
+                        frag += " evidence_refs=" + ",".join(refs)
+                        cite_refs.extend(refs)
+                    q = str(item.get("evidence_quotes") or "").strip().splitlines()
+                    if q and q[0].strip():
+                        frag += f" quote={q[0].strip()[:80]!r}"
+                    parts.append(frag)
+                for p in picked_proofs:
+                    parts.append(
+                        f"valid ProofObject proof:{p['proof_id']}"
+                        f"（proof_level={p.get('proof_level')}, claim="
+                        f"{str(p.get('claim') or '')[:80]!r}）")
+                if parts:
+                    evidence = "目标自动证明：" + "；".join(parts)
+                    source = ("auto_prove_goals.proof_object"
+                              if picked_proofs and not selected
+                              else "auto_prove_goals.verified_finding")
+        if not evidence:
+            continue
+        # 走统一 goal 写入口；来源显式记录（系统自动证明，不是模型自述）。
         with contextlib.suppress(Exception):
-            from qsight.core import observed_gate as _og_p
-
-            if system_src:
-                _okp, _whyp = await _og_p.prove_goal(
-                    store, task_id, int(g.id), evidence,
-                    system=True, source=system_src)
-            else:
-                _okp, _whyp = await _og_p.prove_goal(
-                    store, task_id, int(g.id), evidence, source="auto_prove_goals")
+            _okp, _whyp = await _og_auto.prove_goal(
+                store, task_id, int(g.id), evidence,
+                system=True, source=source or "auto_prove_goals")
             if not _okp:
                 continue
             proved += 1
+            proven_ids.add(int(g.id))
             await store.add_activity(
-                task_id, 0, 0, "system", "目标自动证明",
-                f"#{g.id} {text[:60]}｜依据：{evidence[:200]} "
-                f"发现={n_find} flag候选={n_cand} 平台进度={bench_c}/{bench_t}",
+                task_id, int(g.id), 0, "system", "目标自动证明",
+                f"#{g.id} {text[:60]}｜依据：{evidence[:260]}｜source={source}",
                 kind="system")
+    # C) 保留 goal evidence gap：有 open 目标但自动规则证据不足时显式留痕，
+    # 不把「有请求/有资产/有 finding」当 proven，也不静默跳过。
+    remaining = [int(g.id) for g in open_goals if int(g.id) not in proven_ids]
+    if remaining:
+        gap_body = (
+            f"未自动证明目标 {remaining[:8]}（共 {len(remaining)} 个）：没有可引用的 "
+            f"verified+proof finding / 有效 ProofObject / 平台进度；"
+            f"2xx/3xx={ok_resp} 资产={n_asset} finding={n_find} 候选={len(candidate_ids)} "
+            "均不作为 proof。待补证 finding="
+            f"{candidate_ids[:12] or '无'}。保留 goal evidence gap；请 verify_finding / "
+            "verify_sqli（提取+证据引用）/ ProofObject 继续补证，或由 judge 按证据裁决。")
+        with contextlib.suppress(Exception):
+            last = await store._fetchone(
+                "SELECT body FROM activity WHERE task_id=? AND title=? ORDER BY id DESC LIMIT 1",
+                (task_id, "目标证据缺口（goal evidence gap）"))
+            if not last or str(last["body"] or "") != gap_body[:900]:
+                await store.add_activity(
+                    task_id, 0, 0, "system", "目标证据缺口（goal evidence gap）",
+                    gap_body[:900], kind="system")
     return proved
-
 
 def parse_proven_ids(data: dict | None) -> list[int]:
     """从 judge 的 JSON 里取"已证明的目标 id"。
@@ -2037,8 +2098,9 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         if _solver_tick:
             _ren_res = await _hooks.safe_hook(
                 store, task_id, "solver_controller.render",
-                module="qsight.core.solver_controller", attr="render",
-                args=(_solver_tick,), kwargs={"max_chars": 2200},
+                module="qsight.core.solver_controller", attr="render_context",
+                args=(store, task_id),
+                kwargs={"max_chars": 2800, "tick": _solver_tick},
                 default="", source="qsight.core.solver_controller", kind="planner")
             if isinstance(_ren_res.value, str):
                 _solver_block = _ren_res.value
@@ -3249,6 +3311,9 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         fact_text = " ".join(
             f"{f.get('summary') or ''} {f.get('detail') or ''}"
             for f in await store.list_nodes(task_id, kind="fact", limit=200)).lower()
+        # docs/359 P1-2: structured direction dedupe ledger (active/blocked/closed).
+        from qsight.core import intent_dedupe as _idp
+        _dedupe_ledger = await _idp.load_ledger(store, task_id, nodes=total_intents)
         plan_items: list[dict[str, Any]] = []
         # planner 输出里模型显式写的 hypothesis_id → 意图 id，供本轮末尾按
         # rank_hypotheses 的排序确定性重排/写优先级。
@@ -3267,6 +3332,15 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 continue
             summary = str(item.get("summary") or "").strip()
             if not summary or summary in existing:
+                continue
+            # docs/359 P1-2: target+endpoint+parameter+method+technique+evidence_gap.
+            # Active duplicates and blocked/closed directions are not requeued.
+            _dkey = _idp.key_from_item(item, summary)
+            _dup = _idp.duplicate_of(_dedupe_ledger, _dkey)
+            if _dup:
+                await store.add_activity(
+                    task_id, 0, 0, "planner", _dup["title"],
+                    f"{summary[:120]}（{_dup['detail']}）", kind="planner")
                 continue
             # capability hard prerequisite: closed capabilities cannot be consumed.
             # Intent may declare consumes=[capability node ids]; planner cannot
@@ -3408,6 +3482,13 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                     # 没有可判定成功条件的意图 = 执行者只能漫游，记下来供复盘
                     payload["no_criterion"] = True
                 await store.update_node(iid, payload=payload)
+            # docs/359 P1-2: persist the canonical key + keep this round's ledger current.
+            if _dkey:
+                with contextlib.suppress(Exception):
+                    _dfields = _idp.dedupe_fields(summary, item)
+                    await _idp.remember_intent(store, iid, _dkey, item=item,
+                                               summary=summary, fields=_dfields)
+                    _idp.note_created(_dedupe_ledger, iid, _dkey, state="open", summary=summary)
             # 子任务依赖：前置意图还没完成 → 这条先不入队（避免下游空转）
             _dep_raw = item.get("depends_on")
             if isinstance(_dep_raw, (list, tuple, set)):
@@ -4845,7 +4926,12 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         except Exception:
             return 0
         open_goals = [g for g in ov.goals if g.state != "proven"]
-        if not open_goals or not (ev["submitted"] or ev["confirmed"]):
+        _proof_objs: list[dict] = []
+        with contextlib.suppress(Exception):
+            from qsight.core import observed_gate as _og_vg
+
+            _proof_objs = await _og_vg.validated_proof_objects(store, task_id, limit=8)
+        if not open_goals or not (ev["submitted"] or ev["confirmed"] or _proof_objs):
             return 0
         lines = ["## 未证明的目标"] + [f"- #{g.id} {g.text}" for g in open_goals]
         if ev["submitted"]:
@@ -4859,12 +4945,19 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 f"- #{x['id']} [{x['severity']}｜{x.get('verify_state') or '—'}] {x['title']}"
                 + (f"\n  证据：{x['evidence']}" if x.get("evidence") else "")
                 for x in ev["confirmed"]]
+        if _proof_objs:
+            lines += ["\n## 有效 ProofObject 证书"] + [
+                f"- proof:{p.get('proof_id')} [level {p.get('proof_level')}] "
+                f"{str(p.get('claim') or '')[:120]} refs={','.join(p.get('evidence_refs') or [])[:160]}"
+                for p in _proof_objs]
         prompt = ("下面是任务的目标与已有证据。请判断哪些目标**已经被证据完全满足**。\n"
                   "只输出 JSON：{\"proven\": [目标id...]}\n"
-                  "（这里列出的证据只包含 observed 事实与已复核 verified 发现；"
+                  "（这里列出的证据只包含 observed 提交事实、verified+proof 发现与有效 ProofObject；"
                   "模型自述/未观察事实不在其中。）\n"
                   "严格标准：证据必须直接对应目标（例如目标要求取得并提交凭证，就必须有提交成功的记录；"
                   "目标要求利用成功，就必须有'可复现的利用结果'，只有'存在可疑入口/指纹/资产数量'不算）。\n"
+                  "docs/359：仅 2xx/3xx 请求、资产数量、finding 数量、请求次数都不能证明目标；"
+                  "必须有 verified+proof finding / 有效 ProofObject / oracle verdict+证据 / 平台提交成功记录。\n"
                   "拿不准的一律不列入。\n\n" + "\n".join(lines))
         try:
             from qsight.llm.records import call_model, cap_tokens
@@ -4879,14 +4972,17 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             return 0
         marked = 0
         valid = {g.id for g in open_goals}
+        _cited_findings = [int(x["id"]) for x in (ev.get("confirmed") or [])][:8]
+        _cited_proofs = [str(p.get("proof_id") or "") for p in _proof_objs if p.get("proof_id")][:8]
         for gid in ids:
             if gid not in valid:
                 continue
             from qsight.core import observed_gate as _og_j
 
-            _evj = (f"judge 按 observed 证据核验通过（agent 未显式标记）："
-                    f"{len(ev['submitted'])} 条 observed 事实 / "
-                    f"{len(ev['confirmed'])} 条已复核发现")
+            _evj = (f"judge 按证据核验通过（agent 未显式标记）："
+                    f"{len(ev['submitted'])} 条 observed 提交事实 / "
+                    f"verified+proof findings {_cited_findings or '无'} / "
+                    f"proofs {_cited_proofs or '无'}")
             _okj = await _og_j.system_prove_goal(
                 store, task_id, int(gid), _evj,
                 source="verify_goals_by_evidence")

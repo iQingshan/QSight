@@ -471,12 +471,234 @@ def _finding_kind(title: str, evidence: str) -> tuple[str, str]:
     if any(k in low for k in ("越权", "idor", "水平越权", "垂直越权", "权限绕过",
                               "访问控制", "授权缺失", "authz", "unauthorized access to")):
         return "access_control", ""
+    # docs/359 P0-2：响应里返回 password / 敏感字段（同一根因、多个端点）单独归一类，
+    # 才能跨端点合并成一条 finding（affected_endpoints 列表保留每个入口）。
+    if any(k in low for k in (
+            "敏感字段", "敏感属性", "password字段", "password 字段",
+            "字段返回", "字段泄露", "字段暴露", "sensitive field", "sensitive_field",
+            "返回 password", "返回password", "password 泄露", "password 暴露",
+            "password泄露", "password暴露", "密码字段", "返回密码", "密码明文",
+            "明文密码", "password 明文", "password hash", "密码哈希")):
+        return "sensitive_field_exposure", ""
     if any(k in low for k in ("未授权", "信息泄露", "敏感信息", "泄露", "exposure", "leak")):
         return "exposure", ""
     return "", ""
 
 
-def _finding_same_cause(a_title: str, a_ev: str, b_title: str, b_ev: str) -> bool:
+_FINDING_CROSS_ENDPOINT_KINDS = frozenset({
+    "sensitive_field_exposure", "exposure", "info_disclosure"})
+_FINDING_SAME_ENDPOINT_KINDS = frozenset({
+    "sql_injection", "command_injection", "xss", "ssrf", "path_traversal",
+    "file_upload", "access_control", "weak_credential", "deserialization",
+    "sensitive_field_exposure", "exposure"})
+_FINDING_ROOT_STOP_RE = re.compile(
+    r"https?://[^\s)\]\"'<>，。；、（）`]+"
+    r"|\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+[^\s)\]\"'<>，。；、（）`]+"
+    r"|(?<![\w:])/(?:[A-Za-z0-9_.{}~%-]+/?)+")
+_FINDING_ROOT_STOP_RE_EP = re.compile(r"(?<![\w:])/(?:[A-Za-z0-9_.{}~%-]+/?)+")
+_FINDING_ROOT_FILLER = (
+    "疑似", "可能存在", "可能存在漏洞", "存在", "漏洞", "问题", "缺陷", "点", "位置",
+    "页面", "接口", "端点", "入口", "路径", "参数", "该", "这个", "这条", "一个",
+    "的", "在", "与", "和", "及", "并", "导致", "造成", "发现", "确认", "验证", "疑似存在",
+)
+_FINDING_EXPOSURE_SYNONYMS = ("暴露", "泄露", "泄漏", "泄露", "返回", "回显")
+
+
+def _finding_endpoint_paths(text: str) -> list[str]:
+    """证据/标题里出现过的端点路径（去 query、去重、保留出现顺序）。"""
+    blob = str(text or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in list(_FINDING_URL_RE.finditer(blob)) + list(_FINDING_REQUEST_RE.finditer(blob)):
+        raw = m.group(0).rstrip(".,;:，。；）)】]")
+        if raw.lower().startswith(("get ", "post ", "put ", "patch ", "delete ", "head ", "options ")):
+            raw = raw.split(None, 1)[1]
+        if raw.lower().startswith(("http://", "https://")):
+            try:
+                from urllib.parse import urlsplit
+
+                raw = urlsplit(raw).path or "/"
+            except Exception:
+                continue
+        path = raw.split("?", 1)[0].split("#", 1)[0].strip()
+        if not path or path == "/":
+            continue
+        if not path.startswith("/"):
+            path = "/" + path
+        key = path.rstrip("/").lower() or "/"
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    # 标题/证据里直接写成 "/login"、"POST /api/files.php" 但没带 URL 的端点。
+    # 先去掉完整 URL，避免把 "//host/path" 的第二个斜杠误当成路径。
+    _bare_blob = _FINDING_URL_RE.sub(" ", blob)
+    for m in _FINDING_ROOT_STOP_RE_EP.finditer(_bare_blob):
+        path = m.group(0).rstrip(".,;:，。；）)】]").split("?", 1)[0].split("#", 1)[0].strip()
+        if not path.startswith("/") or path == "/":
+            continue
+        key = path.rstrip("/").lower() or "/"
+        if key not in seen and len(key) > 1:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def _finding_parse_params(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        raw = [str(x) for x in value]
+    else:
+        raw = re.split(r"[,;，；\s]+", str(value or ""))
+    out: list[str] = []
+    for item in raw:
+        for name in re.split(r"[,;，；\s]+", str(item or "")):
+            name = name.strip().lower()
+            if name and name not in out and re.fullmatch(r"[a-z_][\w.\-\[\]]{0,63}", name):
+                out.append(name)
+    return out
+
+
+def _finding_root_cause_text(title: str, evidence: str = "", explicit: str = "") -> str:
+    """归一化根因短语：去 URL/路径/请求行/版本号与通用填充词。"""
+    raw = str(explicit or title or "").strip()
+    if not raw:
+        return ""
+    text = _FINDING_ROOT_STOP_RE.sub(" ", raw)
+    text = re.sub(r"\b(?:critical|high|medium|low|info|severity)\b", " ", text, flags=re.I)
+    text = text.lower()
+    # 只保留中英文/数字（把标点/括号/斜杠等折叠为空格）
+    text = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    for word in _FINDING_ROOT_FILLER:
+        text = text.replace(word, " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    # “敏感字段暴露 / 敏感字段返回”这类同一根因的措辞归一。
+    for word in _FINDING_EXPOSURE_SYNONYMS:
+        text = text.replace(word, "泄露")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _finding_root_cause_tokens(text: str) -> set[str]:
+    low = str(text or "").lower()
+    tokens: set[str] = {w for w in re.findall(r"[a-z][a-z0-9_]{1,}", low)}
+    for run in re.findall(r"[\u4e00-\u9fff]+", low):
+        if len(run) == 1:
+            tokens.add(run)
+        else:
+            tokens.update(run[i:i + 2] for i in range(len(run) - 1))
+    return {t for t in tokens if t not in {"确认", "验证", "检查", "测试", "漏洞", "问题"}}
+
+
+def _finding_same_root_cause_phrase(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    ra, rb = str(a.get("root_cause") or ""), str(b.get("root_cause") or "")
+    if not ra or not rb:
+        return False
+    if ra == rb:
+        return True
+    # 仅对同一类、跨端点可合并的暴露类做近似匹配（“敏感字段暴露”≈“敏感字段返回”）。
+    if (str(a.get("vulnclass") or "") not in _FINDING_CROSS_ENDPOINT_KINDS
+            or str(a.get("vulnclass") or "") != str(b.get("vulnclass") or "")):
+        return False
+    ta, tb = _finding_root_cause_tokens(ra), _finding_root_cause_tokens(rb)
+    if not ta or not tb:
+        return False
+    return (len(ta & tb) / max(1, min(len(ta), len(tb)))) >= 0.6
+
+
+def _finding_identity(title: str, evidence: str = "", *, target: str = "",
+                      endpoint: str = "", parameter: Any = "",
+                      vulnclass: str = "", root_cause: str = "") -> dict[str, Any]:
+    """docs/359 P0-2：结构化根因身份 (target, endpoint, parameter, vulnclass, root_cause)。
+
+    ``target`` 缺省取证据里第一条 URL 的 host；``endpoint`` 取主端点路径；
+    ``parameter`` 取 URL query / 请求 body / 显式参数；``vulnclass`` 缺省用确定性
+    漏洞类型分类；``root_cause`` 缺省由标题去掉端点/版本/填充词后归一。
+    """
+    title_s, ev = str(title or ""), str(evidence or "")
+    kind, _subtype = _finding_kind(title_s, ev)
+    host = str(target or "").strip().lower()
+    if host.startswith(("http://", "https://")):
+        try:
+            from urllib.parse import urlsplit
+
+            host = (urlsplit(host).netloc or "").lower().rstrip(".")
+        except Exception:
+            pass
+    host = host.rstrip("/")
+    if not host:
+        host = _finding_primary_host(ev)
+    endpoints = _finding_endpoint_paths(ev)
+    ep = str(endpoint or "").strip()
+    if ep:
+        ep = ep.split("?", 1)[0].strip().lower()
+        if not ep.startswith("/"):
+            ep = _finding_endpoint_paths(f"GET {ep}")[0] if _finding_endpoint_paths(f"GET {ep}") else ep
+        if ep != "/" and ep not in endpoints:
+            endpoints.insert(0, ep)
+    if not ep:
+        for candidate in _finding_endpoint_paths(title_s):
+            if candidate not in endpoints:
+                endpoints.insert(0, candidate)
+    if not ep and endpoints:
+        ep = endpoints[0]
+    if not ep:
+        ep = _finding_primary_path(ev)
+    params = _finding_parse_params(parameter)
+    if not params:
+        params = list(_finding_params(ev))
+    vc = str(vulnclass or kind or "").strip().lower()
+    rc = _finding_root_cause_text(title_s, ev, str(root_cause or ""))
+    if not rc:
+        rc = vc
+    return {
+        "target": host,
+        "endpoint": ep,
+        "endpoints": endpoints,
+        "parameter": ",".join(params),
+        "params": params,
+        "vulnclass": vc,
+        "vulnclass_derived": kind,
+        "root_cause": rc,
+        "explicit_root_cause": bool(str(root_cause or "").strip()),
+        "dedupe_key": "|".join((host, ep, ",".join(params), vc, rc)),
+        "root_cause_key": "|".join((host, ",".join(params), vc, rc)),
+    }
+
+
+def _finding_identity_match(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """两个结构化身份是否是同一根因（不依赖标题字面/首个 URL 的启发式）。"""
+    if not a or not b:
+        return False
+    ah, bh = str(a.get("target") or ""), str(b.get("target") or "")
+    if ah and bh and ah != bh:
+        return False
+    av, bv = str(a.get("vulnclass") or ""), str(b.get("vulnclass") or "")
+    if av and bv and av != bv:
+        return False
+    aps, bps = set(a.get("params") or []), set(b.get("params") or [])
+    if aps and bps and not (aps & bps):
+        return False
+    if not (av and bv and av == bv):
+        return False
+    if not _finding_same_root_cause_phrase(a, b):
+        # 同一端点 + 同一 vulnclass + 参数不冲突（已在上方校验）视为同一根因；
+        # 即使两个标题措辞不同（如 “SQL注入” vs “登录接口布尔盲注”）。
+        ae, be = str(a.get("endpoint") or ""), str(b.get("endpoint") or "")
+        return bool(av in _FINDING_SAME_ENDPOINT_KINDS and ae and be and ae == be)
+    # 显式 root_cause：同根因即可跨端点合并（端点进 affected list）。
+    if a.get("explicit_root_cause") and b.get("explicit_root_cause"):
+        return True
+    # 暴露类（敏感字段返回等）天然跨端点同根因；其余类型要求端点一致，
+    # 避免把两个互不相关的同名注入端点错误合并。
+    if av in _FINDING_CROSS_ENDPOINT_KINDS:
+        return True
+    ae, be = str(a.get("endpoint") or ""), str(b.get("endpoint") or "")
+    return bool(ae and be and ae == be)
+
+
+def _finding_same_cause(a_title: str, a_ev: str, b_title: str, b_ev: str,
+                        *, a_identity: dict[str, Any] | None = None,
+                        b_identity: dict[str, Any] | None = None) -> bool:
     """同一任务内两条 finding 是否同根因（docs/327 的确定性去重规则）。
 
     合并条件（满足其一，且显式冲突维度不冲突）：
@@ -489,9 +711,36 @@ def _finding_same_cause(a_title: str, a_ev: str, b_title: str, b_ev: str) -> boo
     显式不同 credential 或 privilege 时绝不合并；入口或参数明确不同也不合并。
     """
     at, bt = str(a_title or "").strip(), str(b_title or "").strip()
-    if at and at.casefold() == bt.casefold():
-        return True
     a_ev, b_ev = str(a_ev or ""), str(b_ev or "")
+    aid: dict[str, Any] | None = None
+    bid: dict[str, Any] | None = None
+    try:
+        aid = a_identity if isinstance(a_identity, dict) else _finding_identity(at, a_ev)
+        bid = b_identity if isinstance(b_identity, dict) else _finding_identity(bt, b_ev)
+    except Exception:
+        aid = bid = None
+    if at and at.casefold() == bt.casefold():
+        # 同标题合并保留，但不能无视结构化冲突（不同 target / vulnclass /
+        # 两个都显式给出的不相交 parameter 仍是两条 —— docs/359 的去重键含参数）。
+        if aid and bid:
+            _ah, _bh = str(aid.get("target") or ""), str(bid.get("target") or "")
+            if _ah and _bh and _ah != _bh:
+                return False
+            _av, _bv = str(aid.get("vulnclass") or ""), str(bid.get("vulnclass") or "")
+            if _av and _bv and _av != _bv:
+                return False
+            _aps, _bps = set(aid.get("params") or []), set(bid.get("params") or [])
+            if _aps and _bps and not (_aps & _bps):
+                return False
+        return True
+    # docs/359 P0-2：先走结构化根因身份（target + endpoint/root_cause + parameter +
+    # vulnclass + root_cause）；命中即同一根因（显式冲突维度仍由身份函数拒绝）。
+    if aid and bid:
+        try:
+            if _finding_identity_match(aid, bid):
+                return True
+        except Exception:
+            pass
     ka, sa = _finding_kind(at, a_ev)
     kb, sb = _finding_kind(bt, b_ev)
     if ka and kb and ka != kb:

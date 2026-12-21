@@ -547,6 +547,8 @@ class GraphRepo(StoreBase):
         findings = await self._fetchall(
             "SELECT id, title, severity, verify_state, COALESCE(evidence,'') AS evidence"
             " FROM findings WHERE task_id=? AND verify_state='verified'"
+            " AND COALESCE(proof_level,0)>=3 AND TRIM(COALESCE(evidence_quotes,''))<>''"
+            " AND COALESCE(status,'')<>'merged'"
             " AND COALESCE(evidence,'')<>'' ORDER BY id DESC LIMIT ?", (task_id, limit))
         return {
             "submitted": facts,

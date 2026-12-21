@@ -126,11 +126,7 @@ def _put_state(ctx: Any, st: dict) -> bool:
 
 
 def _session_id(ctx: Any) -> str:
-    sid = str(getattr(ctx, "session_id", "") or getattr(ctx, "task_id", "") or "").strip()
-    if not sid:
-        extra = getattr(ctx, "extra", None) or {}
-        sid = str(extra.get("task_id") or extra.get("session_id") or "").strip()
-    return sid or "local"
+    return _gate._ctx_session(ctx)
 
 
 def _load_state(ctx: Any) -> tuple[dict | None, str]:
@@ -303,15 +299,9 @@ def _plan_scopes(kind: str, transport: Mapping[str, Any], *, template: str,
 
 def _epoch_target(kind: str, transport: Mapping[str, Any], *, template: str,
                   target: str, positive: str = "", negative: str = "") -> str:
-    if kind == "http":
-        hosts = _gate._hosts_from_text(
-            "\n".join([str(transport.get("url") or ""), str(template or ""),
-                       str(positive or ""), str(negative or "")]))
-        hosts.discard("local")
-        if hosts:
-            return sorted(hosts)[0]
-        return str(transport.get("url") or target or "http")
-    return str(target or "/flag")
+    return _gate._binding_target(
+        kind, url=transport.get("url") or "", template=template,
+        positive=positive, negative=negative, target=target)
 
 
 def _plan_modes(plan: Mapping[str, Any], transport: Mapping[str, Any], mode: str,
@@ -491,9 +481,9 @@ def _next_hint(plan: Mapping[str, Any], *, stable: bool, exhausted: bool = False
     if stable:
         return "下一步：run_oracle(action=\"extract\", max_chunks=1)（或 action=\"chunk\" 后手动 apply）。"
     if exhausted:
-        return ("已耗尽所有自动模式：不要原样重跑；按 next_action 换 oracle 类型"
-                "（callback/file/boolean/timing）或按 hypothesis_engine 换假设；"
-                "oracle_gate 仍未放行，stable 前禁止批量提取。")
+        return ("已耗尽所有自动模式且未稳定：同一计划最多一次显式 fallback（retry=True 或按 next_action "
+                "换一个 oracle 类型）；用尽后必须换 hypothesis 或换 oracle 类型；"
+                "不要原样重跑。oracle_gate 仍未放行，stable 前禁止批量提取。")
     return ("下一步：带上新的 mode_params/正负对照重新 run_oracle(action=\"plan\"|\"auto\", ...)，"
             "再 action=\"run\"；或 action=\"status\" 看当前尝试记录。")
 
@@ -507,6 +497,9 @@ def _plan_text(st: dict[str, Any]) -> str:
         f"predicate={_short(plan.get('predicate'), 160)}",
         f"epoch={plan.get('epoch')} target={plan.get('target')} "
         f"oracle_type={transport.get('oracle_type')} repeats={plan.get('repeats')}",
+        f"plan_hash={_gate.plan_hash(plan)} "
+        f"fingerprint={_gate.plan_binding(plan)['fingerprint']} "
+        f"session_id={plan.get('session_id')}",
         f"modes={modes} scopes={','.join(st.get('scopes') or [])}",
         "state=" + _state_json(plan),
         "下一步：run_oracle(action=\"run\") 跑正/负重复对照（stable 后自动写入 oracle_gate）；"
@@ -562,6 +555,7 @@ def _run_text(st: dict[str, Any], result: Mapping[str, Any]) -> str:
         f"repeats={verdict.get('repeats')} code={result.get('code')}",
         f"reason={_short(result.get('reason'), 240)}",
         f"epoch={plan.get('epoch')} gate_recorded={bool(result.get('gate_recorded'))} "
+        f"gate_downgraded={int(st.get('gate_downgraded') or 0)} "
         f"next_mode={result.get('next_mode') or '-'} "
         f"exhausted={bool(result.get('exhausted'))} "
         f"control_probes={int(st.get('control_probes') or 0)}",
@@ -747,6 +741,263 @@ def _chunk_text(st: dict[str, Any], chunk: Mapping[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# preflight / cache helpers
+# --------------------------------------------------------------------------- #
+def _resume_args_conflict(kw: Mapping[str, Any], plan: Mapping[str, Any]) -> bool:
+    """True when auto-resume args would describe a *different* plan.
+
+    ``run_oracle(action="auto", oracle_type="bash", retry=True)`` may reasonably
+    repeat the current plan's own oracle_type; only a conflicting value (or a
+    new payload/template/modes) must be treated as a partial replan missing
+    ``predicate``.
+    """
+    current_kind = str((plan.get("metadata") or {}).get("oracle_type") or "http")
+    raw_kind = kw.get("oracle_type")
+    if raw_kind not in (None, ""):
+        kind = str(raw_kind).strip().lower() or "http"
+        # "http" is the schema default, so it must not turn a resume of a bash
+        # plan into a false "partial replan" error; a non-default kind that
+        # differs from the current plan is still a conflict.
+        if current_kind == "http":
+            allowed_kinds = ("http", "https")
+        else:
+            allowed_kinds = ("http", current_kind)
+        if kind not in allowed_kinds:
+            return True
+    target = str(plan.get("target") or "")
+    if "target" in kw and str(kw.get("target") or "/flag").strip() not in ("", "/flag", target):
+        return True
+    if "target_file" in kw and str(kw.get("target_file") or "").strip() not in ("", "/flag", target):
+        return True
+    if "target_epoch" in kw and str(kw.get("target_epoch") or "").strip() not in (
+            "", str(plan.get("target_epoch") or "")):
+        return True
+    if "repeats" in kw and _as_int(kw.get("repeats"), 3) not in (
+            0, 3, int(plan.get("repeats") or 3)):
+        return True
+    if "max_repeats" in kw and _as_int(kw.get("max_repeats"), 5) not in (
+            0, 5, int(plan.get("max_repeats") or 5)):
+        return True
+    if "prefix" in kw:
+        ext = plan.get("extraction") or {}
+        raw_prefix = str(kw.get("prefix") or "")
+        if raw_prefix and raw_prefix != str(ext.get("prefix") or ""):
+            return True
+    if "mode_params" in kw and kw.get("mode_params") not in (None, "", {}, []):
+        return True
+    if "modes" in kw and kw.get("modes") not in (None, "", [], ()):
+        raw = kw.get("modes")
+        if isinstance(raw, str):
+            wanted = [x.strip().lower() for x in re.split(r"[\s,，;；]+", raw) if x.strip()]
+        elif isinstance(raw, (list, tuple, set)):
+            wanted = [str(x).strip().lower() for x in raw if str(x).strip()]
+        else:
+            wanted = []
+        wanted = [_oa.MODE_ALIASES.get(x, x) for x in wanted]
+        if wanted != [str(x) for x in (plan.get("mode_order") or [])]:
+            return True
+    for key in ("positive", "negative", "template", "match", "url", "body",
+                "headers", "condition_pair", "extraction_strategy", "charset",
+                "characters", "probe_template", "max_length", "expected_length",
+                "stop_suffix", "chunk_size", "max_total_candidates"):
+        value = kw.get(key)
+        if key == "headers":
+            if value not in (None, {}, []):
+                return True
+        elif key == "condition_pair":
+            if value not in (None, "", [], ()):
+                return True
+        elif isinstance(value, int):
+            if value:
+                return True
+        elif value not in (None, ""):
+            return True
+    return False
+
+
+def preflight_action(ctx: Any, action: str = "auto", **kw: Any) -> str | None:
+    """Pure preflight for ``run_oracle(action=...)`` (no state writes/probes).
+
+    Returns an actionable ``ERROR: 参数 ...`` string when the plan/control
+    arguments are incomplete.  ``action="auto"`` may resume an existing plan
+    with no plan arguments; any partial plan args without ``predicate`` are
+    rejected rather than silently running the old plan.  On failure nothing is
+    written to ``ctx.task_memo`` (no plan, no gate record, no cache entry).
+    """
+    act = str(action or "auto").strip().lower() or "auto"
+    if act == "validate":
+        act = "run"
+    if act not in ("plan", "auto"):
+        return None
+    existing = _get_state(ctx)
+    predicate = str(kw.get("predicate") or "").strip()
+    if act == "auto" and existing is not None and not predicate:
+        st, _why = _load_state(ctx)
+        if st is not None:
+            if _resume_args_conflict(kw, st["plan"]):
+                return ("ERROR: 参数 缺少 predicate：要复用当前 oracle_auto 计划请只传 action=\"run\"/\"extract\"；"
+                        "要新建计划请同时给 predicate+positive+negative 正/负对照。"
+                        "当前状态未被修改，也不会发探测请求。")
+            return None
+    try:
+        _make_plan(ctx, kw)
+    except ValueError as exc:
+        return (f"ERROR: 参数 {exc}；预检未通过：未创建/覆盖计划、未登记对照、未发探测请求。"
+                " 请先构造正/负对照：predicate + positive + negative（或用 template/match 与两个不同条件），"
+                " 再 action=\"plan\"|\"auto\"；可先用 action=\"status\" 查看已有计划。")
+    except Exception as exc:                                      # noqa: BLE001
+        return (f"ERROR: oracle_auto 计划预检失败：{type(exc).__name__}: {exc}；"
+                "未修改状态，未发探测请求。")
+    return None
+
+
+def _auto_cache_identity(plan: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    target = str(plan.get("target") or "")
+    predicate = str(plan.get("predicate") or "")
+    p_hash = _gate.plan_hash(plan)
+    return target, predicate, p_hash, _gate.cache_key(
+        target=target, predicate=predicate, plan_hash=p_hash)
+
+
+def _duplicate_auto_text(ctx: Any, st: dict[str, Any], entry: Mapping[str, Any]) -> str:
+    """Render a cached result as ``duplicate_result`` without probing again."""
+    plan = st["plan"]
+    target, predicate, p_hash, key = _auto_cache_identity(plan)
+    live = _get_state(ctx)
+    live_plan = live.get("plan") if isinstance(live, dict) else None
+    live_ok = bool(
+        isinstance(live_plan, Mapping)
+        and _gate.plan_hash(live_plan) == p_hash
+        and str(live_plan.get("session_id") or "") == _session_id(ctx))
+    scopes = list(entry.get("scopes") or []) or (
+        list(live.get("scopes") or []) if live_ok else []) or ["local"]
+    is_open = _gate.gate_is_open(ctx, set(str(x) for x in scopes))
+    stable_now = bool(live.get("stable")) if live_ok else bool(entry.get("stable"))
+    mode_now = (str(live.get("mode") or "") if live_ok else str(entry.get("mode") or "")) or "-"
+    lines = [
+        "[Oracle Auto] duplicate_result：相同 target+predicate+plan_hash 已有结果，未重新探测（未发新请求）。",
+        f"cache_key={key} fingerprint={entry.get('fingerprint')} plan_hash={p_hash} "
+        f"epoch={plan.get('epoch')} session_id={_session_id(ctx)}",
+        f"cached: stable={bool(entry.get('stable'))} mode={entry.get('mode') or '-'} "
+        f"classification={entry.get('classification') or '-'} "
+        f"retry_used={bool(entry.get('retry_used'))} gate_open_now={is_open}",
+    ]
+    if live_ok:
+        lines.append(
+            f"current: stable={stable_now} mode={mode_now} "
+            f"gate_recorded={bool(live.get('gate_recorded'))} "
+            f"control_probes={int(live.get('control_probes') or 0)} "
+            f"extraction_probes={int(live.get('extraction_probes') or 0)} "
+            f"exhausted={bool(live.get('exhausted'))}")
+        lines.append("state=" + _state_json(live["plan"]))
+        if not stable_now and isinstance(live.get("fallback"), Mapping) and live["fallback"]:
+            lines.extend(_fallback_text(live.get("fallback") or {}))
+        lines.append(_next_hint(live["plan"], stable=stable_now,
+                                exhausted=bool(live.get("exhausted"))))
+    else:
+        lines.append("当前 task_memo 没有与该缓存同计划的 oracle_auto 状态；"
+                     "如需继续分块提取，请以相同参数 action=\"plan\" 重建计划，或 action=\"status\" 查看现有计划。")
+        lines.append("cached_output=" + _short(entry.get("output"), 700))
+    if stable_now and not is_open:
+        lines.insert(3, "注意：结果曾为 stable，但当前 oracle_gate 未放行"
+                        "（已被后续不稳定撤销/降级、过期或 epoch/plan 变更）；不要据此批量提取。")
+    if not stable_now:
+        lines.append("同一计划只允许一次显式 retry=True 作为 fallback/复验；用尽后必须换 hypothesis 或换 oracle 类型。")
+    return "\n".join(lines)[:5000]
+
+
+def _hydrate_state_from_cache(ctx: Any, st: dict[str, Any], entry: Mapping[str, Any]) -> bool:
+    """Restore a stable verdict from a cached result when the gate still agrees.
+
+    This makes ``plan -> run`` after a cached stable result usable for
+    extraction: ``run`` returns ``duplicate_result`` without probing but the
+    fresh plan state learns the cached stable verdict/effective rule.  Only
+    done when the current gate is actually open (an invalidated/expired stable
+    cache entry must never re-enable extraction).
+    """
+    verdict = entry.get("verdict")
+    if not entry.get("stable") or not isinstance(verdict, Mapping) or not verdict.get("stable"):
+        return False
+    scopes = entry.get("scopes") or st.get("scopes") or ["local"]
+    if not _gate.gate_is_open(ctx, {str(x) for x in scopes if str(x)} or {"local"}):
+        return False
+    st["stable"] = True
+    st["verdict"] = dict(verdict)
+    st["mode"] = str(entry.get("mode") or verdict.get("mode") or "")
+    st["gate_recorded"] = bool(entry.get("gate_recorded", True))
+    st["unstable"] = False
+    st["exhausted"] = False
+    st["last_adopted_from_cache"] = True
+    return True
+
+
+def _downgrade_stable_for_plan(
+    ctx: Any, plan: Mapping[str, Any], result: Mapping[str, Any],
+    *, scopes: Sequence[str] | None = None, now: float | None = None,
+) -> int:
+    """Revoke old stable records and append an unstable gate record.
+
+    Called whenever a later run of the same plan (same fingerprint) ends
+    unstable.  The old stable record is mutated to ``stable=False /
+    classification='invalidated'`` and an explicit unstable record is appended
+    so ``_gate_from`` sees the degraded state immediately.
+    """
+    binding = _gate.plan_binding(plan)
+    verdict = result.get("verdict") if isinstance(result.get("verdict"), Mapping) else {}
+    mode = str(result.get("mode") or verdict.get("mode") or "")
+    reason = str(result.get("reason") or verdict.get("reason")
+                 or result.get("code") or "unstable")
+    ts = float(time.time() if now is None else now)
+    revoked = _gate.invalidate_stable(
+        ctx, fingerprint=binding["fingerprint"], plan_hash=binding["plan_hash"],
+        session_id=binding["session_id"], target=binding["target"],
+        predicate=binding["predicate"],
+        reason="later same-plan unstable: " + reason[:180], now=ts)
+    plan_modes = plan.get("modes") if isinstance(plan.get("modes"), Mapping) else {}
+    marker = ""
+    for spec in plan_modes.values():
+        if isinstance(spec, Mapping):
+            marker = str(((spec.get("rule") or {}) if isinstance(spec.get("rule"), Mapping)
+                          else {}).get("marker") or "")
+            if marker:
+                break
+    measurements = verdict.get("measurements") if isinstance(verdict.get("measurements"), Mapping) else {}
+    record: dict[str, Any] = {
+        "predicate": str(plan.get("predicate") or "")[:300],
+        "oracle_type": f"auto:{mode}" if mode else "auto",
+        "mode": mode,
+        "match": marker[:200],
+        "template": str(plan.get("template") or "")[:400],
+        "repeats": int(verdict.get("repeats") or plan.get("repeats") or 0),
+        "stable": False,
+        "classification": "invalidated" if revoked else str(result.get("code") or "unstable"),
+        "positive_ok": int(verdict.get("positive_ok") or 0),
+        "positive_total": int(verdict.get("positive_total") or 0),
+        "negative_ok": int(verdict.get("negative_ok") or 0),
+        "negative_total": int(verdict.get("negative_total") or 0),
+        "reason": ("later same-plan unstable: " + reason)[:300],
+        "scopes": sorted(str(x) for x in (scopes or []) if str(x)),
+        "at": ts,
+        "positives": [str(v)[:300] for v in (measurements.get("positive") or [])][:12],
+        "negatives": [str(v)[:300] for v in (measurements.get("negative") or [])][:12],
+        "source": "oracle_auto",
+        "epoch": binding["epoch"],
+        "session_id": binding["session_id"],
+        "target": binding["target"],
+        "target_epoch": binding["target_epoch"],
+        "plan_hash": binding["plan_hash"],
+        "fingerprint": binding["fingerprint"],
+        "plan_fingerprint": binding["fingerprint"],
+        "invalidated": bool(revoked),
+        "downgraded": bool(revoked),
+        "revoked_records": len(revoked),
+        "gate_bypassed": False,
+    }
+    _gate.record_oracle(ctx, record)
+    return len(revoked)
+
+
+# --------------------------------------------------------------------------- #
 # actions
 # --------------------------------------------------------------------------- #
 async def _action_plan(ctx: Any, **kw: Any) -> str:
@@ -756,9 +1007,20 @@ async def _action_plan(ctx: Any, **kw: Any) -> str:
         return f"ERROR: 参数 {exc}"
     except Exception as exc:                                      # noqa: BLE001
         return f"ERROR: 创建 oracle_auto 计划失败：{type(exc).__name__}: {exc}"
+    existing_st, _ = _load_state(ctx)
+    if existing_st is not None and _gate.plan_hash(existing_st["plan"]) == _gate.plan_hash(plan):
+        return (_plan_text(existing_st)
+                + "\n注意：相同 target+predicate+plan_hash 已有计划，已保留原对照/提取进度（未重置、未发探测）。")
     if not _put_state(ctx, st):
         return "ERROR: 当前上下文没有 task_memo，oracle_auto 状态无法登记"
-    return _plan_text(st)
+    text = _plan_text(st)
+    c_target, c_pred, c_hash, c_key = _auto_cache_identity(plan)
+    cached = _gate.get_cached_result(ctx, target=c_target, predicate=c_pred, plan_hash=c_hash)
+    if cached is not None:
+        text += (f"\n注意：相同 target+predicate+plan_hash 已有缓存结果（cache_key={c_key}，"
+                 f"stable={bool(cached.get('stable'))}）；下次 action=\"run\" 会返回 duplicate_result，"
+                 "不重复探测。")
+    return text
 
 
 def _make_plan(ctx: Any, kw: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -853,28 +1115,55 @@ async def _action_run(ctx: Any, st: dict[str, Any], *, http_probe: Any,
         return "ERROR: 参数 http 探针不可用"
     if kind == "bash" and bash_probe is None:
         return "ERROR: 参数 bash 探针不可用"
+    st["last_duplicate"] = False
     # Global loop guard: the same plan fingerprint was already blocked after
     # repeated instability.  Re-planning identical arguments cannot re-probe;
     # changing predicate/modes/mode_params/target_epoch or the hypothesis can.
     try:
-        blocked_ev = await _ofb.blocked_plan(ctx, plan, transport)
+        blocked_ev = await _ofb.blocked_plan(
+            ctx, plan, transport,
+            hypothesis_id=str(kw.get("hypothesis_id") or st.get("hypothesis_id") or ""))
     except Exception:                                             # noqa: BLE001
         blocked_ev = None
     if blocked_ev is not None:
-        lines = [
-            "[Oracle Auto] 已终止重试：相同的 oracle/判据/模式组合连续不稳定，已在 hypothesis_engine "
-            f"block（oracle failure #{blocked_ev.get('id')}），不重复探测。",
-        ]
+        if blocked_ev.get("blocked"):
+            lines = [
+                "[Oracle Auto] 已终止重试：相同的 oracle/判据/模式组合连续不稳定，已在 hypothesis_engine "
+                f"block（oracle failure #{blocked_ev.get('id')}），不重复探测。",
+            ]
+        else:
+            lines = [
+                "[Oracle Auto] 已终止重试：同一计划唯一一次 fallback 已用尽"
+                f"（oracle failure #{blocked_ev.get('id')}），不重复探测；"
+                "必须换 hypothesis 或换 oracle 类型。",
+            ]
         lines.extend(_fallback_text({"next_action": blocked_ev.get("next_action") or {}}))
         lines.append("retry 不会绕过该 block；请改 oracle 类型/参数或换假设后重新 "
                      "action=\"plan\"|\"auto\"；oracle_gate 仍未放行。")
         lines.append("state=" + _state_json(plan))
         return "\n".join(lines)
+    # Cache/dedupe: target + predicate + plan hash.  A completed run is never
+    # re-probed; the one explicit retry=True is allowed to bypass the cache
+    # once (the single fallback allowance for the same plan).
+    cache_target, cache_pred, cache_ph, cache_key = _auto_cache_identity(plan)
+    cached = _gate.get_cached_result(
+        ctx, target=cache_target, predicate=cache_pred, plan_hash=cache_ph)
+    retry_req = bool(kw.get("retry"))
+    consume_retry = False
+    if cached is not None:
+        if retry_req and not cached.get("retry_used") and not st.get("retry_used"):
+            consume_retry = True
+        else:
+            if not st.get("stable") and not st.get("verdict"):
+                _hydrate_state_from_cache(ctx, st, cached)
+            st["last_duplicate"] = True
+            st["cache_hit"] = cache_key
+            return _duplicate_auto_text(ctx, st, cached)
     # Loop guard: an exhausted plan must not be re-probed identically.  A single
     # explicit ``retry=True`` is allowed (still bounded); otherwise re-plan with
     # new parameters / a different oracle type.
     if st.get("exhausted") and not st.get("stable"):
-        if not bool(kw.get("retry")):
+        if not retry_req:
             lines = ["[Oracle Auto] 已终止重试：上一次运行已耗尽所有模式且未稳定，不重复探测。"]
             lines.extend(_fallback_text(st.get("fallback") or {}))
             lines.append("要改参数/换 oracle 类型请重新 run_oracle(action=\"plan\"|\"auto\", ...)；"
@@ -886,7 +1175,12 @@ async def _action_run(ctx: Any, st: dict[str, Any], *, http_probe: Any,
             return ("[Oracle Auto] 已终止重试：同一计划的显式 retry 已用尽；"
                     "请改参数重新 action=\"plan\"|\"auto\"，或按 next_action 换 oracle 类型/假设。\n"
                     "state=" + _state_json(plan))
+        consume_retry = True
+    if consume_retry:
         st["retry_used"] = True
+        # Consume the cached retry allowance as well, so re-planning identical
+        # arguments cannot bypass the one-fallback limit.
+        _gate.mark_cached_retry(ctx, cache_key)
     probes = 0
 
     async def _probe(text: str, positive: bool = True, mode: str = "time") -> dict[str, Any]:
@@ -908,6 +1202,15 @@ async def _action_run(ctx: Any, st: dict[str, Any], *, http_probe: Any,
     st["mode"] = str(result.get("mode") or "")
     st["gate_recorded"] = bool(result.get("gate_recorded"))
     st["unstable"] = not st["stable"]
+    st["gate_downgraded"] = 0
+    if not st["stable"] and str(result.get("code") or "") not in ("epoch_mismatch", "no_modes"):
+        # A later same-plan unstable result revokes/downgrades old stable gate
+        # records and appends an explicit unstable record.
+        try:
+            st["gate_downgraded"] = _downgrade_stable_for_plan(
+                ctx, plan, result, scopes=st.get("scopes"))
+        except Exception:                                         # noqa: BLE001
+            st["gate_downgraded"] = 0
     try:
         fallback = await _ofb.respond_to_unstable(
             ctx, plan=plan, result=result, transport=transport,
@@ -949,7 +1252,32 @@ async def _action_run(ctx: Any, st: dict[str, Any], *, http_probe: Any,
                      for v in (result.get("attempts") or [])][-8:],
     }
     st["updated_at"] = time.time()
-    return _run_text(st, result)
+    run_out = _run_text(st, result)
+    try:
+        binding = _gate.plan_binding(plan)
+        _gate.put_cached_result(ctx, {
+            "key": cache_key,
+            "target": cache_target,
+            "predicate": cache_pred,
+            "plan_hash": cache_ph,
+            "session_id": binding["session_id"],
+            "fingerprint": binding["fingerprint"],
+            "epoch": binding["epoch"],
+            "kind": "auto",
+            "stable": bool(st.get("stable")),
+            "classification": str(result.get("code") or ""),
+            "mode": st.get("mode") or "",
+            "scopes": list(st.get("scopes") or []),
+            "output": run_out,
+            "retry_used": bool(st.get("retry_used")),
+            "gate_recorded": bool(st.get("gate_recorded")),
+            "gate_downgraded": int(st.get("gate_downgraded") or 0),
+            "exhausted": bool(st.get("exhausted")),
+            "verdict": st.get("verdict") or {},
+        })
+    except Exception:                                             # noqa: BLE001
+        pass
+    return run_out
 
 
 async def _action_chunk(ctx: Any, st: dict[str, Any], **kw: Any) -> str:
@@ -1018,6 +1346,9 @@ def _status_text(ctx: Any) -> str:
         f"predicate={_short(plan.get('predicate'), 160)}",
         f"epoch={plan.get('epoch')} target={plan.get('target')} "
         f"oracle_type={transport.get('oracle_type')} repeats={plan.get('repeats')}",
+        f"plan_hash={_gate.plan_hash(plan)} "
+        f"fingerprint={_gate.plan_binding(plan)['fingerprint']} "
+        f"session_id={plan.get('session_id')}",
         f"stable={bool(st.get('stable'))} mode={st.get('mode') or '-'} "
         f"gate_recorded={bool(st.get('gate_recorded'))} "
         f"control_probes={int(st.get('control_probes') or 0)} "
@@ -1059,6 +1390,9 @@ async def run_action(ctx: Any, action: str = "auto", *, http_probe: Any = None,
     if act not in AUTO_ACTIONS:
         return ("ERROR: 参数 action 只能是 control（默认，兼容旧用法）或 "
                 + "/".join(sorted(AUTO_ACTIONS)))
+    pre_err = preflight_action(ctx, act, **kw)
+    if pre_err:
+        return pre_err
     if act == "reset":
         return _reset_text(ctx)
     if act == "status":
@@ -1079,11 +1413,32 @@ async def run_action(ctx: Any, action: str = "auto", *, http_probe: Any = None,
                 return f"ERROR: 参数 {exc}"
             except Exception as exc:                              # noqa: BLE001
                 return f"ERROR: 创建 oracle_auto 计划失败：{type(exc).__name__}: {exc}"
-            if not _put_state(ctx, st_new):
-                return "ERROR: 当前上下文没有 task_memo，oracle_auto 状态无法登记"
-            st = st_new
+            existing_st, _ = _load_state(ctx) if existing is not None else (None, "")
+            same_plan = bool(
+                existing_st is not None
+                and _gate.plan_hash(existing_st["plan"]) == _gate.plan_hash(st_new["plan"]))
+            if same_plan:
+                # Same target+predicate+plan hash: keep extraction progress and
+                # gate state instead of replacing it with a fresh plan.
+                st = existing_st
+            else:
+                # Dedupe before replacing any existing state: a cached result is
+                # returned as duplicate_result without probing or state churn.
+                c_target, c_pred, c_hash, _ckey = _auto_cache_identity(st_new["plan"])
+                cached = _gate.get_cached_result(
+                    ctx, target=c_target, predicate=c_pred, plan_hash=c_hash)
+                if cached is not None and not (
+                        bool(kw.get("retry")) and not cached.get("retry_used")
+                        and not st_new.get("retry_used")):
+                    if existing is None and _hydrate_state_from_cache(ctx, st_new, cached):
+                        if _put_state(ctx, st_new):
+                            return _duplicate_auto_text(ctx, st_new, cached)
+                    return _duplicate_auto_text(ctx, st_new, cached)
+                if not _put_state(ctx, st_new):
+                    return "ERROR: 当前上下文没有 task_memo，oracle_auto 状态无法登记"
+                st = st_new
         run_out = await _action_run(ctx, st, http_probe=http_probe, bash_probe=bash_probe, **kw)
-        if not st.get("stable"):
+        if st.get("last_duplicate") or not st.get("stable"):
             return run_out
         ext_out = await _action_extract(ctx, st, http_probe=http_probe,
                                         bash_probe=bash_probe, **kw)

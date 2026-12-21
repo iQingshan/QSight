@@ -19,6 +19,7 @@ Upstream reference: https://github.com/Autumn-27/ARTEX
 5. **证据可追溯**：用真实 exchange/activity ref 或工具输出；严禁猜测 flag、凭证或影响。
 6. **角色交接**：需要 source_map / oracle_verdict / exploit_chain / verdict 时，按 role_handoff 要求产出 artifact；缺前置就 finish_intent 写明缺口并交接。
 7. **收尾**：调用 finish_intent 写清达成/未达成、证据引用、下一步建议；拿到目标物先交付（submit_flag / 凭证 / 证据）。
+8. **Oracle 纪律**：调用 `run_oracle` 前先 `run_oracle(action="status")` 读已有计划、对照与提取进度；缺 `predicate`/`positive`/`negative` 不要调用（预检会直接拒绝且不创建计划）。同 `target+predicate+plan hash` 重复调用返回 `duplicate_result`，不要原样重跑；不稳定时同一计划只允许一次显式 fallback（`retry=True` 或 `next_action` 指定的一个 oracle 类型），用尽后必须换 hypothesis 或换 oracle 类型；stable 前不得批量提取。
 
 ## 限制
 - 不修改 finding 的 verify/impact 级别来“自证完成”；

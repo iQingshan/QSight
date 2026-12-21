@@ -19,14 +19,22 @@ restart / resume therefore requires fresh controls: fail-closed.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import time
 from typing import Any, Awaitable, Callable
 
+from qsight.core import oracle_auto as _oa
 from qsight.core import oracle_lab as _ol
 
 ORACLE_MEMO_KEY = "oracle_lab"
+ORACLE_CACHE_KEY = "oracle_cache"
 ORACLE_TTL_S = 3600
+#: A cached result is only replayed while its stable gate record would still be
+#: valid.  After that the same plan is allowed to control-probe again.
+ORACLE_CACHE_TTL_S = ORACLE_TTL_S
+ORACLE_CACHE_MAX = 64
+_CACHE_OUTPUT_LIMIT = 4000
 MIN_REPEATS = 3
 MAX_REPEATS = 5
 DEFAULT_TARGET = "/flag"
@@ -259,6 +267,214 @@ def _task_memo(ctx: Any) -> dict | None:
     return None
 
 
+def _ctx_session(ctx: Any) -> str:
+    """Stable session identity used by both the gate and oracle_auto runtime."""
+    sid = str(getattr(ctx, "session_id", "") or getattr(ctx, "task_id", "") or "").strip()
+    if not sid:
+        extra = getattr(ctx, "extra", None)
+        if isinstance(extra, dict):
+            sid = str(extra.get("task_id") or extra.get("session_id") or "").strip()
+    return sid or "local"
+
+
+def _current_auto_plan(ctx: Any) -> dict | None:
+    """The task's current, intact oracle_auto plan (or ``None``)."""
+    memo = _task_memo(ctx)
+    st = memo.get("oracle_auto") if isinstance(memo, dict) else None
+    if not isinstance(st, dict):
+        return None
+    plan = st.get("plan")
+    if not isinstance(plan, dict):
+        return None
+    if str(plan.get("session_id") or "") != _ctx_session(ctx):
+        return None
+    if not _oa.verify_epoch(plan.get("epoch"), plan.get("session_id", ""),
+                            plan.get("target", ""), plan.get("target_epoch", "")):
+        return None
+    return plan
+
+
+def plan_hash(plan: Any) -> str:
+    """Content hash of an oracle_auto plan (target+predicate+controls)."""
+    return _oa.plan_hash(plan if isinstance(plan, dict) else {})
+
+
+def oracle_fingerprint(*, session_id: Any, epoch: Any, target: Any,
+                       predicate: Any, plan_hash: Any) -> str:
+    return _oa.oracle_fingerprint(session_id=session_id, epoch=epoch, target=target,
+                                  predicate=predicate, plan_hash=plan_hash)
+
+
+def _binding_target(kind: str, *, url: Any = "", template: Any = "",
+                    positive: Any = "", negative: Any = "", target: Any = "") -> str:
+    """Host (http) or target path (bash) used for epoch/fingerprint binding."""
+    if kind == "http":
+        hosts = _hosts_from_text("\n".join([
+            str(url or ""), str(template or ""), str(positive or ""),
+            str(negative or ""),
+        ]))
+        hosts.discard("local")
+        if hosts:
+            return sorted(hosts)[0]
+        return str(url or target or "http")
+    return str(target or "/flag")
+
+
+def control_plan_hash(
+    *,
+    session_id: Any,
+    oracle_type: Any,
+    predicate: Any,
+    positive: Any,
+    negative: Any,
+    match: Any = "",
+    template: Any = "",
+    url: Any = "",
+    method: Any = "GET",
+    headers: Any = None,
+    body: Any = "",
+    credential_id: Any = 0,
+    timeout_s: Any = 30,
+    repeats: Any = 3,
+    prefix: Any = "",
+    target: Any = "",
+    characters: Any = "",
+    target_epoch: Any = "",
+) -> str:
+    """Stable hash of a single-run (action=control) oracle request.
+
+    Cache key and gate fingerprint must change whenever the controls/payloads
+    change; only timestamps and transport-observable results are excluded.
+    """
+    payload = {
+        "kind": "oracle.control",
+        "v": 1,
+        "session_id": str(session_id or ""),
+        "oracle_type": str(oracle_type or "http"),
+        "predicate": str(predicate or ""),
+        "positive": str(positive or ""),
+        "negative": str(negative or ""),
+        "match": str(match or ""),
+        "template": str(template or ""),
+        "url": str(url or ""),
+        "method": str(method or "GET").upper(),
+        "headers": dict(headers or {}) if isinstance(headers, dict) else {},
+        "body": str(body or ""),
+        "credential_id": int(credential_id or 0),
+        "timeout_s": int(timeout_s or 30),
+        "repeats": int(repeats or 0),
+        "prefix": str(prefix or ""),
+        "target": str(target or ""),
+        "characters": str(characters or ""),
+        "target_epoch": str(target_epoch or ""),
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"), default=str)
+    return "och_" + hashlib.sha256(blob.encode("utf-8", "ignore")).hexdigest()[:24]
+
+
+def plan_binding(plan: Any, transport: Any = None) -> dict[str, str]:
+    """Fingerprint/epoch/session binding for an oracle_auto plan."""
+    plan = plan if isinstance(plan, dict) else {}
+    sid = str(plan.get("session_id") or "")
+    target = str(plan.get("target") or "")
+    predicate = str(plan.get("predicate") or "")
+    epoch = str(plan.get("epoch") or "")
+    p_hash = _oa.plan_hash(plan)
+    return {
+        "session_id": sid,
+        "target": target,
+        "target_epoch": str(plan.get("target_epoch") or ""),
+        "predicate": predicate,
+        "epoch": epoch,
+        "plan_hash": p_hash,
+        "fingerprint": _oa.oracle_fingerprint(
+            session_id=sid, epoch=epoch, target=target, predicate=predicate,
+            plan_hash=p_hash),
+    }
+
+
+def _fill_legacy_binding(ctx: Any, record: dict) -> dict:
+    """Bind a legacy/hand-built record before it enters the gate ledger.
+
+    Records created by the runtime already carry all binding fields.  Older
+    callers/tests may append a plain dict through :func:`record_oracle`; we
+    derive the same session/epoch/fingerprint here so the gate can still
+    enforce binding fail-closed for anything written directly to the memo.
+    Partially bound records are left untouched (and will be rejected by the
+    gate) so a forged/stale fingerprint cannot be repaired silently.
+    """
+    if record.get("fingerprint") or record.get("plan_hash"):
+        return record
+    sid = str(record.get("session_id") or "") or _ctx_session(ctx)
+    scopes = [str(x) for x in (record.get("scopes") or []) if str(x)]
+    target = str(record.get("target") or "")
+    target_epoch = str(record.get("target_epoch") or "")
+    auto_plan = _current_auto_plan(ctx)
+    if auto_plan is not None and not target:
+        state = _task_memo(ctx).get("oracle_auto") or {}
+        state_scopes = {str(x) for x in (state.get("scopes") or []) if str(x)}
+        if not scopes or not state_scopes or (set(scopes) & state_scopes):
+            target = str(auto_plan.get("target") or "")
+            target_epoch = str(auto_plan.get("target_epoch") or "")
+    if not target:
+        hosts = [x for x in scopes if x != "local"]
+        target = hosts[0] if hosts else "local"
+    epoch = str(record.get("epoch") or "")
+    if not epoch:
+        try:
+            epoch = _oa.make_epoch(sid, target, target_epoch)
+        except ValueError:
+            epoch = ""
+    p_hash = control_plan_hash(
+        session_id=sid,
+        oracle_type=record.get("oracle_type") or "",
+        predicate=record.get("predicate") or "",
+        positive="", negative="",
+        match=record.get("match") or "",
+        template=record.get("template") or "",
+        repeats=record.get("repeats") or 0,
+        target=target, target_epoch=target_epoch,
+    )
+    record.update({
+        "session_id": sid,
+        "target": target,
+        "target_epoch": target_epoch,
+        "epoch": epoch,
+        "plan_hash": p_hash,
+        "fingerprint": _oa.oracle_fingerprint(
+            session_id=sid, epoch=epoch, target=target,
+            predicate=record.get("predicate") or "", plan_hash=p_hash),
+    })
+    return record
+
+
+def _record_binding_ok(record: dict, current_session: str) -> tuple[bool, str]:
+    """Verify a record's session/epoch/fingerprint binding (fail closed)."""
+    sid = str(record.get("session_id") or "")
+    if not sid:
+        return False, "缺少 session_id"
+    if sid != current_session:
+        return False, "session 不匹配"
+    target = str(record.get("target") or "")
+    if not target:
+        return False, "缺少 target"
+    p_hash = str(record.get("plan_hash") or "")
+    fingerprint = str(record.get("fingerprint") or "")
+    if not p_hash or not fingerprint:
+        return False, "缺少 plan_hash/fingerprint"
+    epoch = str(record.get("epoch") or "")
+    if not epoch or not _oa.verify_epoch(epoch, sid, target,
+                                         record.get("target_epoch", "")):
+        return False, "epoch 不匹配"
+    expected = _oa.oracle_fingerprint(
+        session_id=sid, epoch=epoch, target=target,
+        predicate=record.get("predicate") or "", plan_hash=p_hash)
+    if fingerprint != expected:
+        return False, "fingerprint 不匹配"
+    return True, ""
+
+
 def _oracle_state(ctx: Any, *, create: bool = False) -> dict:
     tm = _task_memo(ctx)
     if tm is None:
@@ -276,6 +492,21 @@ def _oracle_state(ctx: Any, *, create: bool = False) -> dict:
 
 def record_oracle(ctx: Any, record: dict) -> dict | None:
     """Append a control result to task_memo (bounded) and mark it last."""
+    if not isinstance(record, dict):
+        return None
+    _fill_legacy_binding(ctx, record)
+    if not record.get("stable") and record.get("fingerprint"):
+        # Fail-safe: even a direct unstable append downgrades an older stable
+        # record of the same plan identity (runtime/control paths call
+        # ``invalidate_stable`` explicitly as well; this is idempotent).
+        invalidate_stable(
+            ctx, fingerprint=record.get("fingerprint"),
+            plan_hash=record.get("plan_hash") or "",
+            session_id=record.get("session_id") or "",
+            target=record.get("target") or "",
+            predicate=record.get("predicate") or "",
+            reason="later same-plan unstable record appended",
+            now=record.get("at"))
     state = _oracle_state(ctx, create=True)
     if not state:
         return None
@@ -290,6 +521,160 @@ def oracle_records(ctx: Any) -> list[dict]:
     state = _oracle_state(ctx)
     recs = state.get("records") if isinstance(state, dict) else None
     return [r for r in recs if isinstance(r, dict)] if isinstance(recs, list) else []
+
+
+def invalidate_stable(
+    ctx: Any,
+    *,
+    fingerprint: Any = "",
+    plan_hash: Any = "",
+    session_id: Any = "",
+    target: Any = "",
+    predicate: Any = "",
+    reason: str = "",
+    now: float | None = None,
+) -> list[dict]:
+    """Revoke/downgrade old stable records for the same plan identity.
+
+    Called when a later run of the same plan produces an unstable result (and
+    by the auto runtime before a downgrade record is appended).  Matching
+    stable records get ``stable=False`` + ``classification='invalidated'`` so
+    they can never open the gate again.  Legacy records that predate binding
+    are matched by target/predicate when they carry no fingerprint/plan_hash.
+    """
+    state = _oracle_state(ctx)
+    recs = state.get("records") if isinstance(state, dict) else None
+    if not isinstance(recs, list):
+        return []
+    fp = str(fingerprint or "")
+    ph = str(plan_hash or "")
+    sid = str(session_id or "")
+    tgt = str(target or "")
+    pred = str(predicate or "")
+    ts = float(time.time() if now is None else now)
+    invalidated: list[dict] = []
+    for record in recs:
+        if not isinstance(record, dict) or not record.get("stable"):
+            continue
+        if record.get("invalidated") or record.get("revoked"):
+            continue
+        rec_session = str(record.get("session_id") or "")
+        if sid and rec_session and rec_session != sid:
+            continue
+        matched = False
+        if fp and str(record.get("fingerprint") or "") == fp:
+            matched = True
+        elif ph and str(record.get("plan_hash") or "") == ph:
+            matched = True
+        elif not record.get("fingerprint") and not record.get("plan_hash"):
+            # Legacy record: only target/predicate can identify the plan.
+            rec_target = str(record.get("target") or "")
+            if pred and str(record.get("predicate") or "") != pred:
+                continue
+            if tgt and rec_target and rec_target != tgt:
+                continue
+            if pred or (tgt and rec_target == tgt) or (not tgt and not pred and sid
+                                                       and rec_session == sid):
+                matched = True
+        if not matched:
+            continue
+        record["stable"] = False
+        record["classification"] = "invalidated"
+        record["invalidated"] = True
+        record["revoked"] = True
+        record["downgraded"] = True
+        record["invalidated_at"] = ts
+        record["invalidated_reason"] = str(reason or "later same-plan result was unstable")[:300]
+        record["invalidated_by"] = "oracle_gate"
+        invalidated.append(record)
+    if invalidated and isinstance(state, dict):
+        state["last"] = recs[-1] if recs else state.get("last")
+        state["invalidated_count"] = int(state.get("invalidated_count") or 0) + len(invalidated)
+        state["invalidated_at"] = ts
+    return invalidated
+
+
+def _cache_state(ctx: Any, *, create: bool = False) -> dict:
+    memo = _task_memo(ctx)
+    if not isinstance(memo, dict):
+        return {}
+    state = memo.get(ORACLE_CACHE_KEY)
+    if not isinstance(state, dict):
+        if not create:
+            return {}
+        state = {"version": 1, "entries": {}, "hits": 0, "misses": 0, "writes": 0}
+        memo[ORACLE_CACHE_KEY] = state
+    if create and not isinstance(state.get("entries"), dict):
+        state["entries"] = {}
+    return state
+
+
+def cache_key(*, target: Any, predicate: Any, plan_hash: Any) -> str:
+    """Dedupe key: target + predicate + plan hash (session is inside plan hash)."""
+    raw = json.dumps([str(target or ""), str(predicate or ""), str(plan_hash or "")],
+                     ensure_ascii=False, separators=(",", ":"))
+    return "ock_" + hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()[:24]
+
+
+def get_cached_result(
+    ctx: Any, *, target: Any, predicate: Any, plan_hash: Any,
+    now: float | None = None,
+) -> dict | None:
+    """Return a non-expired cached result for target+predicate+plan hash."""
+    state = _cache_state(ctx)
+    entries = state.get("entries") if isinstance(state, dict) else None
+    if not isinstance(entries, dict):
+        return None
+    key = cache_key(target=target, predicate=predicate, plan_hash=plan_hash)
+    entry = entries.get(key)
+    ts = float(time.time() if now is None else now)
+    if not isinstance(entry, dict):
+        state["misses"] = int(state.get("misses") or 0) + 1
+        return None
+    try:
+        age = ts - float(entry.get("at") or 0)
+    except Exception:                                            # noqa: BLE001
+        age = ORACLE_CACHE_TTL_S + 1
+    if age > ORACLE_CACHE_TTL_S:
+        entries.pop(key, None)
+        state["misses"] = int(state.get("misses") or 0) + 1
+        return None
+    state["hits"] = int(state.get("hits") or 0) + 1
+    state["last_hit_at"] = ts
+    return dict(entry)
+
+
+def put_cached_result(ctx: Any, entry: dict, *, now: float | None = None) -> dict | None:
+    """Store one bounded result entry (keyed by target+predicate+plan hash)."""
+    if not isinstance(entry, dict) or not entry.get("key"):
+        return None
+    state = _cache_state(ctx, create=True)
+    entries = state.get("entries") if isinstance(state, dict) else None
+    if not isinstance(entries, dict):
+        return None
+    stored = dict(entry)
+    stored["at"] = float(time.time() if now is None else now)
+    stored["output"] = str(stored.get("output") or "")[:_CACHE_OUTPUT_LIMIT]
+    entries[str(stored["key"])] = stored
+    while len(entries) > ORACLE_CACHE_MAX:
+        entries.pop(next(iter(entries)), None)
+    state["writes"] = int(state.get("writes") or 0) + 1
+    state["last_write_at"] = stored["at"]
+    return stored
+
+
+def mark_cached_retry(ctx: Any, key: Any) -> bool:
+    """Consume the one explicit retry allowance of a cached plan."""
+    state = _cache_state(ctx)
+    entries = state.get("entries") if isinstance(state, dict) else None
+    if not isinstance(entries, dict):
+        return False
+    entry = entries.get(str(key or ""))
+    if not isinstance(entry, dict) or entry.get("retry_used"):
+        return False
+    entry["retry_used"] = True
+    entry["retry_used_at"] = time.time()
+    return True
 
 
 def _expired(rec: dict, *, now: float | None = None) -> bool:
@@ -362,17 +747,67 @@ def _block_message(det: dict, scopes: set[str], reason: str, last: dict | None) 
     return "\n".join(lines)[:1900]
 
 
-def _gate_from(ctx: Any, det: dict, tool: str, args: dict) -> str | None:
-    scopes = _gate_scopes(tool, args)
+def _gate_verdict(ctx: Any, scopes: set[str]) -> tuple[bool, str, dict | None]:
+    """Return (open, reason, last_record) for a set of gate scopes.
+
+    Only a stable record whose session/epoch/fingerprint binding matches the
+    current context (and, when a current oracle_auto plan exists, that plan's
+    epoch) may open the gate.  Later unstable results revoke the old record
+    explicitly via :func:`invalidate_stable`; legacy unbound records fail
+    closed.
+    """
     recs = [r for r in oracle_records(ctx) if _scope_match(r, scopes)]
     last = recs[-1] if recs else None
     if last is None:
-        reason = "本目标还没有 run_oracle 正/负对照记录"
-    elif _expired(last):
-        reason = f"最近一次 run_oracle 对照已过期（>{ORACLE_TTL_S}s）"
-    elif not _stable_enough(last):
-        reason = "最近一次 run_oracle 对照不稳定"
-    else:
+        return False, "本目标还没有 run_oracle 正/负对照记录", None
+    if _expired(last):
+        return False, f"最近一次 run_oracle 对照已过期（>{ORACLE_TTL_S}s）", last
+    binding_ok, binding_why = _record_binding_ok(last, _ctx_session(ctx))
+    if not binding_ok:
+        return (False,
+                "最近一次 run_oracle 对照未绑定当前 fingerprint/epoch/session"
+                f"（{binding_why}）；旧 stable 不可混用，请重新 run_oracle 对照",
+                last)
+    auto_plan = _current_auto_plan(ctx)
+    if auto_plan is not None \
+            and str(last.get("target") or "") == str(auto_plan.get("target") or ""):
+        memo = _task_memo(ctx) or {}
+        auto_st = memo.get("oracle_auto") if isinstance(memo, dict) else {}
+        plan_scopes = {str(x) for x in ((auto_st or {}).get("scopes") or []) if str(x)}
+        # Only compare epochs when the gate scope belongs to the current auto
+        # plan; an unrelated target's stable control record must keep working.
+        if not plan_scopes or bool(plan_scopes & set(scopes)):
+            if str(last.get("epoch") or "") != str(auto_plan.get("epoch") or ""):
+                return (False,
+                        "最近一次对照属于旧 epoch/plan（当前 oracle_auto 计划 epoch 不同）；"
+                        "旧 stable 已失效，请按当前计划重新对照",
+                        last)
+            if str(last.get("source") or "") == "oracle_auto" \
+                    and str(last.get("fingerprint") or "") \
+                    != plan_binding(auto_plan)["fingerprint"]:
+                return (False,
+                        "最近一次对照绑定的是旧 oracle_auto 计划 fingerprint（与当前计划不一致）；"
+                        "旧 stable 不可混用，请按当前计划重新对照",
+                        last)
+    if not _stable_enough(last):
+        if last.get("invalidated") or last.get("revoked") \
+                or str(last.get("classification") or "") == "invalidated":
+            return False, "最近一次对照的 stable 已被后续不稳定结果撤销/降级", last
+        return False, "最近一次 run_oracle 对照不稳定", last
+    return True, "", last
+
+
+def gate_is_open(ctx: Any, scopes: set[str] | list[str] | tuple[str, ...] | None = None) -> bool:
+    """Public read-only check whether the gate currently releases ``scopes``."""
+    scope_set = {str(x) for x in (scopes or []) if str(x)} or {"local"}
+    ok, _, _ = _gate_verdict(ctx, scope_set)
+    return ok
+
+
+def _gate_from(ctx: Any, det: dict, tool: str, args: dict) -> str | None:
+    scopes = _gate_scopes(tool, args)
+    ok, reason, last = _gate_verdict(ctx, scopes)
+    if ok:
         return None
     return _block_message(det, scopes, reason, last)
 
@@ -521,6 +956,96 @@ def _record_from_outcomes(*, predicate: str, kind: str, match: str, template: st
     }
 
 
+def _control_preflight_error(args: dict) -> str | None:
+    """Validate required control arguments BEFORE any state/probe side effect.
+
+    Returns an actionable ``ERROR: 参数 ...`` string (or ``None`` when valid).
+    Callers run this before cache lookup, ``record_oracle`` and any probe, so a
+    missing positive/negative can neither create a plan nor pollute task_memo.
+    """
+    predicate = str(args.get("predicate") or "").strip()
+    if not predicate:
+        return ("ERROR: 参数 predicate 必填：用一句话写清这个 oracle 的判据；"
+                "缺参不会创建计划、不会登记对照，也不会发探测请求。"
+                " 先构造正/负对照：run_oracle(action=\"plan\", predicate=..., positive=..., negative=..., ...)")
+    positive = args.get("positive")
+    negative = args.get("negative")
+    if positive is None or negative is None \
+            or not str(positive).strip() or not str(negative).strip():
+        return ("ERROR: 参数 positive/negative 必填：必须同时给出正/负对照 payload 或完整请求/命令"
+                "（可先用同一模板/两个不同条件构造，不允许空对照）。"
+                " 缺参不会创建计划、不会登记对照，也不会发探测请求；"
+                " 请先 run_oracle(action=\"plan\", predicate=..., positive=..., negative=..., template=..., match=..., repeats=3)。")
+    kind = _oracle_kind(args.get("oracle_type") or "http")
+    if kind is None:
+        return ("ERROR: 参数 oracle_type 只能是 http 或 bash；"
+                "未创建计划、未登记对照、未发探测请求。")
+    tpl = str(args.get("template") or "")
+    if tpl and "{payload}" not in tpl:
+        return ("ERROR: 参数 template 必须包含 {payload} 占位符（或留空，用 positive/negative 作为完整请求/命令）；"
+                "未创建计划、未登记对照、未发探测请求。")
+    if kind == "http":
+        pos_render = _render_http_probe(
+            str(positive), template=tpl, url=str(args.get("url") or ""),
+            body=str(args.get("body") or ""), method=str(args.get("method") or "GET"))
+        neg_render = _render_http_probe(
+            str(negative), template=tpl, url=str(args.get("url") or ""),
+            body=str(args.get("body") or ""), method=str(args.get("method") or "GET"))
+        if pos_render is None or neg_render is None:
+            return ("ERROR: 参数 url/template 无法构造 HTTP 探针：请给含 {payload} 的 template（URL 或请求体）"
+                    " + url，或把 positive/negative 写成完整 URL；"
+                    "未创建计划、未登记对照、未发探测请求。")
+    else:
+        if _render_bash_probe(str(positive), template=tpl) is None \
+                or _render_bash_probe(str(negative), template=tpl) is None:
+            return ("ERROR: 参数 template 必须包含 {payload} 占位符；"
+                    "未创建计划、未登记对照、未发探测请求。")
+    return None
+
+
+def preflight_oracle_call(ctx: Any, action: str = "control",
+                          args: dict | None = None) -> str | None:
+    """Tool-boundary preflight: validate before entering run_oracle / runtime.
+
+    Pure read (no plan/state/cache writes, no probes).  ``tools.py`` invokes
+    this before calling :func:`run_oracle_tool`, and the runtime repeats the
+    same validation inside :func:`run_action` for direct callers.
+    """
+    kw = dict(args or {})
+    act = str(action or kw.get("action") or "control").strip().lower() or "control"
+    if act == "validate":
+        act = "run"
+    if act == "control":
+        return _control_preflight_error(kw)
+    if act in _AUTO_ACTIONS:
+        import importlib
+
+        runtime = importlib.import_module("qsight.core.oracle_auto_runtime")
+        return runtime.preflight_action(ctx, act, **kw)
+    return None
+
+
+def _duplicate_control_text(ctx: Any, entry: dict) -> str:
+    scopes = [str(x) for x in (entry.get("scopes") or []) if str(x)] or ["local"]
+    is_open = gate_is_open(ctx, set(scopes))
+    stable = bool(entry.get("stable"))
+    lines = [
+        "[Oracle Lab] duplicate_result：相同 target+predicate+plan_hash 的对照已执行过，未重新探测（未发新请求/命令）。",
+        f"cache_key={entry.get('key')} fingerprint={entry.get('fingerprint')} "
+        f"plan_hash={entry.get('plan_hash')} epoch={entry.get('epoch')}",
+        f"classification={entry.get('classification')} stable={stable} "
+        f"oracle_gate_open={is_open} retry_used={bool(entry.get('retry_used'))}",
+        "要改变结果请换 positive/negative/template/match/oracle_type/target_epoch 后重新调用；"
+        "同一计划最多显式 retry=True 一次（唯一 fallback/复验）；用尽后必须换 hypothesis 或换 oracle 类型。",
+    ]
+    if stable and not is_open:
+        lines.insert(3, "注意：缓存结果当时为 stable，但当前 oracle_gate 未放行"
+                        "（已被后续不稳定撤销/降级、过期或 epoch/plan 变更）；请重新对照。")
+    lines.append("--- cached result ---")
+    lines.append(str(entry.get("output") or "")[:2500])
+    return "\n".join(lines)[:6000]
+
+
 async def run_oracle_tool(
     ctx: Any,
     *,
@@ -602,29 +1127,20 @@ async def run_oracle_tool(
             record=record, hypothesis_id=hypothesis_id, fallback_type=fallback_type,
             retry=retry,
         )
-    if not str(predicate or "").strip():
-        return "ERROR: 参数 predicate 必填：用一句话写清这个 oracle 的判据"
-    if positive == "" or negative == "":
-        return "ERROR: 参数 positive/negative 必填：给正/负对照 payload 或完整请求/命令"
+    pre_err = _control_preflight_error({
+        "predicate": predicate, "positive": positive, "negative": negative,
+        "oracle_type": oracle_type, "template": template, "url": url,
+        "body": body, "method": method,
+    })
+    if pre_err:
+        return pre_err
     kind = _oracle_kind(oracle_type)
-    if kind is None:
-        return "ERROR: 参数 oracle_type 只能是 http 或 bash"
+    assert kind is not None
     tpl = str(template or "")
-    if tpl and "{payload}" not in tpl:
-        return "ERROR: 参数 template 必须包含 {payload} 占位符（或留空，用 positive/negative 作为完整请求/命令）"
-    if kind == "http":
-        pos_render = _render_http_probe(positive, template=tpl, url=url, body=body, method=method)
-        neg_render = _render_http_probe(negative, template=tpl, url=url, body=body, method=method)
-        if pos_render is None or neg_render is None:
-            return ("ERROR: 参数 url/template 无法构造 HTTP 探针：请给含 {payload} 的 template（URL 或请求体）"
-                    " + url，或把 positive/negative 写成完整 URL")
-        if http_probe is None:
-            return "ERROR: 参数 http 探针不可用"
-    else:
-        if _render_bash_probe(positive, template=tpl) is None or _render_bash_probe(negative, template=tpl) is None:
-            return "ERROR: 参数 template 必须包含 {payload} 占位符"
-        if bash_probe is None:
-            return "ERROR: 参数 bash 探针不可用"
+    if kind == "http" and http_probe is None:
+        return "ERROR: 参数 http 探针不可用"
+    if kind == "bash" and bash_probe is None:
+        return "ERROR: 参数 bash 探针不可用"
 
     try:
         n = int(repeats or MIN_REPEATS)
@@ -637,6 +1153,45 @@ async def run_oracle_tool(
         ts = int(timeout_s or 30)
     except Exception:                                            # noqa: BLE001
         cid, ts = 0, 30
+
+    # Binding for the gate (current auto plan epoch when the control belongs to
+    # that target, otherwise a control-local epoch) + cache/dedupe identity.
+    derived_target = _binding_target(
+        kind, url=url, template=tpl, positive=positive, negative=negative,
+        target=target)
+    sid = _ctx_session(ctx)
+    target_epoch_eff = str(target_epoch or "").strip()
+    epoch = ""
+    auto_plan = _current_auto_plan(ctx)
+    if auto_plan is not None and str(auto_plan.get("target") or "") == derived_target \
+            and (not target_epoch_eff
+                 or target_epoch_eff == str(auto_plan.get("target_epoch") or "")):
+        target_epoch_eff = str(auto_plan.get("target_epoch") or "")
+        epoch = str(auto_plan.get("epoch") or "")
+    if not epoch:
+        epoch = _oa.make_epoch(sid, derived_target, target_epoch_eff)
+    p_hash = control_plan_hash(
+        session_id=sid, oracle_type=kind, predicate=predicate,
+        positive=positive, negative=negative, match=match, template=tpl,
+        url=url, method=method, headers=hdrs, body=body,
+        credential_id=cid, timeout_s=ts, repeats=n, prefix=prefix,
+        target=derived_target, characters=characters,
+        target_epoch=target_epoch_eff)
+    fingerprint = oracle_fingerprint(
+        session_id=sid, epoch=epoch, target=derived_target,
+        predicate=predicate, plan_hash=p_hash)
+    cache_target = derived_target
+    cache_pred = str(predicate or "")
+    cache_ph = p_hash
+    cached = get_cached_result(ctx, target=cache_target, predicate=cache_pred,
+                               plan_hash=cache_ph)
+    retry_used = False
+    if cached is not None:
+        if bool(retry) and not cached.get("retry_used") \
+                and mark_cached_retry(ctx, cached.get("key")):
+            retry_used = True
+        else:
+            return _duplicate_control_text(ctx, cached)
 
     async def _one(payload: str) -> tuple[str, str]:
         if kind == "http":
@@ -720,18 +1275,41 @@ async def run_oracle_tool(
     record = _record_from_outcomes(
         predicate=predicate, kind=kind, match=match, template=tpl, repeats=n,
         res=res, pos_texts=pos_texts, neg_texts=neg_texts, scopes=scopes, mode=mode)
+    record.update({
+        "session_id": sid,
+        "target": derived_target,
+        "target_epoch": target_epoch_eff,
+        "epoch": epoch,
+        "plan_hash": p_hash,
+        "fingerprint": fingerprint,
+        "plan_fingerprint": fingerprint,
+        "source": "run_oracle",
+        "invalidated": False,
+    })
+    stable = bool(res.get("stable"))
+    revoked: list[dict] = []
+    if not stable:
+        # A later unstable run of the same plan must revoke/downgrade old stable
+        # records; the new unstable record below then keeps the gate closed.
+        revoked = invalidate_stable(
+            ctx, fingerprint=fingerprint, plan_hash=p_hash,
+            session_id=sid, target=derived_target, predicate=predicate,
+            reason="later same-plan control was unstable: "
+                   + str(record.get("reason") or record.get("classification") or "")[:180],
+            now=record.get("at"))
     saved = record_oracle(ctx, record)
 
-    stable = bool(res.get("stable"))
     head = (f"[Oracle Lab] {'stable' if stable else 'unstable'}："
             f"positive {record['positive_ok']}/{record['positive_total']} 命中，"
             f"negative {record['negative_ok']}/{record['negative_total']} 未命中；"
-            f"repeats={n} mode={mode} scope={','.join(scopes)}")
+            f"repeats={n} mode={mode} scope={','.join(scopes)} fingerprint={fingerprint}")
     if stable:
         head += f"\n已放行同目标后续盲 oracle 批量提取（有效期 {ORACLE_TTL_S}s）；不稳定或过期后会再次拦截。"
     else:
         head += (f"\n仍禁止批量提取。原因：{record['reason']}。"
                  "请检查 match/template/目标健康/范围后重跑 run_oracle。")
+        if revoked:
+            head += f"\n已撤销/降级旧 stable 对照 {len(revoked)} 条（同一 plan fingerprint）。"
     if saved is None:
         head += "\n（注意：当前上下文没有 task_memo，对照结果无法登记；批量提取仍会被拦截。）"
 
@@ -749,4 +1327,22 @@ async def run_oracle_tool(
     if not stable:
         tail += ("\n样例输出（前 200 字）：positive=" + str(pos_texts[0] if pos_texts else "")[:200].replace("\n", " ")
                  + " | negative=" + str(neg_texts[0] if neg_texts else "")[:200].replace("\n", " "))
-    return (head + tail)[:6000]
+    out_text = (head + tail)[:6000]
+    put_cached_result(ctx, {
+        "key": cache_key(target=cache_target, predicate=cache_pred, plan_hash=cache_ph),
+        "target": cache_target,
+        "predicate": cache_pred,
+        "plan_hash": cache_ph,
+        "session_id": sid,
+        "fingerprint": fingerprint,
+        "epoch": epoch,
+        "kind": "control",
+        "stable": stable,
+        "classification": str(record.get("classification") or ""),
+        "mode": mode,
+        "scopes": scopes,
+        "output": out_text,
+        "retry_used": bool(retry_used),
+        "gate_recorded": bool(stable and saved is not None),
+    })
+    return out_text

@@ -55,6 +55,10 @@ class ReportFindingArgs(BaseModel):
     severity: str = Field(description="critical/high/medium/low/info")
     evidence: str = Field(default="", description="可复现证据：请求 + 响应关键片段")
     detail: str = Field(default="", description="结构化详情（可选）：复现步骤 / 影响 / 修复建议")
+    vulnclass: str = Field(default="", description="可选：漏洞类型/根因类别，如 sql_injection / sensitive_field_exposure")
+    root_cause: str = Field(default="", description="可选：根因短语；同一 target+root_cause 的多个端点会合并为一条 finding，端点进 affected_endpoints")
+    endpoint: str = Field(default="", description="可选：主端点路径（缺省从 evidence 提取）")
+    parameter: str = Field(default="", description="可选：受影响参数（缺省从 URL query / body 提取）")
 class ListAssetsArgs(BaseModel):
     limit: int = Field(default=50, ge=1, le=200)
 class SearchTracesArgs(BaseModel):
@@ -401,11 +405,14 @@ class RunOracleArgs(BaseModel):
         description="control（默认：旧版正/负对照）| auto（计划+对照+自动提取）| plan（只建计划/提取状态）| "
                     "run（跑对照；stable 后自动写入 oracle_gate）| extract（自动执行下一批 chunk）| "
                     "chunk（只返回下一批候选探针，不执行）| apply（提交上批 chunk 的 hits）| "
-                    "status（查看计划/分块进度）| reset（清除 oracle_auto 状态）")
+                    "status（查看计划/分块进度）| reset（清除 oracle_auto 状态）。"
+                    "同 target+predicate+plan hash 重复调用返回 duplicate_result（不重跑）；"
+                    "调用前先 action=status 查看已有计划/对照状态。")
     predicate: str = Field(
         default="",
         description="一句话判据：这个 oracle 证明什么（如：响应含 PING_OK 表示命令执行条件成立）。"
-                    "action=control/plan/auto 必填")
+                    "action=control/plan/auto 必填；缺 predicate/positive/negative 时工具预检直接返回 "
+                    "ERROR 并说明如何补全，不会创建计划、登记对照或发探测请求")
     positive: str = Field(
         default="",
         description="正对照 payload；或 template 留空时，完整的正对照 URL/请求体/命令（auto/plan 必填）")
@@ -494,8 +501,9 @@ class RunOracleArgs(BaseModel):
         default="", description="可选：本次实际改用过的 fallback oracle 类型（callback|file|boolean|timing）；"
                                 "用于避免重复建议同一类型")
     retry: bool = Field(
-        default=False, description="action=run/auto：上一次已耗尽模式仍不稳定时，默认拒绝重复探测；"
-                                   "显式 retry=True 可重跑同一计划一次（仍有上限，oracle_gate 不会因此放行）")
+        default=False, description="action=run/auto/control：同一计划最多一次显式 retry=True（唯一 fallback/复验）重跑；"
+                                   "用尽后默认返回 duplicate_result/终止重试，必须换 hypothesis 或换 oracle 类型；"
+                                   "oracle_gate 不会因此放行")
 
 
 # --------------------------------------------------------------------------- #
