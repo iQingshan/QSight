@@ -163,6 +163,16 @@ class GraphRepo(StoreBase):
             "SELECT COUNT(DISTINCT asset_id) c FROM exploration_anchors WHERE task_id=?", (task_id,)
         )
         assets = await self.list_assets(task_id, limit=30)
+        # UI task-detail counts are sourced from node_stats.  Count active
+        # findings in the canonical findings table so merged duplicate rows
+        # (which still have legacy exploration_nodes rows) do not inflate it.
+        active_findings = len(findings)
+        with contextlib.suppress(Exception):
+            row = await self._fetchone(
+                "SELECT COUNT(*) c FROM findings WHERE task_id=?"
+                " AND COALESCE(status,'') <> 'merged'", (task_id,))
+            if row is not None:
+                active_findings = int(row["c"] or 0)
         return Overview(
             goals=goals,
             assets=[{k: a[k] for k in ("id", "type", "value", "url", "port")} for a in assets],
@@ -176,7 +186,7 @@ class GraphRepo(StoreBase):
                 "goals": len(goals),
                 "intents": len(intents),
                 "facts": len(facts),
-                "findings": len(findings),
+                "findings": active_findings,
                 "assets": asset_count["c"] if asset_count else 0,
             },
             coverage={
