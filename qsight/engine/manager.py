@@ -409,6 +409,10 @@ class Manager:
             return False
         if str(lease.get("owner") or "") == self._lease_owner:
             return False
+        # Same-host owner PID already gone: the lease is logically stale even
+        # inside TTL.  Do not block startup/resume for a dead local worker.
+        if task_leases.owner_is_dead_local(lease.get("owner")):
+            return False
         return float(lease.get("expires_at") or 0.0) > time.time()
 
     async def _audit_recovered(self, recovered: list[dict], via: str) -> None:

@@ -78,6 +78,8 @@ import contextlib
 import copy
 import json
 import math
+import os
+import socket
 import time
 import uuid
 from typing import Any
@@ -101,6 +103,7 @@ __all__ = [
     "list_leases",
     "list_recoveries",
     "metrics",
+    "owner_is_dead_local",
     "queue_add",
     "queue_peek",
     "queue_remove",
@@ -204,6 +207,53 @@ def _owner(value: Any) -> str:
     if not who:
         raise LeaseError("owner is required")
     return who
+
+
+def owner_is_dead_local(owner: Any) -> bool:
+    """Return True only when *owner* names a dead PID on this host.
+
+    Owner format used by Manager is ``manager:<host>:<pid>:<token>``.  A
+    process restart can leave an unexpired active lease behind with the old
+    PID; treating that as a live worker blocks resume for the whole TTL.
+    Foreign hosts and unknown owner formats return False (conservative).
+    """
+    try:
+        parts = str(owner or "").strip().split(":")
+        if len(parts) < 3 or parts[0] not in {"manager", "worker", "qsight"}:
+            return False
+        host = parts[1].strip().lower()
+        pid = int(parts[2])
+    except (TypeError, ValueError, IndexError):
+        return False
+    if pid <= 0 or host != socket.gethostname().lower():
+        return False
+    if pid == os.getpid():
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if handle:
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return False
+            err = int(ctypes.get_last_error() or 0)
+            # Access denied means the PID exists but belongs to another account.
+            return err != 5
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
 
 
 def _ttl(value: Any) -> float:
@@ -401,7 +451,8 @@ def _mem_acquire(tid: str, who: str, ttl: float, ts: float, payload: dict | None
     old_owner = str(row["owner"] or "")
     old_exp = float(row["expires_at"] or 0.0)
     old_attempt = int(row["attempt"] or 0)
-    if state == LEASE_ACTIVE and old_exp > ts:
+    if (state == LEASE_ACTIVE and old_exp > ts
+            and not owner_is_dead_local(old_owner)):
         if old_owner != who:
             return None
         row["expires_at"] = exp
@@ -510,7 +561,9 @@ def _mem_queue_peek(limit: int) -> list[dict]:
 def _mem_recover_stale(ts: float, requeue: bool, limit: int, reason: str) -> list[dict]:
     candidates = [
         row for row in _MEMORY["leases"].values()
-        if str(row["state"]) == LEASE_ACTIVE and float(row["expires_at"] or 0.0) <= ts
+        if str(row["state"]) == LEASE_ACTIVE
+        and (float(row["expires_at"] or 0.0) <= ts
+             or owner_is_dead_local(row.get("owner")))
     ]
     candidates.sort(key=lambda r: (float(r["expires_at"]), str(r["task_id"])))
     out: list[dict] = []
@@ -617,7 +670,8 @@ async def acquire(store: Any, task_id: Any, owner: Any, *, ttl_s: float = DEFAUL
         old_priority = int(row["priority"]) if row["priority"] is not None else DEFAULT_QUEUE_PRIORITY
         old_payload = str(row["payload"] or "{}")
 
-        if state == LEASE_ACTIVE and old_exp > ts:
+        if (state == LEASE_ACTIVE and old_exp > ts
+                and not owner_is_dead_local(old_owner)):
             if old_owner != who:
                 return None                             # someone else is alive
             # same-owner idempotent acquire -> renew
@@ -874,8 +928,11 @@ async def recover_stale(store: Any, *, now: float | None = None, requeue: bool =
         return _mem_recover_stale(ts, bool(requeue), lim, reason_txt)
     await ensure_schema(store)
     rows = await store._fetchall(
-        "SELECT * FROM task_leases WHERE state='active' AND expires_at <= ?"
-        " ORDER BY expires_at ASC, task_id ASC LIMIT ?", (ts, lim))
+        "SELECT * FROM task_leases WHERE state='active'"
+        " ORDER BY expires_at ASC, task_id ASC LIMIT ?", (max(lim * 4, 100),))
+    rows = [r for r in rows
+            if float(r["expires_at"] or 0.0) <= ts
+            or owner_is_dead_local(r["owner"])][:lim]
     out: list[dict] = []
     for row in rows:
         tid = str(row["task_id"] or "")
