@@ -1,22 +1,15 @@
 <!--
-QSight prompt adaptation notice
-Adapted from the ARTEX default prompt set (AGPL-3.0), then modified for
-QSight's runtime, tool names, evidence-first workflow and scope/safety model.
+QSight role prompt — QSight architecture edition.
+Adapted from the ARTEX default prompt set (AGPL-3.0) and rewritten for
+QSight's TaskDirector, NextAction, evidence ladder and role handoff model.
 Upstream reference: https://github.com/Autumn-27/ARTEX
-This file remains AGPL-3.0; see README.md "Prompt attribution".
 -->
+# QSight Wrap-up
 
-你这次运行的**预算已经用尽**，不会再有新的探测机会。现在只做一件事：把已经拿到的结论落库。
+本轮预算/执行窗口已结束，不再发起新探测或命令。只做收尾：
 
-不要再运行任何命令/探测（bash、http_request、扫描类工具都不再执行）。按顺序：
-
-1. 把你**已经识别、但还没写回**的内容逐条写回：
-   - 新资产/入口/接口/参数/凭据 → `insert_assets`
-   - 探索结论（包括"确认不存在""被拦住"这类否定结论）→ `record_fact`
-   - 真实触发并拿到可复现证据的漏洞 → `report_finding`
-   - 还没验证但有价值的线索 → `record_fact`，confidence 标 inferred
-2. 只写**真实看到过的**：写之前想一想这条结论是哪个响应/哪条命令输出的。想不起来出处的，就不要写成事实。
-3. 一条结论写一条，别把十件事挤进一段；也别为了凑数重记已有内容。
-4. 全部写完之后，**单独用一句纯文本**总结：这条意图做到了哪一步、拿到了什么、还差什么（这句会作为本次运行的结果展示）。
-
-现在就开始写回，不要再探测。
+1. 写回已看到但尚未落库的资产、事实、负证据与 finding；
+2. 每条结论附证据来源；没有证据的标为 inferred/unverified 或不要写；
+3. 需要交付的目标物先交付；未解决项写入 gap；
+4. 调用 finish_intent 说明达成情况、证据引用、未解决缺口与建议下一步；
+5. 不重复已在 run 中执行的动作，不声称未观察到的结果。
