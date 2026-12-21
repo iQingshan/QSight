@@ -2541,7 +2541,7 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
               "给 positive/negative 两个对照（或含 {payload} 的 template）与固定 match 标记，"
               "各重复 ≥3 次；全命中/全不命中且重复一致才判 stable，之后同目标才允许批量提取。action=\"auto\" 自动完成 plan+对照+写入 oracle_gate+首块提取（modes 按 file/status/length/time 回退，probe_template 自定义逐候选探针）；之后 run_oracle(action=\"extract\", max_chunks=1) 自动推进分块提取并返回 state={...} 进度；action=plan/run/chunk/apply/status/reset 可手动控制；action=\"control\"（默认）是旧用法。"
               "HTTP 探针走 http_request（范围/egress 原样校验）；bash 探针走 bash（守卫/沙箱原样生效）。"
-              "可传 prefix（已知固定前缀）自动生成 fixed-prefix/base64/hex 的逐候选 match 表。",
+              "可传 prefix（已知固定前缀）自动生成 fixed-prefix/base64/hex 的逐候选 match 表。"
               "预检：缺 predicate/positive/negative 直接拒绝（不建计划/不登记/不探测）；"
               "同 target+predicate+plan hash 重复调用返回 duplicate_result 不重跑；"
               "不稳定只允许一次 fallback，之后必须换 hypothesis/oracle 类型。",
