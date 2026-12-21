@@ -4,6 +4,8 @@
 
   * 所有出站 HTTP 必须经 ``ScopePolicy`` 校验（含重定向逐跳校验）；
   * Bash 先过 ``guard.inspect_command``，deny 直接拒绝，ask 走人工审批；
+  * 任何工具调用先过 ``core/safety_fence.py``：按影响分级，破坏性/批量动作默认拒绝
+    （需显式 scoped approval），重复破坏与写入风暴直接阻断；只读/单对象 oracle 优先；
   * 子进程环境经 ``sanitize_env`` 清洗，代理指向任务级 egress 代理；
   * 外部内容一律经 ``fence`` 包裹后再进模型上下文。
 
@@ -39,6 +41,7 @@ from qsight.core import limiter as _limiter_mod
 from qsight.core import oast as _oast
 from qsight.core import oracle_gate as _oracle_gate
 from qsight.core import output_store as _out_store
+from qsight.core import safety_fence as _safety_fence
 from qsight.core import sessions as _sessions
 from qsight.core import surface as _surface_mod
 from qsight.core import tls_native as _tls_native
@@ -253,6 +256,19 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
                         return ("[目标已达成] 本题的 flag 已交付并记分，任务正在停止 —— "
                                 "不要再做任何探索动作。需要的话只用 "
                                 "`report_finding` 把利用链写清楚。")
+            # 安全围栏（破坏性高影响动作，docs/safety fence）：先于 oracle/hints/source
+            # 等闸门执行，确保被拦动作不会触达任何可能写状态的前置步骤。
+            # 破坏性/批量动作默认拒绝（需显式 scoped approval），重复与写入风暴直接中断。
+            try:
+                _sf = await _safety_fence.preflight(ctx, _name, kw, role=role)
+            except Exception as _sf_exc:                     # noqa: BLE001 - 兜底必须 fail-closed
+                _sf = _safety_fence.fail_closed(ctx, _name, kw, _sf_exc)
+            if not _sf.allowed:
+                with contextlib.suppress(Exception):
+                    await ctx.store.record_tool_run(
+                        ctx.task_id, ctx.intent_id, _name, False, 0,
+                        f"safety:{_sf.effect}", str(_sf.reason)[:200])
+                return _sf.message or "[已拦·安全围栏] 该动作被安全围栏拦截。"
             _ob = None
             if _name in _oracle_gate.GATED_TOOLS:
                 _ob = await _oracle_gate.gate_async(ctx, _name, kw)

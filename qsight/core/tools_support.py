@@ -5,12 +5,12 @@ import contextlib
 from typing import Any
 
 from qsight.core.tools_sandbox import _memo
+from qsight.db.rows import (_SENSITIVE_VALUE_FIELDS as _SENSITIVE_KEYS,
+                            _finding_sensitive_value_hits)
 
 
-#: 敏感字段名（docs/218 P0-4）：响应里出现这些字段、且该路径的响应指纹刚变过 → 生成候选发现
-_SENSITIVE_KEYS = ("password", "passwd", "pwd", "token", "secret", "apikey", "api_key",
-                   "access_key", "private_key", "session", "idcard", "id_card", "phone",
-                   "mobile", "email", "工号", "员工号", "身份证", "银行卡", "密钥")
+#: 敏感字段名（docs/218 P0-4 / docs/360 P0-2）：只有**字段 = 真实值**才算命中；
+#: 仅 HTML 表单字段名/命令回显里出现 `password`、`passwd` 等字样不算。
 
 
 async def _auto_cand(ctx: Any, url: str, verb: str, status: int, text: str) -> None:
@@ -19,11 +19,22 @@ async def _auto_cand(ctx: Any, url: str, verb: str, status: int, text: str) -> N
     worker 从不主动 `report_finding`（实测 133 条意图里 0 次），5 条 finding 全是开局
     兜底生成的。这里补一条客观路径：**响应指纹变化 + 敏感字段** → 记一条 candidate，
     带 traffic_refs，等复测。每任务上限 8 条，同一路径只记一次，避免刷屏。
+
+    docs/360 P0-2：旧实现只要响应里出现字段名（`password` 等）就生成 candidate，
+    于是登录页/找回密码页的 `<input name="password">`、`/admin?url=file:///etc/passwd`
+    的 URL 文本都被当成"敏感字段泄露"（#8/#9/#15 并被并进 #6）。现在只认
+    JSON/表单/key=value 里的非占位真实值（见 ``_finding_sensitive_value_hits``）。
     """
     if not (200 <= int(status or 0) < 400) or len(text or "") < 40:
         return
-    low = text[:20000].lower()
-    hits = [k for k in _SENSITIVE_KEYS if k in low]
+    value_hits = _finding_sensitive_value_hits(text[:20000])
+    if not value_hits:
+        return
+    hits: list[str] = []
+    for hit in value_hits:
+        field = str(hit.get("field") or "")
+        if field and field not in hits:
+            hits.append(field)
     if not hits:
         return
     memo = _memo(ctx, "auto_cand")
@@ -41,8 +52,8 @@ async def _auto_cand(ctx: Any, url: str, verb: str, status: int, text: str) -> N
     memo[path] = 1
     memo["_n"] = int(memo.get("_n") or 0) + 1
     title = f"疑似敏感信息暴露：{verb} /{path[:60]} 返回 {hits[0]} 等字段"
-    ev = (f"{verb} {url}\n响应 HTTP {status}（{len(text)}B），命中敏感字段：{'、'.join(hits[:4])}\n"
-          f"响应片段：{text[:400]}")
+    ev = (f"{verb} {url}\n响应 HTTP {status}（{len(text)}B），命中敏感字段值："
+          f"{'、'.join(hits[:4])}\n响应片段：{text[:400]}")
     fid = await ctx.store.report_finding(ctx.task_id, ctx.intent_id, title, "medium", ev)
     with contextlib.suppress(Exception):
         await ctx.store._exec(
@@ -221,4 +232,3 @@ def tool_profile_for(text: str) -> str:
 
         return _agents.profile_for(text)
     return "probe"
-

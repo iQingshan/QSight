@@ -1271,6 +1271,7 @@ async def _refresh_runtime_views(
     evidence_summary: Mapping[str, Any] | None = None,
     evidence_context: str = "",
     reason: str = "tick",
+    stage: str = "",
 ) -> dict[str, Any]:
     """docs/359 P1-1: make the cognition hooks durable on the real task path.
 
@@ -1280,14 +1281,34 @@ async def _refresh_runtime_views(
     out: dict[str, Any] = {"reason": str(reason or "tick"), "task_id": tid}
     from qsight.core import state_keys as _sk
 
+    # Shared signals (one collection for info_value + scenario-aware priority).
+    iv_signals: dict[str, Any] | None = None
+    try:
+        from qsight.core import info_value as _iv_collect
+
+        iv_signals = await _iv_collect.collect_signals(store, tid)
+    except Exception:                                            # noqa: BLE001
+        iv_signals = None
+
     # 1) information-value snapshot -> task.info_value.<tid>
     try:
         from qsight.core import info_value as _iv
 
-        doc = await _iv.snapshot(store, tid, limit=10) or {}
+        if isinstance(iv_signals, dict) and stage:
+            # The tick may have just advanced the stage; make info_value use the
+            # same stage as the solver's current tick instead of the persisted
+            # (previous-tick) solver state.
+            with contextlib.suppress(Exception):
+                from qsight.core import intent_priority as _ip_pre
+
+                iv_signals["scenario"] = await _ip_pre.detect_for_task(
+                    store, tid, signals=iv_signals, stage=stage)
+        doc = await _iv.snapshot(store, tid, limit=10, scenario_aware=True,
+                                 signals=iv_signals) or {}
         stored = None
         with contextlib.suppress(Exception):
             stored = await store.get_setting(_sk.task_key("info_value", tid), None)
+        _scen = doc.get("scenario") if isinstance(doc.get("scenario"), Mapping) else {}
         out["info_value"] = {
             "ok": bool(stored is not None or doc),
             "persisted": bool(stored is not None),
@@ -1296,11 +1317,56 @@ async def _refresh_runtime_views(
                                   if isinstance(c, Mapping) and c.get("gap_kind")),
             "gap_counts": dict(doc.get("gap_counts") or {}),
             "gap_summary": dict(doc.get("gap_summary") or {}),
+            "scenario_aware": True,
+            "scenario": {
+                "primary": str(_scen.get("primary") or ""),
+                "label": str(_scen.get("label") or ""),
+                "confidence": float(_scen.get("confidence") or 0.0),
+                "secondary": list(_scen.get("secondary") or [])[:3],
+            },
+            "top": [{
+                "id": str(c.get("id") or ""),
+                "text": str(c.get("text") or "")[:90],
+                "priority": float(c.get("priority") or 0.0),
+                "legacy_priority": (float(c.get("legacy_priority"))
+                                    if c.get("legacy_priority") is not None else None),
+                "scenario": str(c.get("scenario") or ""),
+                "is_enumeration": bool(c.get("is_enumeration")),
+            } for c in (doc.get("candidates") or [])[:3] if isinstance(c, Mapping)],
             "generated_at": str(doc.get("generated_at") or ""),
         }
     except Exception as exc:                                  # noqa: BLE001
         out["info_value"] = {"ok": False, "persisted": False,
                              "error": f"{type(exc).__name__}:{exc}"}
+
+    # 1b) scenario-aware intent priority snapshot -> task.intent_priority.<tid>
+    #     + additive write-back to open intent payload.priority (backlog pull /
+    #     blackboard claim order).  Failure never blocks info_value or tick.
+    try:
+        from qsight.core import intent_priority as _ip
+
+        ip_doc = await _ip.snapshot(
+            store, tid, limit=8, stage=stage, signals=iv_signals,
+            persist=True, apply_to_open=True) or {}
+        _ip_diag = _ip.summarize_diagnostics(ip_doc)
+        out["intent_priority"] = {
+            "ok": not bool(ip_doc.get("error")),
+            "persisted": True,
+            "generated_at": str(ip_doc.get("generated_at") or ""),
+            "scenario": str(_ip_diag.get("scenario") or ""),
+            "scenario_label": str(_ip_diag.get("scenario_label") or ""),
+            "confidence": float(_ip_diag.get("confidence") or 0.0),
+            "secondary": list(_ip_diag.get("secondary") or []),
+            "evidence": list(_ip_diag.get("evidence") or []),
+            "counts": dict(_ip_diag.get("counts") or {}),
+            "enumeration": dict(_ip_diag.get("enumeration") or {}),
+            "applied": dict(_ip_diag.get("applied") or {}),
+            "top": list(_ip_diag.get("top") or []),
+            "error": str(ip_doc.get("error") or ""),
+        }
+    except Exception as exc:                                  # noqa: BLE001
+        out["intent_priority"] = {"ok": False, "persisted": False,
+                                  "error": f"{type(exc).__name__}:{exc}"}
 
     # 2) append-only evidence events + projections -> task.evidence_events.*
     try:
@@ -1454,7 +1520,10 @@ async def record_evidence(
                                source=source, supports=bool(supports), note=note)
     # docs/359 P1-1：记录证据后立即刷新 info_value / 事件投影 / 适用性快照。
     with contextlib.suppress(Exception):
-        await _refresh_runtime_views(store, tid, reason="record_evidence")
+        _st = await load_state(store, tid)
+        await _refresh_runtime_views(
+            store, tid, reason="record_evidence",
+            stage=str((_st or {}).get("stage") or ""))
     return rec
 
 
@@ -2487,11 +2556,24 @@ async def _do_tick(
     try:
         runtime_views = await _refresh_runtime_views(
             store, tid, tick=now_tick, evidence_summary=evidence_summary,
-            evidence_context=evidence_context, reason="tick")
+            evidence_context=evidence_context, reason="tick", stage=stage_)
     except Exception as exc:                                  # noqa: BLE001
         runtime_views = {"error": f"{type(exc).__name__}:{exc}"}
         errors.append(f"runtime_views:{type(exc).__name__}:{exc}")
     state["runtime_views"] = runtime_views
+    with contextlib.suppress(Exception):
+        _ip_rv = runtime_views.get("intent_priority") if isinstance(
+            runtime_views.get("intent_priority"), Mapping) else {}
+        state["last_tick"]["intent_priority"] = {
+            "scenario": str(_ip_rv.get("scenario") or ""),
+            "scenario_label": str(_ip_rv.get("scenario_label") or ""),
+            "confidence": float(_ip_rv.get("confidence") or 0.0),
+            "counts": dict(_ip_rv.get("counts") or {}),
+            "enumeration": dict(_ip_rv.get("enumeration") or {}),
+            "applied": dict(_ip_rv.get("applied") or {}),
+        }
+        state["scenario"] = str(_ip_rv.get("scenario") or "")
+        state["last_tick"]["scenario"] = state["scenario"]
     errors = errors[-8:]
     state["errors"] = errors
 
@@ -2555,6 +2637,10 @@ async def _do_tick(
         "evidence_context": evidence_context,
         "convergence": convergence,
         "runtime_views": runtime_views,
+        "intent_priority": (runtime_views.get("intent_priority")
+                            if isinstance(runtime_views.get("intent_priority"), Mapping) else {}),
+        "scenario": str((runtime_views.get("intent_priority") or {}).get("scenario")
+                        if isinstance(runtime_views.get("intent_priority"), Mapping) else ""),
         "oracle_fallback": dict(analysis.get("oracle_fallback") or {}),
         "records": dict(saved.get("records") or {}),
         "ingested": ingested_summary,
@@ -2823,10 +2909,13 @@ def render(tick_or_state: Mapping[str, Any] | None, *, max_chars: int = 1800) ->
 
 async def _append_planner_blocks(store: Any, task_id: Any, text: str, *,
                                  max_chars: int = 1800) -> str:
-    """docs/357 P1/P2：在还有余量时追加信息价值排序 + 证据事件投影（有界、可失败）。
+    """docs/357 P1/P2：在还有余量时追加场景化意图优先级 + 信息价值 + 证据事件投影。
 
-    只在**不会截断**既有 NextAction/纪律文本时追加；两个块各自有界，最终仍严格
+    只在**不会截断**既有 NextAction/纪律文本时追加；各块有界，最终仍严格
     ``<= max_chars``。空任务/无事件/无候选时不追加任何内容（零行为变化）。
+    信息价值块以 ``scenario_aware=True`` 渲染（场景权重），随后追加独立的
+    ``intent_priority`` 场景块（检测依据/权重/降权说明）、凭据复用/利用链块
+    （credential_reuse，存在才追加），最后是证据事件投影。
     """
     if not text or not str(task_id or "").strip():
         return text
@@ -2839,7 +2928,9 @@ async def _append_planner_blocks(store: Any, task_id: Any, text: str, *,
     blocks: list[str] = []
     used = len(text)
     specs = (
-        ("info_value", {"limit": 3}),
+        ("info_value", {"limit": 2, "scenario_aware": True}),
+        ("intent_priority", {"limit": 2}),
+        ("credential_reuse", {}),
         ("evidence_events", {}),
     )
     for idx, (module_name, kwargs) in enumerate(specs):
@@ -2854,9 +2945,19 @@ async def _append_planner_blocks(store: Any, task_id: Any, text: str, *,
         left = len(specs) - idx
         share = room if left <= 1 else max(60, room // left)
         with contextlib.suppress(Exception):
-            module = __import__(f"qsight.core.{module_name}", fromlist=["render_planner_hint"])
-            block = await module.render_planner_hint(
-                store, task_id, max_chars=min(360, share), **kwargs)
+            if module_name == "credential_reuse":
+                # Chain/credential-reuse block is owned by credential_reuse.py;
+                # go through the guarded planner_context wrapper so a missing /
+                # failing module never breaks planner rendering.
+                from qsight.graphs import planner_context as _pc_chain
+
+                block = await _pc_chain.credential_chain_context(
+                    store, task_id, max_chars=min(360, share))
+            else:
+                module = __import__(f"qsight.core.{module_name}",
+                                    fromlist=["render_planner_hint"])
+                block = await module.render_planner_hint(
+                    store, task_id, max_chars=min(360, share), **kwargs)
             block = str(block or "").strip()
             if not block:
                 continue

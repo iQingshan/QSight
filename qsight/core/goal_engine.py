@@ -558,6 +558,13 @@ async def ensure_chain_goals(store: Any, task_id: str) -> int:
         from qsight.core import high_value_followup as _hvf
 
         made += await _hvf.ensure_followup_goals(store, tid)
+    # docs/359：深挖链（verified 原语 → 未复用凭据/未证明影响 → 认证面/DB/内网）。
+    # 不依赖「有没有高价值 finding」：只要复用图里存在 verified 原语 + 未用凭据/未证明影响，
+    # 就建多步 chain_owner followup（followup_kind=模板名、followup_key=chain:…，按 key 去重）。
+    with contextlib.suppress(Exception):
+        from qsight.core import credential_reuse as _cr
+
+        made += await _cr.ensure_chain_goals(store, tid)
     return made
 
 
@@ -692,6 +699,15 @@ async def dispatch_goal_intents(store: Any, task_id: str, *, limit: int = 1,
                     "endpoints": list(g.get("endpoints") or []),
                     "scope_ok": bool(g.get("scope_ok", True)),
                     "blocked_reason": str(g.get("blocked_reason") or ""),
+                    # 深挖链（credential_reuse.ensure_chain_goals）附加的契约字段：
+                    # 前置 / 预期证明 / 影响 / 触发 finding；旧 followup 没有这些字段时为空，
+                    # 对既有派单/渲染完全兼容（缺失即空串/空列表）。
+                    "chain_key": str(g.get("chain_key") or ""),
+                    "chain_template": str(g.get("chain_template") or ""),
+                    "chain_expected_proof": str(g.get("chain_expected_proof") or ""),
+                    "chain_impact": str(g.get("chain_impact") or ""),
+                    "chain_preconditions": list(g.get("chain_preconditions") or []),
+                    "chain_finding_ids": list(g.get("chain_finding_ids") or []),
                 })
             await store.update_node(iid, payload=payload)
             await store.add_activity(tid, iid, 0, "system", "目标链派单",

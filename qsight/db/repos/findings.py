@@ -20,9 +20,11 @@ from qsight.core.proof_gate import (
     proof_sufficient, transient_auth_failure,
 )
 from qsight.core.terminal import NotFound
-from qsight.db.rows import (_curl_from_exchange, _finding_endpoint_paths,
-                            _finding_entity, _finding_identity, _finding_parse_params,
-                            _finding_same_cause, _finding_same_root)
+from qsight.db.rows import (_curl_from_exchange, _finding_clean_endpoint_list,
+                            _finding_endpoint_paths, _finding_entity,
+                            _finding_identity, _finding_parse_params,
+                            _finding_same_cause, _finding_same_root,
+                            finding_normalize_state)
 from qsight.db.base import (
     READ_POOL, StoreBase, _ACT_NOISE, _FILE_SUFFIX, _HOST_RE, _KEY_NOISE, _TLD,
     _dumps, _hosts_in, _key_of, _loads, intent_key, now,
@@ -147,11 +149,10 @@ def _finding_identity_from_row(row: dict[str, Any]) -> dict[str, Any]:
 def _finding_identity_fields(identity: dict[str, Any], *,
                              endpoints: Iterable[Any] = ()) -> dict[str, Any]:
     """把身份 dict 变成可直接落库的列值（affected_endpoints 为 JSON）。"""
-    merged_eps: list[str] = []
-    for item in list(identity.get("endpoints") or []) + list(endpoints or []):
-        text = str(item or "").strip().lower()
-        if text and text not in merged_eps:
-            merged_eps.append(text)
+    # docs/360 P0-2：落库前再清洗一次端点（外部 CDN / HTML 标签 / OS 路径不进库）。
+    merged_eps = _finding_clean_endpoint_list(
+        list(identity.get("endpoints") or []) + list(endpoints or []),
+        host=str(identity.get("target") or ""))
     return {
         "target": str(identity.get("target") or "")[:255],
         "endpoint": str(identity.get("endpoint") or "")[:500],
@@ -520,17 +521,20 @@ class FindingsRepo(StoreBase):
                 "previous_disposition": cur_disp,
                 "independent_retest": bool(independent_retest)}
     async def normalize_finding_dispositions(self, task_id: str = "") -> int:
-        """docs/359 P1-3：把 disposition / verify_state / impact_state 归一。
+        """docs/360 P0-1：把 disposition / verify_state / impact_state 诚实归一。
 
-        显式迁移映射（只用于历史数据 / 直接写 status 的旧路径）：
+        迁移映射（只用于历史数据 / 直接写 status 的旧路径）：
         * legacy ``status`` → ``disposition``：fixed→fixed；accepted/risk_accepted→accepted；
           其余（open/unknown/空）→open；merged 行保留 status=merged。
         * **fixed 只允许 proof-backed verified**。``disposition=fixed`` 但
           ``verify_state`` 不是 verified、或 verified 但 proof 不充分
-          （proof_level<3 / evidence_quotes 空）→ ``verify_state=not_reproduced``
-          （discarded 保留）、``impact_state=suspected``、``disposition=open``、
-          ``status=open``。即旧 ``fixed + candidate/unverified`` 同时回落为
-          ``not_reproduced + open``，不能被当成已修复。
+          （proof_level<3 / evidence_quotes 空）→ ``disposition=open``、
+          ``status=open``；**verify_state 保留原值**（candidate/unverified/suspect
+          保持不变；无 proof 的 verified 降为 suspect；缺失补 unverified）。
+          即旧 ``fixed + candidate`` → ``candidate + open``，不是 ``not_reproduced``。
+        * **不自动产生否定**：``not_reproduced`` / ``discarded`` 只能来自独立复核/丢弃。
+          旧版迁移曾把 candidate/unverified 写成 not_reproduced；本函数会按迁移
+          note 里的原始状态修复回 candidate 等，并追加 ``[状态修复]``（幂等）。
         * 非 merged 行的 legacy ``status`` 与 disposition 同步（open/fixed/accepted）。
 
         幂等；返回被改写的行数。
@@ -545,66 +549,15 @@ class FindingsRepo(StoreBase):
                 " proof_level, evidence_quotes, COALESCE(verify_note,'') verify_note"
                 " FROM findings WHERE 1=1" + scope + " ORDER BY id", extra)
             rows = [dict(r) for r in (await cur.fetchall() or [])]
-
-            def _note_with(existing: Any, suffix: str) -> str:
-                note = str(existing or "")
-                if suffix in note:
-                    return note
-                return (note[:max(0, 1000 - len(suffix))] + suffix)[:1000]
-
             for r in rows:
-                orig_status = str(r.get("status") or "")
-                orig_disp = str(r.get("disposition") or "")
-                orig_verify = str(r.get("verify_state") or "")
-                orig_impact = str(r.get("impact_state") or "")
-                orig_note = str(r.get("verify_note") or "")
-                status = orig_status.strip().lower()
-                verify = orig_verify.strip().lower() or "unverified"
-                impact = orig_impact.strip().lower() or "suspected"
-                merged = status == "merged"
-                # 1) disposition 缺失/非法 → 按 legacy status 映射；正常行沿用 disposition。
-                disp = orig_disp.strip().lower()
-                if disp not in ("open", "fixed", "accepted"):
-                    disp = ("fixed" if status == "fixed" else
-                            "accepted" if status in ("accepted", "risk_accepted") else "open")
-                if not merged:
-                    # 2) 旧代码直接写 status=fixed/accepted → 映射到 disposition。
-                    if status == "fixed" and disp != "fixed":
-                        disp = "fixed"
-                    elif status in ("accepted", "risk_accepted") and disp != "accepted":
-                        disp = "accepted"
-
-                new_disp, new_verify, new_impact = disp, verify, impact
-                new_status = "merged" if merged else disp
-                new_note = orig_note
-                proof_ok = (verify == "verified"
-                            and proof_sufficient(r.get("proof_level"),
-                                                 r.get("evidence_quotes")))
-                if disp == "fixed" and not proof_ok:
-                    # 3) fixed 只允许 proof-backed verified：其余一律回落 open。
-                    new_disp = "open"
-                    if not merged:
-                        new_status = "open"
-                        if verify in ("candidate", "unverified", "suspect", "verified", ""):
-                            new_verify = "not_reproduced"
-                        if impact in ("impact-proven", "vulnerable"):
-                            new_impact = "suspected"
-                    suffix = (
-                        f"\n[状态迁移] legacy fixed + verify_state={verify or 'unverified'} → "
-                        f"verify_state={new_verify}, disposition=open"
-                        "（fixed 只允许 proof-backed verified）")
-                    new_note = _note_with(orig_note, suffix)
-                elif not merged:
-                    # 4) 正常行 status 必须与 disposition 同步。
-                    new_status = disp
-                if (new_status == status and new_disp == disp
-                        and new_verify == verify and new_impact == impact
-                        and new_note == orig_note):
+                norm = finding_normalize_state(r)
+                if not norm["changed"]:
                     continue
                 await self.db.execute(
                     "UPDATE findings SET status=?, disposition=?, verify_state=?,"
                     " impact_state=?, verify_note=?, updated_at=? WHERE id=?",
-                    (new_status, new_disp, new_verify, new_impact, new_note,
+                    (norm["status"], norm["disposition"], norm["verify_state"],
+                     norm["impact_state"], norm["verify_note"],
                      ts, int(r["id"])))
                 changed += 1
             await self.db.commit()
@@ -652,8 +605,9 @@ class FindingsRepo(StoreBase):
                         " WHERE id=?", (ts, int(_r["id"])))
                     n_capped += 1
             await self.db.commit()
-        # docs/359 P1-3：proof 裁决之后再归一 disposition/verify_state/impact_state
-        #（例如 fixed + 无 proof verified 先被降为 suspect，再映射为 not_reproduced）。
+        # docs/360 P0-1：proof 裁决之后再归一 disposition/verify_state/impact_state
+        #（例如 fixed + 无 proof verified 先被降为 suspect，再回落 open + suspect；
+        #  不会自动写成 not_reproduced）。
         n_norm = 0
         try:
             n_norm = int(await self.normalize_finding_dispositions(task_id) or 0)
@@ -763,17 +717,22 @@ class FindingsRepo(StoreBase):
             str(merged_identity.get("vulnclass") or ""),
             str(merged_identity.get("root_cause") or ""),
         ))
-        merged_endpoints: list[str] = []
+        # docs/360 P0-2：合并只收集"真的 HTTP 请求目标"——URL/请求行 + 显式 endpoint；
+        # 不再从 HTML 标签(`</title>`/`<script>`)/CDN/命令输出抽路径，也不把原始 URL
+        # label 兜底塞进 affected_endpoints。不同主机的 URL 直接丢弃。
+        target_host = str(merged_identity.get("target") or "")
+        raw_eps: list[Any] = [canonical.get("endpoint"),
+                              *(merged_identity.get("endpoints") or [])]
         for source in [canonical, *dups]:
-            for ep in _finding_json_list(source.get("affected_endpoints")):
-                if ep not in merged_endpoints:
-                    merged_endpoints.append(ep)
-            for ep in _finding_endpoint_paths(
-                    f"{source.get('title') or ''}\n{source.get('evidence') or ''}"):
-                if ep not in merged_endpoints:
-                    merged_endpoints.append(ep)
-        for ep in list(new_identity.get("endpoints") or []) + list(
-                _finding_endpoint_paths(f"{title}\n{evidence}")):
+            raw_eps.extend(_finding_json_list(source.get("affected_endpoints")))
+            raw_eps.extend(_finding_endpoint_paths(
+                f"{source.get('title') or ''}\n{source.get('evidence') or ''}",
+                host=target_host, bare=False))
+        raw_eps.extend(new_identity.get("endpoints") or [])
+        raw_eps.extend(_finding_endpoint_paths(
+            f"{title}\n{evidence}", host=target_host, bare=False))
+        merged_endpoints: list[str] = []
+        for ep in _finding_clean_endpoint_list(raw_eps, host=target_host):
             if ep and ep not in merged_endpoints:
                 merged_endpoints.append(ep)
         identity_cols = _finding_identity_fields(
@@ -797,23 +756,16 @@ class FindingsRepo(StoreBase):
             (f"finding #{r['id']}", str(r.get("evidence") or "")) for r in dups]
         if str(evidence or "").strip():
             additions.append(("新上报", str(evidence)))
-        new_labels: list[str] = []
         for label, added in additions:
             merged_evidence = _finding_append_text(
                 merged_evidence, added, f"{note}（{label}）")
-            if not added.strip():
-                continue
-            for ep in _finding_endpoint_labels(added):
-                if ep not in old_evidence and ep not in new_labels:
-                    new_labels.append(ep)
-        if new_labels:
-            merged_evidence = _finding_append_text(
-                merged_evidence, "；".join(new_labels[:20]), "合并受影响端点")
-        for label in _finding_endpoint_labels(merged_evidence):
-            for ep in (_finding_endpoint_paths(label) or [label.strip().lower()]):
-                if ep and ep not in affected_endpoints:
-                    affected_endpoints.append(ep)
         affected_endpoints = affected_endpoints[:40]
+        # 保留"合并受影响端点"审计段，但只列清洗后的真实端点（不再列 CDN/HTML/
+        # 命令输出路径）；旧测试与人工审计都依赖这个标记。
+        if additions and affected_endpoints:
+            _labels = [f"GET {ep}" for ep in affected_endpoints[:20]]
+            merged_evidence = _finding_append_text(
+                merged_evidence, "；".join(_labels), "合并受影响端点")
         identity_cols["affected_endpoints"] = json.dumps(
             affected_endpoints, ensure_ascii=False)
         merged_disposition = str(canonical.get("disposition") or "").strip().lower()
@@ -1010,11 +962,12 @@ class FindingsRepo(StoreBase):
             root_cause=str(root_cause or ""))
         if affected_endpoints:
             eps = list(identity.get("endpoints") or [])
-            for item in affected_endpoints:
-                for ep in (_finding_endpoint_paths(str(item))
-                           or [str(item or "").strip().lower()]):
-                    if ep and ep not in eps:
-                        eps.append(ep)
+            # docs/360 P0-2：调用方给的 affected_endpoints 也做同一套清洗（URL→路径、
+            # 外部 host/HTML/OS 路径丢弃），不把原始字符串兜底写入。
+            for ep in _finding_clean_endpoint_list(
+                    list(affected_endpoints), host=str(identity.get("target") or "")):
+                if ep and ep not in eps:
+                    eps.append(ep)
             identity["endpoints"] = eps
         identity_cols = _finding_identity_fields(identity)
         fid = 0
@@ -1193,31 +1146,18 @@ class FindingsRepo(StoreBase):
         for row in rows:
             item = dict(row)
             if "affected_endpoints" in item:
-                # docs/359 P0-2：对外返回受影响端点列表（DB 里是 JSON 字符串）。
+                # docs/360 P0-2：对外返回受影响端点列表（DB 里是 JSON 字符串）。
                 item["affected_endpoints"] = _finding_json_list(
                     item.get("affected_endpoints"))
-            # docs/359 P1-3：读路径也做同一套归一，避免旧行在报告/UI 里继续显示
-            # "fixed + candidate/unverified"；写路径由 normalize_finding_dispositions 落库。
-            status_raw = str(item.get("status") or "").strip().lower()
-            disp = str(item.get("disposition") or "").strip().lower()
-            if disp not in ("open", "fixed", "accepted"):
-                disp = ("fixed" if status_raw == "fixed" else
-                        "accepted" if status_raw in ("accepted", "risk_accepted") else "open")
-            verify_raw = str(item.get("verify_state") or "").strip().lower()
-            if disp == "fixed" and not (
-                    verify_raw == "verified"
-                    and proof_sufficient(item.get("proof_level"),
-                                         item.get("evidence_quotes"))):
-                disp = "open"
-                # 与 normalize_finding_dispositions 的写路径一致：旧 fixed+candidate/
-                # unverified/suspect 在读取时也视为 not_reproduced，而不是"已修复但未验证"。
-                if verify_raw in ("candidate", "unverified", "suspect", "verified", ""):
-                    item["verify_state"] = "not_reproduced"
-                if str(item.get("impact_state") or "").strip().lower() in (
-                        "impact-proven", "vulnerable"):
-                    item["impact_state"] = "suspected"
-            item["disposition"] = disp
-            if status_raw != "merged":
-                item["status"] = disp
+            # docs/360 P0-1：读路径与写路径同一套诚实归一（不把 fixed+candidate 读成
+            # not_reproduced；旧迁移误写的 not_reproduced 在内存中恢复为 candidate）。
+            # 写路径由 normalize_finding_dispositions 落库；读路径不写 note。
+            merged_raw = str(item.get("status") or "").strip().lower() == "merged"
+            norm = finding_normalize_state(item)
+            item["disposition"] = norm["disposition"]
+            item["verify_state"] = norm["verify_state"]
+            item["impact_state"] = norm["impact_state"]
+            if not merged_raw:
+                item["status"] = norm["status"]
             out.append(item)
         return out

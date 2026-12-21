@@ -399,9 +399,20 @@ def render_block(node: dict[str, Any] | None, *, bench: bool = True) -> str:
                      + "；".join(f"{c.get('on')}：{str(c.get('text'))[:60]}" for c in cons[:5]))
     if 0 <= cur < len(steps):
         lines.append(f"- **本意图只做这一步**：{steps[cur].get('do')}")
+        if steps[cur].get("expect"):
+            lines.append(f"- 这一步的判据：{str(steps[cur].get('expect'))[:160]}")
+        if steps[cur].get("proof"):
+            lines.append(f"- 这一步要留下的证据：{str(steps[cur].get('proof'))[:160]}")
     else:
         lines.append("- 链上步骤已走完，做收口：把结果交付并提交 flag。" if bench else
                      "- 链上步骤已走完，做收口：把影响证据写进 `report_finding`，并写清结论。")
+    if pl.get("expected_proof"):
+        lines.append(f"- 预期证明：{str(pl.get('expected_proof'))[:180]}")
+    if pl.get("impact"):
+        lines.append(f"- 目标影响：{str(pl.get('impact'))[:120]}")
+    if pl.get("canary") or pl.get("stop_at_proof"):
+        lines.append("- 纪律：非破坏性 canary（只读/最小状态变更，不批量改动、不爆破）；"
+                     "stop at proof（拿到能证明影响的最小证据就写 finding 收口，不扩大提取）。")
     if pl.get("blocked_on"):
         lines.append(f"- 当前卡点：{pl['blocked_on']}")
     lines.append("失败时用 `finish_intent(failure_kind=param|premise|direction|env, next_hint=…)` "
@@ -425,20 +436,29 @@ def render_script(script: Any) -> str:
     rows: list[str] = []
     for i, st in enumerate(script, 1):
         if isinstance(st, str):
-            do, exp = st, ""
+            do, exp, prf = st, "", ""
         elif isinstance(st, dict):
             do = str(st.get("do") or st.get("action") or "")
             exp = str(st.get("expect") or st.get("state") or "")
+            prf = str(st.get("proof") or "")
         else:
             continue
         if not do:
             continue
-        rows.append(f"{i}. {do}" + (f"　→ 判据：{exp[:120]}" if exp else ""))
+        row = f"{i}. {do}" + (f"　→ 判据：{exp[:120]}" if exp else "")
+        if prf:
+            row += f"　→ 证据：{prf[:160]}"
+        rows.append(row)
     if not rows:
         return ""
     return ("## 本次剧本（按顺序走完，**同一个会话/身份**贯穿全流程）\n"
             + "\n".join(rows)
             + "\n- 单步失败先按约束重算参数再来，**不要**因此收口；"
               "只有前提被推翻（会话拿不到、接口不存在）才报 `premise`。\n"
+            "- 纪律：非破坏性 canary（只读/最小状态变更；需要写入时只动 1 个测试对象）；"
+              "**stop at proof**——拿到能证明影响的最小证据即停，把请求+响应原文写进 finding 收口，"
+              "不扩大提取范围。\n"
+            "- 同一 (凭据, 入口) 登录失败只记一次；换下一个不同的未用凭据/入口（最多 2 个），"
+              "仍失败就 `finish_intent(done=false, failure_kind=..., blocked_by=确切错误)`。\n"
             "- 走到「取目标物」那一步时，拿到形态就 `record_fact` + `flag_hunt`/`submit_flag`，"
               "并同时 `report_finding`（利用链本身就是漏洞）。")

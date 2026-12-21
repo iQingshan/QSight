@@ -123,7 +123,7 @@ export default function TaskDetail({ id }: { id: string }) {
       bufRef.current.push(a);
       window.dispatchEvent(new CustomEvent("qsight:task-activity", { detail: { id } }));
       const k = String(a?.kind || "");
-      if (k === "intent" || k === "finding" || k === "approval" || k === "system") refresh();
+      if (k === "intent" || k === "finding" || k === "approval" || k === "safety" || k === "system") refresh();
     };
     // 先拿历史 + 最新 seq，再从该 seq 之后开 SSE —— 否则服务端会把 500 条历史全推过来
     api.activity(id).then((r) => {

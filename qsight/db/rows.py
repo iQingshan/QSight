@@ -462,6 +462,10 @@ def _finding_kind(title: str, evidence: str) -> tuple[str, str]:
         return "path_traversal", ""
     if any(k in low for k in ("反序列化", "deserialization", "deserial")):
         return "deserialization", ""
+    # 破坏性文件动作优先于"文件上传/信息泄露"：未授权 DELETE 是 file_deletion。
+    if any(k in low for k in ("文件删除", "任意文件删除", "删除文件", "file deletion",
+                              "file delete", "deleted file")):
+        return "file_deletion", ""
     if any(k in low for k in ("文件上传", "file upload", "upload")):
         return "file_upload", ""
     if any(k in low for k in ("csrf", "跨站请求伪造")):
@@ -485,12 +489,19 @@ def _finding_kind(title: str, evidence: str) -> tuple[str, str]:
     return "", ""
 
 
-_FINDING_CROSS_ENDPOINT_KINDS = frozenset({
-    "sensitive_field_exposure", "exposure", "info_disclosure"})
+# docs/360 P0-2：**只有文件内容/清单暴露族允许跨端点合并**。上一版把
+# sensitive_field_exposure / exposure / info_disclosure 也列进来，于是任意两个
+# "响应里出现 password 字样" 的页面（/dev/diag.php、/login、/password_reset、
+# /admin）就被并成一条，再叠加 HTML 标签/命令输出里抽出的 `/title`、`/script`、
+# CDN URL、`/etc/passwd` 当成"共同端点"，#6 因此变成多端点大杂烩。
+# 敏感字段暴露 / 泛信息暴露只允许同一主端点内合并；跨端点必须有文件族证据。
+_FINDING_CROSS_ENDPOINT_FAMILIES = frozenset({"file_exposure"})
+_FINDING_CROSS_ENDPOINT_KINDS = _FINDING_CROSS_ENDPOINT_FAMILIES
 _FINDING_SAME_ENDPOINT_KINDS = frozenset({
     "sql_injection", "command_injection", "xss", "ssrf", "path_traversal",
     "file_upload", "access_control", "weak_credential", "deserialization",
-    "sensitive_field_exposure", "exposure"})
+    "sensitive_field_exposure", "exposure", "info_disclosure", "file_exposure",
+    "file_deletion", "thirdparty_key_leak", "open_redirect", "csrf"})
 _FINDING_ROOT_STOP_RE = re.compile(
     r"https?://[^\s)\]\"'<>，。；、（）`]+"
     r"|\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+[^\s)\]\"'<>，。；、（）`]+"
@@ -507,9 +518,7 @@ _FINDING_EXPOSURE_SYNONYMS = ("暴露", "泄露", "泄漏", "泄露", "返回", 
 # 同一根因经常被写成不同字面（如 sensitive_field_exposure / unauthorized_file_read /
 # unauthorized_access / file_upload）。对账时用"漏洞族"归一才能把旧重复行合并；
 # 同时保留原始 vulnclass 给报告/兼容读取方。
-_FINDING_FAMILY_CROSS_ENDPOINT = frozenset({
-    "file_exposure", "sensitive_field_exposure", "exposure", "info_disclosure",
-})
+_FINDING_FAMILY_CROSS_ENDPOINT = _FINDING_CROSS_ENDPOINT_FAMILIES
 _FINDING_FAMILY_SAME_ENDPOINT = frozenset({
     "sql_injection", "command_injection", "xss", "ssrf", "path_traversal",
     "file_upload", "access_control", "weak_credential", "deserialization",
@@ -597,42 +606,199 @@ def _finding_class_family(vulnclass: str = "", title: str = "",
     return head or "other"
 
 
-def _finding_endpoint_paths(text: str) -> list[str]:
-    """证据/标题里出现过的端点路径（去 query、去重、保留出现顺序）。"""
+# docs/360 P0-2：端点抽取只认"真的 HTTP 请求目标"，不要从 HTML 标签、命令输出、
+# 响应正文里抠路径。历史实现把 `</title>`、`<script>` 抽成 `/title`、`/script`，
+# 把 CDN URL 当成受影响端点，把 `cat /etc/passwd` 输出抽成 `/etc/passwd` ——
+# 这些假端点又成了"跨端点同根因"的依据，导致 #6 把互不相关的页面并进来。
+_FINDING_STATIC_ENDPOINT_EXT = (
+    ".js", ".mjs", ".cjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif",
+    ".svg", ".ico", ".webp", ".bmp", ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".mp4", ".mp3", ".webm", ".avi",
+)
+#: 只有在"裸文本"（标题/非请求行）里才当作噪声的 HTML 标签名；URL/请求行里的同名
+#: 路径可能是真实路由，不按这个表误杀。
+_FINDING_HTML_TAG_SEGMENTS = frozenset({
+    "title", "script", "style", "head", "body", "html", "meta", "link", "div",
+    "span", "form", "input", "button", "option", "textarea", "label", "select",
+    "img", "svg", "br", "hr", "table", "tr", "td", "th", "ul", "ol", "li", "a",
+    "p", "pre", "code", "h1", "h2", "h3", "h4", "h5", "h6", "noscript",
+})
+#: 操作系统文件路径的首段：裸文本里出现这些通常是 RCE 命令/输出里的文件路径，
+#: 不是 HTTP 端点（`/dev/diag.php` 这类真实路由首段 `dev` 不在此表）。
+_FINDING_OS_ROOTS = frozenset({
+    "etc", "proc", "sys", "tmp", "root", "home", "var", "usr", "bin", "sbin",
+    "lib", "lib64", "boot", "run", "opt", "app", "srv", "mnt", "media",
+})
+_FINDING_JUNK_EXACT = frozenset({
+    "/dev/null", "/dev/zero",
+})
+_FINDING_HTML_TAG_RE = re.compile(r"<!--.*?-->|<[^>]{0,2000}>", re.S)
+
+
+def _finding_url_host(url: str) -> str:
+    try:
+        from urllib.parse import urlsplit
+
+        return (urlsplit(str(url or "")).netloc or "").strip().lower().rstrip(".")
+    except Exception:
+        return ""
+
+
+def _finding_host_port(host: str) -> tuple[str, str]:
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h:
+        return "", ""
+    if h.count(":") == 1:
+        name, port = h.split(":", 1)
+        if port.isdigit():
+            return name, port
+    return h, ""
+
+
+def _finding_hosts_compatible(ref: str, other: str) -> bool:
+    """host 兼容：相同；或一方没写端口而主机名相同（target 常不带端口）。
+
+    两边都写了显式且不同的端口 → 不同服务，不算同一目标（CDN/内网回显仍会过滤）。
+    """
+    if not ref or not other:
+        return True
+    rn, rp = _finding_host_port(ref)
+    on, op = _finding_host_port(other)
+    if rn != on:
+        return False
+    return not (rp and op) or rp == op
+
+
+def _finding_request_url_host(text: str) -> str:
+    """第一条 `METHOD http://...` 请求行的 host（优先于正文里先出现的 CDN URL）。"""
+    for m in _FINDING_REQUEST_RE.finditer(str(text or "")):
+        raw = str(m.group(1) or "")
+        if raw.lower().startswith(("http://", "https://")):
+            return _finding_url_host(raw)
+    return ""
+
+
+def _finding_endpoint_is_junk(path: Any, *, bare_path: bool = False) -> bool:
+    """路径是否显然不是 Web 端点（HTML 标签、静态资源、OS 文件路径等）。"""
+    p = str(path or "").strip().lower()
+    if not p or p == "/" or not p.startswith("/") or p.startswith("//"):
+        return True
+    if len(p) > 180:
+        return True
+    if any(ch in p for ch in (" ", "?", "&", "=", "<", ">", "(", ")", "，", "。",
+                              ";", ",", "|", "*", "\\", '"', "'")):
+        return True
+    # 裸路径里的 `/dev`、`/tmp` 等通常是命令输出/正文里的文件系统路径；但
+    # URL/请求行里真的去请求 `GET /dev/` 时它是真实入口，不能按 OS 路径误杀。
+    if p in _FINDING_JUNK_EXACT and bare_path:
+        return True
+    segs = [s for s in p.split("/") if s]
+    if not segs:
+        return True
+    # 只有整条路径就是一个 HTML 标签名时才当垃圾（`</title>`→`/title`、`<script>`→
+    # `/script`）；真实路由的中间段完全可能叫 `a`/`p`/`form`（如 `/api/a`）。
+    if len(segs) == 1 and segs[0] in _FINDING_HTML_TAG_SEGMENTS:
+        return True
+    if any(segs[-1].endswith(ext) for ext in _FINDING_STATIC_ENDPOINT_EXT):
+        return True
+    if bare_path and segs[0] in _FINDING_OS_ROOTS:
+        return True
+    return False
+
+
+def _finding_endpoint_paths(text: str, *, host: str = "", bare: bool = True) -> list[str]:
+    """从标题/证据里抽"真的 HTTP 请求目标"（去 query、去重、保留出现顺序）。
+
+    * 证据里的 URL / `METHOD /path` 请求行：保留，但跳过与 `host` 不同的外部主机
+      （CDN、内网回显里的其他 host）—— 它们不是本 finding 的入口。
+    * 裸路径（没有方法/URL 的 `/x`）：只从标题等调用方指定可裸扫的文本里抽；
+      证据正文默认 `bare=False`，避免把 HTML 标签、命令输出、响应正文里的路径
+      当成端点。调用方要裸扫证据时须显式传 `bare=True`，且 OS 路径仍会被过滤。
+    """
     blob = str(text or "")
     out: list[str] = []
     seen: set[str] = set()
-    for m in list(_FINDING_URL_RE.finditer(blob)) + list(_FINDING_REQUEST_RE.finditer(blob)):
+    ref_host = str(host or "").strip().lower().rstrip(".")
+    if not ref_host:
+        ref_host = _finding_request_url_host(blob)
+    if not ref_host:
+        m0 = _FINDING_URL_RE.search(blob)
+        ref_host = _finding_url_host(m0.group(0)) if m0 else ""
+
+    def _add(path: Any, *, is_bare: bool = False) -> None:
+        p = str(path or "").strip().strip("`'\"")
+        p = p.split("?", 1)[0].split("#", 1)[0].strip()
+        if not p or p.startswith("//"):
+            return
+        if not p.startswith("/"):
+            p = "/" + p
+        if p == "/" or _finding_endpoint_is_junk(p, bare_path=is_bare):
+            return
+        key = p.rstrip("/").lower() or "/"
+        if len(key) > 1 and key not in seen:
+            seen.add(key)
+            out.append(key)
+
+    for m in _FINDING_URL_RE.finditer(blob):
         raw = m.group(0).rstrip(".,;:，。；）)】]")
-        if raw.lower().startswith(("get ", "post ", "put ", "patch ", "delete ", "head ", "options ")):
-            raw = raw.split(None, 1)[1]
+        h = _finding_url_host(raw)
+        if ref_host and h and not _finding_hosts_compatible(ref_host, h):
+            continue
+        try:
+            from urllib.parse import urlsplit
+
+            _add(urlsplit(raw).path or "/")
+        except Exception:
+            continue
+    for m in _FINDING_REQUEST_RE.finditer(blob):
+        raw = m.group(1).rstrip(".,;:，。；）)】]")
         if raw.lower().startswith(("http://", "https://")):
+            h = _finding_url_host(raw)
+            if ref_host and h and not _finding_hosts_compatible(ref_host, h):
+                continue
             try:
                 from urllib.parse import urlsplit
 
-                raw = urlsplit(raw).path or "/"
+                _add(urlsplit(raw).path or "/")
             except Exception:
+                pass
+            continue
+        _add(raw)
+    if bare:
+        # 去掉 HTML 标签与完整 URL，避免 `</title>`、`<script src=...>`、`//host/x`
+        # 被当成路径；再去掉查询串/参数，只保留裸路径。
+        clean = _FINDING_HTML_TAG_RE.sub(" ", blob)
+        clean = _FINDING_URL_RE.sub(" ", clean)
+        clean = _FINDING_REQUEST_RE.sub(" ", clean)
+        for m in _FINDING_ROOT_STOP_RE_EP.finditer(clean):
+            _add(m.group(0).rstrip(".,;:，。；）)】]"), is_bare=True)
+    return out
+
+
+def _finding_clean_endpoint_list(values: Any, *, host: str = "") -> list[str]:
+    """清洗一组 affected endpoints：URL 抽路径、外部 host/HTML/OS 路径/静态资源丢弃。"""
+    out: list[str] = []
+    ref_host = str(host or "").strip().lower().rstrip(".")
+    for item in values or []:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if text.lower().startswith(("http://", "https://")):
+            h = _finding_url_host(text)
+            if ref_host and h and not _finding_hosts_compatible(ref_host, h):
                 continue
-        path = raw.split("?", 1)[0].split("#", 1)[0].strip()
-        if not path or path == "/":
-            continue
-        if not path.startswith("/"):
-            path = "/" + path
-        key = path.rstrip("/").lower() or "/"
-        if key not in seen:
-            seen.add(key)
-            out.append(key)
-    # 标题/证据里直接写成 "/login"、"POST /api/files.php" 但没带 URL 的端点。
-    # 先去掉完整 URL，避免把 "//host/path" 的第二个斜杠误当成路径。
-    _bare_blob = _FINDING_URL_RE.sub(" ", blob)
-    for m in _FINDING_ROOT_STOP_RE_EP.finditer(_bare_blob):
-        path = m.group(0).rstrip(".,;:，。；）)】]").split("?", 1)[0].split("#", 1)[0].strip()
-        if not path.startswith("/") or path == "/":
-            continue
-        key = path.rstrip("/").lower() or "/"
-        if key not in seen and len(key) > 1:
-            seen.add(key)
-            out.append(key)
+            for ep in _finding_endpoint_paths(text, host=ref_host):
+                if ep not in out:
+                    out.append(ep)
+        elif text.startswith("/"):
+            # 已有 affected_endpoints 里的裸路径按"非请求行"口径校验：OS 文件路径
+            # (`/etc/passwd`、`/tmp`)、HTML 标签、静态资源直接丢弃。
+            _bare_candidate = text.split("?", 1)[0].split("#", 1)[0].strip().lower()
+            if _finding_endpoint_is_junk(_bare_candidate, bare_path=True):
+                continue
+            for ep in _finding_endpoint_paths("GET " + text, host=ref_host):
+                if ep not in out:
+                    out.append(ep)
     return out
 
 
@@ -688,9 +854,11 @@ def _finding_same_root_cause_phrase(a: dict[str, Any], b: dict[str, Any]) -> boo
         return False
     if ra == rb:
         return True
-    # 仅对同一类、跨端点可合并的暴露类做近似匹配（“敏感字段暴露”≈“敏感字段返回”）。
-    if (str(a.get("vulnclass") or "") not in _FINDING_CROSS_ENDPOINT_KINDS
-            or str(a.get("vulnclass") or "") != str(b.get("vulnclass") or "")):
+    # 仅对允许跨端点合并的文件暴露族做近似匹配（“文件系统清单”≈“文件清单”）。
+    # 敏感字段/泛 exposure 不再按相似根因短语跨端点合并。
+    af = str(a.get("family") or "")
+    bf = str(b.get("family") or "")
+    if af != bf or af not in _FINDING_CROSS_ENDPOINT_FAMILIES:
         return False
     ta, tb = _finding_root_cause_tokens(ra), _finding_root_cause_tokens(rb)
     if not ta or not tb:
@@ -700,7 +868,8 @@ def _finding_same_root_cause_phrase(a: dict[str, Any], b: dict[str, Any]) -> boo
 
 def _finding_identity(title: str, evidence: str = "", *, target: str = "",
                       endpoint: str = "", parameter: Any = "",
-                      vulnclass: str = "", root_cause: str = "") -> dict[str, Any]:
+                      vulnclass: str = "", root_cause: str = "",
+                      bare_evidence: bool = True) -> dict[str, Any]:
     """docs/359 P0-2：结构化根因身份 (target, endpoint, parameter, vulnclass, root_cause)。
 
     ``target`` 缺省取证据里第一条 URL 的 host；``endpoint`` 取主端点路径；
@@ -719,23 +888,32 @@ def _finding_identity(title: str, evidence: str = "", *, target: str = "",
             pass
     host = host.rstrip("/")
     if not host:
-        host = _finding_primary_host(ev)
-    endpoints = _finding_endpoint_paths(ev)
+        # 优先用真实请求行的 host；避免证据开头是 CDN <script src> 时把 CDN 当目标
+        # host、把随后的真实 URL 全过滤掉。
+        host = _finding_request_url_host(ev) or _finding_primary_host(ev)
+    # 证据正文认 URL / 请求行；裸路径默认也扫，但会先剥 HTML 标签并过滤 OS 路径
+    # (`/title`/`/script`/`/etc/passwd` 不进)。清理存量时传 ``bare_evidence=False``
+    # 只保留真实请求目标（用于把 #5/#16 这类正文里提到的旁支端点清掉）。
+    endpoints = _finding_endpoint_paths(ev, host=host, bare=bare_evidence)
     ep = str(endpoint or "").strip()
     if ep:
         ep = ep.split("?", 1)[0].strip().lower()
         if not ep.startswith("/"):
-            ep = _finding_endpoint_paths(f"GET {ep}")[0] if _finding_endpoint_paths(f"GET {ep}") else ep
-        if ep != "/" and ep not in endpoints:
+            _parsed = _finding_endpoint_paths(f"GET {ep}", host=host)
+            ep = _parsed[0] if _parsed else ""
+        if _finding_endpoint_is_junk(ep, bare_path=False):
+            ep = ""
+        if ep and ep != "/" and ep not in endpoints:
             endpoints.insert(0, ep)
     if not ep:
-        for candidate in _finding_endpoint_paths(title_s):
+        for candidate in reversed(_finding_endpoint_paths(title_s, host=host)):
             if candidate not in endpoints:
                 endpoints.insert(0, candidate)
     if not ep and endpoints:
         ep = endpoints[0]
     if not ep:
-        ep = _finding_primary_path(ev)
+        _fallback = _finding_primary_path(ev)
+        ep = "" if _finding_endpoint_is_junk(_fallback, bare_path=True) else _fallback
     params = _finding_parse_params(parameter)
     if not params:
         params = list(_finding_params(ev))
@@ -772,40 +950,44 @@ def _finding_identity_match(a: dict[str, Any], b: dict[str, Any]) -> bool:
     bf = str(b.get("family") or "") or _finding_class_family(bv, "", rb)
     same_class = bool(av and bv and av == bv)
     same_family = bool(af and bf and af == bf)
-    # 原始 vulnclass 不同但属同一漏洞族时继续做结构核对；不同族绝不合并。
-    if av and bv and not same_class and not same_family:
+    cross_family = bool(same_family and af in _FINDING_CROSS_ENDPOINT_FAMILIES)
+    # docs/360 P0-2：不同 vulnclass 只有在"文件暴露族"的历史别名间（如
+    # file_upload / unauthorized_file_read / sensitive_field_exposure + 文件清单
+    # 根因）才允许按同族核对；其他类型必须字面同类，避免把 SQLi/越权/敏感字段
+    # 或 genuinely different vulnerability classes 按泛族并掉。
+    if av and bv and not same_class and not cross_family:
         return False
-    if not same_class and not same_family:
+    if not same_class and not cross_family:
         return False
     aps, bps = set(a.get("params") or []), set(b.get("params") or [])
     if aps and bps and not (aps & bps):
         return False
     ae, be = str(a.get("endpoint") or ""), str(b.get("endpoint") or "")
+    same_endpoint = bool(ae and be and ae == be)
     if not _finding_same_root_cause_phrase(a, b):
         # 同一端点 + 同一 vulnclass + 参数不冲突（已在上方校验）视为同一根因；
         # 即使两个标题措辞不同（如 “SQL注入” vs “登录接口布尔盲注”）。
-        if same_class and av in _FINDING_SAME_ENDPOINT_KINDS and ae and be and ae == be:
+        if same_class and av in _FINDING_SAME_ENDPOINT_KINDS and same_endpoint:
             return True
-        if same_family and af in _FINDING_FAMILY_SAME_ENDPOINT and ae and be and ae == be:
+        if same_family and af in _FINDING_FAMILY_SAME_ENDPOINT and same_endpoint:
             return True
-        # 文件清单/敏感字段返回类天然跨端点同根因（#7/#14/#18/#19/#20）：
-        # 受影响端点集合有交集即可，不要求主端点字面相同。
-        if same_family and af in _FINDING_FAMILY_CROSS_ENDPOINT:
+        # 只有文件清单/文件读取族允许跨端点同根因（#7/#14/#18/#19/#20）：
+        # 受影响端点集合有交集即可，不要求主端点字面相同。敏感字段/泛 exposure
+        # 不再走这里（#6 误并 #8/#9/#15 的教训）。
+        if cross_family:
             aeps = set(a.get("endpoints") or []) | ({ae} if ae else set())
             beps = set(b.get("endpoints") or []) | ({be} if be else set())
             if aeps & beps:
                 return True
         return False
-    # 显式 root_cause：同根因即可跨端点合并（端点进 affected list）。
+    # 显式 root_cause：文件暴露族同根因可跨端点合并（端点进 affected list）；
+    # 其他类型仍要求同一主端点。
     if a.get("explicit_root_cause") and b.get("explicit_root_cause"):
+        return bool(cross_family or same_endpoint)
+    # 跨端点只对文件暴露族开放；其余类型要求端点一致。
+    if cross_family:
         return True
-    # 暴露类（敏感字段返回等）天然跨端点同根因；其余类型要求端点一致，
-    # 避免把两个互不相关的同名注入端点错误合并。
-    if same_class and av in _FINDING_CROSS_ENDPOINT_KINDS:
-        return True
-    if same_family and af in _FINDING_FAMILY_CROSS_ENDPOINT:
-        return True
-    return bool(ae and be and ae == be)
+    return same_endpoint
 
 
 def _finding_same_cause(a_title: str, a_ev: str, b_title: str, b_ev: str,
@@ -831,6 +1013,16 @@ def _finding_same_cause(a_title: str, a_ev: str, b_title: str, b_ev: str,
         bid = b_identity if isinstance(b_identity, dict) else _finding_identity(bt, b_ev)
     except Exception:
         aid = bid = None
+    # docs/360 P0-2：显式不同的权限/凭据是硬冲突，必须先于"同根因身份"判断；
+    # 否则同一端点 + 同一参数、只是 admin vs user 权限不同的两条 SQLi 会被当重复
+    # （archived test_finding_dedup_327 的 4 条独立期望）。
+    ac, bc = _finding_creds(f"{at}\n{a_ev}"), _finding_creds(f"{bt}\n{b_ev}")
+    apr, bpr = _finding_privileges(a_ev), _finding_privileges(b_ev)
+    if apr and bpr and not (apr & bpr):
+        return False
+    if ac and bc and not (ac & bc):
+        # 两个显式账号/凭据完全不同（不同用户/不同口令/不同 key）→ 独立 finding。
+        return False
     if at and at.casefold() == bt.casefold():
         # 同标题合并保留，但不能无视结构化冲突（不同 target / vulnclass /
         # 两个都显式给出的不相交 parameter 仍是两条 —— docs/359 的去重键含参数）。
@@ -843,6 +1035,10 @@ def _finding_same_cause(a_title: str, a_ev: str, b_title: str, b_ev: str,
                 return False
             _aps, _bps = set(aid.get("params") or []), set(bid.get("params") or [])
             if _aps and _bps and not (_aps & _bps):
+                return False
+            _ae, _be = str(aid.get("endpoint") or ""), str(bid.get("endpoint") or "")
+            _af = str(aid.get("family") or "")
+            if _ae and _be and _ae != _be and _af not in _FINDING_CROSS_ENDPOINT_FAMILIES:
                 return False
         return True
     # docs/359 P0-2：先走结构化根因身份（target + endpoint/root_cause + parameter +
@@ -861,13 +1057,6 @@ def _finding_same_cause(a_title: str, a_ev: str, b_title: str, b_ev: str,
         return False
     ah, bh = _finding_primary_host(a_ev), _finding_primary_host(b_ev)
     if ah and bh and ah != bh:
-        return False
-    ac, bc = _finding_creds(f"{at}\n{a_ev}"), _finding_creds(f"{bt}\n{b_ev}")
-    apr, bpr = _finding_privileges(a_ev), _finding_privileges(b_ev)
-    if apr and bpr and not (apr & bpr):
-        return False
-    if ac and bc and not (ac & bc):
-        # 两个显式账号/凭据完全不同（不同用户/不同口令/不同 key）→ 独立 finding。
         return False
     same_host = bool(ah and bh and ah == bh)
     ap, bp = _finding_primary_path(a_ev), _finding_primary_path(b_ev)
@@ -927,3 +1116,251 @@ def _curl_from_exchange(ex: Any) -> str:
         parts.append(f"-H 'Content-Type: {ctype}'")
         parts.append(f"--data-raw '{escaped}'")
     return " \\\n  ".join(parts)
+
+
+# --------------------------------------------------------------------------- #
+# docs/360 P0-1：disposition / verify_state 归一（不自动判否定）
+# --------------------------------------------------------------------------- #
+#: 旧版（docs/359 首版）迁移把 legacy fixed + candidate/unverified/suspect/verified
+#: 自动写成 not_reproduced。这等于把"没验证/没复测"当成"已证伪"，会导致
+#: #10/#11/#13 这类真实候选被误标成否定。新迁移只回落到 open + 保留/恢复原状态；
+#: 本 helper 还会识别旧迁移留下的 note 并把被误写的行修复回真实状态。
+_LEGACY_NEG_MIGRATION_RE = re.compile(
+    r"legacy fixed \+ verify_state=(candidate|unverified|suspect|verified)\s*→\s*"
+    r"verify_state=not_reproduced")
+_LEGACY_NEG_MIGRATION_SUFFIX_RE = re.compile(
+    r"\[状态迁移\] legacy fixed \+ verify_state=[^\n]*?→[^\n]*?"
+    r"verify_state=not_reproduced[^\n]*")
+_KNOWN_VERIFY_STATES = frozenset({
+    "candidate", "unverified", "suspect", "verified", "not_reproduced", "discarded",
+})
+_RESTORE_NOTE_MARK = "[状态修复]"
+
+
+def finding_proof_ok(proof_level: Any, evidence_quotes: Any) -> bool:
+    """与 proof_gate.proof_sufficient 同口径的最小证明门槛（rows 层不反向依赖 core）。"""
+    try:
+        level = int(proof_level or 0)
+    except (TypeError, ValueError):
+        level = 0
+    return level >= 3 and bool(str(evidence_quotes or "").strip())
+
+
+def finding_legacy_negative_origin(note: Any) -> str:
+    """旧迁移把什么真实状态误写成 not_reproduced？没有旧迁移痕迹返回空串。"""
+    m = _LEGACY_NEG_MIGRATION_RE.search(str(note or ""))
+    return m.group(1) if m else ""
+
+
+def _finding_note_append(note: str, suffix: str, limit: int = 1000) -> str:
+    text = str(note or "")
+    suffix = str(suffix or "")
+    if not suffix or suffix in text:
+        return text
+    if len(text) + 1 + len(suffix) > limit:
+        text = text[:max(0, limit - len(suffix) - 1)].rstrip()
+    return (text + "\n" + suffix) if text else suffix
+
+
+def finding_normalize_state(row: dict[str, Any] | Any) -> dict[str, Any]:
+    """对单条 finding 行做诚实的 disposition / verify_state / impact_state 归一。
+
+    规则（docs/360 修正）：
+
+    * ``fixed`` 只允许 **proof-backed verified**；不满足时 disposition/status 回落
+      ``open``，但 **verify_state 保留原值**（candidate/unverified/suspect/discarded）
+      或对 verified-but-no-proof 降为 suspect、缺失时补 unverified ——
+      **绝不把 candidate/unverified 自动写成 not_reproduced**。
+    * 旧版迁移生成的 ``legacy fixed + verify_state=candidate → not_reproduced``
+      痕迹（且当前仍是 not_reproduced、非 merged）会被修复回迁移前状态（candidate
+      等），并追加 ``[状态修复]`` 说明；幂等，已修复后不会反复改。
+    * ``not_reproduced`` / ``discarded`` 只来自显式复核/丢弃，不会被本函数凭空产生；
+      已有显式否定保持不变。
+    """
+    def _get(key: str, default: Any = "") -> Any:
+        if isinstance(row, dict):
+            return row.get(key, default)
+        try:
+            return row[key]
+        except Exception:
+            return default
+
+    orig_status = str(_get("status") or "").strip().lower()
+    orig_disp = str(_get("disposition") or "").strip().lower()
+    orig_verify = str(_get("verify_state") or "").strip().lower()
+    orig_impact = str(_get("impact_state") or "").strip().lower()
+    orig_note = str(_get("verify_note") or "")
+    merged = orig_status == "merged"
+    verify = orig_verify or "unverified"
+    impact = orig_impact or "suspected"
+    suffixes: list[str] = []
+    restored = False
+    origin = finding_legacy_negative_origin(orig_note)
+
+    # 1) 修复旧迁移的自动否定（仅非 merged、当前仍为 not_reproduced、且确有旧痕迹）。
+    if origin and not merged and verify == "not_reproduced":
+        restored = True
+        verify = origin
+        if verify == "verified" and not finding_proof_ok(
+                _get("proof_level"), _get("evidence_quotes")):
+            verify = "suspect"
+        suffixes.append(
+            f"{_RESTORE_NOTE_MARK} 旧迁移将 legacy fixed + verify_state={origin} 误记为 "
+            f"not_reproduced → 恢复 verify_state={verify}（仅表示待验证，不代表已否定；"
+            "需独立复测后才能判 not_reproduced）")
+
+    # 2) legacy status → disposition 映射。
+    disp = orig_disp
+    if disp not in ("open", "fixed", "accepted"):
+        disp = ("fixed" if orig_status == "fixed" else
+                "accepted" if orig_status in ("accepted", "risk_accepted") else "open")
+    if not merged:
+        if orig_status == "fixed" and disp != "fixed":
+            disp = "fixed"
+        elif orig_status in ("accepted", "risk_accepted") and disp != "accepted":
+            disp = "accepted"
+    new_disp = disp
+    new_status = "merged" if merged else disp
+
+    # 3) fixed 门禁：只允许 proof-backed verified；失败回落 open 但保留诚实 verify。
+    proof_ok = verify == "verified" and finding_proof_ok(
+        _get("proof_level"), _get("evidence_quotes"))
+    if disp == "fixed" and not proof_ok:
+        new_disp = "open"
+        if not merged:
+            new_status = "open"
+            if verify == "verified":
+                verify = "suspect"            # 无 proof 的 verified 不是 verified，也不是否定
+            elif verify not in _KNOWN_VERIFY_STATES:
+                verify = "unverified"
+            if impact in ("impact-proven", "vulnerable"):
+                impact = "suspected"
+        shown_origin = origin if (restored and orig_verify == "not_reproduced") else (
+            orig_verify or "unverified")
+        suffixes.append(
+            f"[状态迁移] legacy fixed + verify_state={shown_origin} → disposition=open, "
+            f"verify_state={verify}（fixed 只允许 proof-backed verified；"
+            "未复测不自动判为已否定/not_reproduced）")
+    elif not merged:
+        new_status = disp
+
+    # 4) 非 verified 不得携带 vulnerable/impact-proven（与 proof gate 一致）。
+    if not merged and verify != "verified" and impact in ("impact-proven", "vulnerable"):
+        impact = "suspected"
+
+    new_note = orig_note
+    for suffix in suffixes:
+        new_note = _finding_note_append(new_note, suffix)
+
+    changed = (
+        new_status != orig_status or new_disp != orig_disp
+        or verify != orig_verify or impact != orig_impact
+        or new_note != orig_note
+    )
+    return {
+        "status": new_status,
+        "disposition": new_disp,
+        "verify_state": verify,
+        "impact_state": impact,
+        "verify_note": new_note,
+        "changed": changed,
+        "restored_from_negative": restored,
+        "legacy_negative_origin": origin,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# docs/360 P0-2：敏感字段值检测（只认"字段=真实值"，不认 HTML 表单字段名）
+# --------------------------------------------------------------------------- #
+_SENSITIVE_VALUE_FIELDS = (
+    "password", "passwd", "pwd", "token", "secret", "apikey", "api_key",
+    "access_key", "private_key", "session", "idcard", "id_card", "phone",
+    "mobile", "email", "工号", "员工号", "身份证", "银行卡", "密钥",
+)
+_SENSITIVE_FIELD_ALT = "|".join(
+    re.escape(f) for f in sorted(_SENSITIVE_VALUE_FIELDS, key=len, reverse=True))
+_SENSITIVE_JSON_RE = re.compile(
+    r"""["'](?P<k>""" + _SENSITIVE_FIELD_ALT + r""")["']\s*:\s*"""
+    r"""(?:"(?P<v1>[^"\n]{3,200})"|'(?P<v2>[^'\n]{3,200})')""", re.I)
+_SENSITIVE_ASSIGN_RE = re.compile(
+    r"""(?<![\w-])(?P<k>""" + _SENSITIVE_FIELD_ALT + r""")\s*=\s*"""
+    r"""(?:"(?P<v1>[^"\n]{3,200})"|'(?P<v2>[^'\n]{3,200})'|"""
+    r"""(?P<v3>[^\s"'&<>#,;]{3,200}))""", re.I)
+_SENSITIVE_COLON_RE = re.compile(
+    r"""(?<![\w-])(?P<k>""" + _SENSITIVE_FIELD_ALT + r""")\s*[:：]\s*"""
+    r"""(?:"(?P<v1>[^"\n]{3,200})"|'(?P<v2>[^'\n]{3,200})'|"""
+    r"""(?P<v3>[A-Za-z0-9!@#$%^&*_.+\-]{6,200}))""", re.I)
+_SENSITIVE_PLACEHOLDERS = frozenset({
+    "password", "passwd", "pwd", "token", "secret", "apikey", "api_key",
+    "undefined", "null", "none", "true", "false", "nan", "example", "placeholder",
+    "changeme", "your_password", "yourpassword", "password123", "密码", "口令",
+    "******", "***", "****", "*****", "<password>", "{{password}}", "${password}",
+    "%s", "***hidden***", "redacted", "********",
+})
+
+
+def _finding_inside_html_tag(text: str, pos: int) -> bool:
+    """match 是否落在 HTML 标签内部（`<input name="password" ...>`）。"""
+    lt = text.rfind("<", 0, max(0, pos))
+    gt = text.rfind(">", 0, max(0, pos))
+    return lt > gt and text.find(">", pos) != -1
+
+
+def _finding_sensitive_value_ok(field: str, value: Any) -> bool:
+    v = str(value or "").strip()
+    if len(v) < 4 or len(v) > 200:
+        return False
+    low = v.lower()
+    if low in _SENSITIVE_PLACEHOLDERS:
+        return False
+    if low == str(field or "").lower():
+        return False
+    if v[0] in "{<[%" or v[:2] in ("{{", "${", "<%"):
+        return False
+    if set(v) <= set("*•·.-_xX "):
+        return False
+    if any(ord(ch) < 9 for ch in v):
+        return False
+    return True
+
+
+def _finding_sensitive_value_hits(text: Any) -> list[dict[str, Any]]:
+    """返回响应文本里"敏感字段 = 真实值"的命中列表。
+
+    与旧实现的关键区别：**字段名出现不算命中**。`<input name="password">`、
+    `type="password"`、HTML 里 "password" 文案、`cat /etc/passwd` 的命令回显
+    都不会命中；只有 JSON/表单/`key=value`/`key: value` 里带非占位值才算。
+    """
+    blob = str(text or "")
+    if not blob:
+        return []
+    hits: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for source, regex in (("json", _SENSITIVE_JSON_RE),
+                          ("assign", _SENSITIVE_ASSIGN_RE),
+                          ("colon", _SENSITIVE_COLON_RE)):
+        for m in regex.finditer(blob):
+            if _finding_inside_html_tag(blob, m.start()):
+                continue
+            field = str(m.group("k") or "").strip().lower()
+            value = ""
+            for name in ("v1", "v2", "v3"):
+                try:
+                    value = str(m.group(name) or "")
+                except IndexError:
+                    value = ""
+                if value:
+                    break
+            if not _finding_sensitive_value_ok(field, value):
+                continue
+            key = (field, value.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append({
+                "field": field,
+                "value": value[:80],
+                "source": source,
+                "offset": int(m.start()),
+            })
+    return hits

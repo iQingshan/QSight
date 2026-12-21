@@ -436,9 +436,10 @@ class StoreBase:
             if _pcol not in fcols3:
                 await self.db.execute(_psql)
                 fcols3 = set(fcols3) | {_pcol}
-        # docs/359 P0-2/P1-3：finding 的独立 disposition 与结构化根因身份 /
-        # affected_endpoints。老库补列；旧 status 的映射在 normalize_finding_dispositions
-        # 中显式完成（fixed + candidate → verify_state=not_reproduced）。
+        # docs/359 P0-2/P1-3 + docs/360 P0-1：finding 的独立 disposition 与结构化根因
+        # 身份 / affected_endpoints。老库补列；旧 status 的映射在
+        # normalize_finding_dispositions 中显式完成（fixed + candidate → candidate +
+        # open；**不自动判为 not_reproduced**）。
         for _dcol, _dsql in (
             ("disposition", "ALTER TABLE findings ADD COLUMN disposition TEXT NOT NULL DEFAULT 'open'"),
             ("target", "ALTER TABLE findings ADD COLUMN target TEXT NOT NULL DEFAULT ''"),

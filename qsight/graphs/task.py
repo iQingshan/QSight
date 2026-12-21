@@ -4295,6 +4295,13 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                             f"rank_hypotheses 前 {len(_ranked_h)} 条 → {_mapped} 条意图映射到"
                             f"高优假设并重排：{[i.get('id') for i in plan_items][:8]}",
                             kind="planner")
+        # ---- 场景化意图优先级 → 当轮新规划意图的实际派单顺序 ----
+        with contextlib.suppress(Exception):
+            from qsight.core import intent_priority as _ip_plan
+
+            if plan_items:
+                plan_items = await _ip_plan.apply_plan_priority(
+                    store, task_id, plan_items, goal=goal)
         # ---- 派满并发（PITFALLS D2）----
         # 并发闸门是 worker_count，但"这一轮派了几条"决定实际并发 —— 实测均值只有 1.2–1.4。
         # 根因有两层：

@@ -537,6 +537,9 @@ class _Ctx:
     actions: dict[str, Any] = field(default_factory=dict)
     technique_yield: dict[str, dict[str, Any]] = field(default_factory=dict)
     calibration_prior: float = 0.25
+    # scenario-aware layer (intent_priority): decision + adapted context
+    scenario: dict[str, Any] = field(default_factory=dict)
+    ip_context: dict[str, Any] = field(default_factory=dict)
 
 
 _SEVERITY_WEIGHT = {
@@ -676,6 +679,15 @@ def _prepare(signals: Mapping[str, Any] | None) -> _Ctx:
             "yields": int(_num(st.get("yields")) or 0),
             "rate": float(_num(st.get("rate")) if _num(st.get("rate")) is not None else ctx.calibration_prior),
         }
+    # ---- scenario-aware layer (additive; legacy scoring ignores this) ----
+    dec = sig.get("scenario")
+    if isinstance(dec, Mapping) and dec.get("primary"):
+        ctx.scenario = dict(dec)
+    with contextlib.suppress(Exception):
+        from qsight.core import intent_priority as _ip
+
+        ctx.ip_context = _ip.context_from_signals(
+            sig, goal=str(sig.get("goal") or ""), stage=str(sig.get("stage") or ""))
     return ctx
 
 
@@ -737,6 +749,62 @@ def _oracle_relevant(ctx: _Ctx, hid: str, text: str, cand: Mapping[str, Any]) ->
         return True
     low = text.lower()
     return "oracle" in low or "正负对照" in low or "稳定对照" in low
+
+
+def _scenario_extras(cand: Mapping[str, Any], text: str, ctx: _Ctx, *,
+                     eg: float, gc: float, cost: float, risk: float) -> dict[str, Any]:
+    """Scenario-aware score for one already-scored candidate (additive only).
+
+    The legacy four components are passed in as explicit values so the
+    scenario layer re-weights exactly the same evidence/cost/risk estimates.
+    ``score_candidate``'s documented ``priority`` / ``formula`` stay unchanged;
+    scenario results live in separate fields.
+    """
+    out: dict[str, Any] = {
+        "scenario": "",
+        "scenario_label": "",
+        "scenario_confidence": 0.0,
+        "scenario_priority": None,
+        "scenario_components": {},
+        "scenario_weights": {},
+        "scenario_contributions": {},
+        "scenario_reasons": [],
+        "scenario_formula": "",
+        "scenario_dispatch_priority": 0,
+        "is_enumeration": False,
+        "repetition": 0.0,
+    }
+    try:
+        from qsight.core import intent_priority as _ip
+    except Exception:                                            # noqa: BLE001
+        return out
+    merged = dict(cand)
+    merged["evidence_gain"] = eg
+    merged["goal_contribution"] = gc
+    merged["cost"] = cost
+    merged["risk"] = risk
+    try:
+        scored = _ip.score_intent(
+            merged, context=(ctx.ip_context or None),
+            scenario=(ctx.scenario or None))
+    except Exception:                                            # noqa: BLE001
+        return out
+    comps = scored.get("components") if isinstance(scored.get("components"), Mapping) else {}
+    out.update({
+        "scenario": str(scored.get("scenario") or ""),
+        "scenario_label": str(scored.get("scenario_label") or ""),
+        "scenario_confidence": float(_num(scored.get("confidence")) or 0.0),
+        "scenario_priority": round(float(_num(scored.get("score")) or 0.0), 4),
+        "scenario_components": dict(comps),
+        "scenario_weights": dict(scored.get("weights") or {}),
+        "scenario_contributions": dict(scored.get("contributions") or {}),
+        "scenario_reasons": [str(x) for x in _seq(scored.get("reasons"))[:7]],
+        "scenario_formula": str(scored.get("formula") or ""),
+        "scenario_dispatch_priority": int(_num(scored.get("dispatch_priority")) or 0),
+        "is_enumeration": bool(scored.get("is_enumeration")),
+        "repetition": float(_num(comps.get("repetition")) or 0.0),
+    })
+    return out
 
 
 def _score(cand: Mapping[str, Any], ctx: _Ctx, weights: Mapping[str, float]) -> dict[str, Any]:
@@ -972,7 +1040,7 @@ def _score(cand: Mapping[str, Any], ctx: _Ctx, weights: Mapping[str, float]) -> 
     prio = round(contributions["evidence_gain"] + contributions["goal_contribution"]
                  - contributions["cost"] - contributions["risk"], 4)
 
-    return {
+    out = {
         "id": cid,
         "kind": kind_l,
         "text": text[:600],
@@ -1009,6 +1077,11 @@ def _score(cand: Mapping[str, Any], ctx: _Ctx, weights: Mapping[str, float]) -> 
             "chain_id": cand.get("chain_id") or "",
         },
     }
+    # Scenario-aware layer (additive): legacy priority/formula above stay
+    # byte-for-byte compatible; scenario fields are separate and only become
+    # the primary ``priority`` when a caller asks for scenario-aware ranking.
+    out.update(_scenario_extras(cand, text, ctx, eg=eg, gc=gc, cost=cost, risk=risk))
+    return out
 
 
 def _weights(overrides: Mapping[str, Any] | None) -> dict[str, float]:
@@ -1050,11 +1123,36 @@ def rank_candidates(candidates: Iterable[Mapping[str, Any]] | None, *,
                     signals: Mapping[str, Any] | None = None,
                     weights: Mapping[str, Any] | None = None,
                     limit: int | None = None,
-                    include_ineligible: bool = False) -> list[dict[str, Any]]:
-    """Rank candidate mappings best-first (pure; never mutates inputs)."""
+                    include_ineligible: bool = False,
+                    scenario_aware: bool = False) -> list[dict[str, Any]]:
+    """Rank candidate mappings best-first (pure; never mutates inputs).
+
+    ``scenario_aware=False`` (default) keeps the documented legacy ordering and
+    ``priority`` values.  With ``scenario_aware=True`` the whole set gets one
+    shared scenario decision, candidates are re-weighted with that scenario's
+    weights (see ``intent_priority``), and ``priority`` becomes the scenario
+    score while the old value is preserved as ``legacy_priority``.
+    """
     ctx = _prepare(signals)
     w = _weights(weights)
-    scored = [_score(c, ctx, w) for c in _seq(candidates) if isinstance(c, Mapping)]
+    cand_list = [c for c in _seq(candidates) if isinstance(c, Mapping)]
+    if cand_list and not (isinstance(ctx.scenario, Mapping) and ctx.scenario.get("primary")):
+        # One shared decision for the whole candidate set (not per-candidate) so
+        # ordering is consistent and scenario detection sees all evidence.
+        with contextlib.suppress(Exception):
+            from qsight.core import intent_priority as _ip
+
+            ctx.scenario = _ip.detect_scenario(ctx.ip_context or {}, candidates=cand_list)
+    scored = [_score(c, ctx, w) for c in cand_list]
+    if scenario_aware:
+        for item in scored:
+            scenario_priority = item.get("scenario_priority")
+            if scenario_priority is None:
+                continue
+            item["legacy_priority"] = item["priority"]
+            item["legacy_formula"] = item["formula"]
+            item["priority"] = round(float(scenario_priority), 4)
+            item["formula"] = item.get("scenario_formula") or "scenario_aware"
     if not include_ineligible:
         scored = [s for s in scored if s["eligible"]]
     scored.sort(key=_sort_key)
@@ -1092,6 +1190,8 @@ def _empty_signals(tid: str) -> dict[str, Any]:
         "report": {"present": False, "pending": False, "ready": False, "report_id": 0,
                    "generated_at": "", "last_error": "", "fallback": False},
         "calibration": {"technique_yield": {}, "prior": 0.25},
+        # scenario-aware layer (intent_priority.detect_for_task); additive only
+        "scenario": {},
         "errors": [],
     }
 
@@ -1606,6 +1706,12 @@ def summarize_signals(signals: Mapping[str, Any] | None) -> dict[str, Any]:
         "report": {"present": bool(report.get("present")),
                    "pending": bool(report.get("pending")),
                    "ready": bool(report.get("ready"))},
+        "scenario": {
+            "primary": str(_mapping(sig.get("scenario")).get("primary") or ""),
+            "label": str(_mapping(sig.get("scenario")).get("label") or ""),
+            "confidence": float(_num(_mapping(sig.get("scenario")).get("confidence")) or 0.0),
+            "secondary": list(_seq(_mapping(sig.get("scenario")).get("secondary")))[:3],
+        },
         "errors": list(sig.get("errors") or []),
     }
 
@@ -1633,6 +1739,16 @@ async def collect_signals(store: Any, task_id: Any) -> dict[str, Any]:
     await _scan_negative(store, tid, signals, errors)
     await _scan_matrix(store, tid, signals, errors)
     await _scan_report(store, tid, signals, errors)
+    # Scenario-aware priority layer: detect the current stage/scenario once and
+    # attach the decision to the signals document.  This is additive (legacy
+    # four-component scores stay untouched); ``rank(..., scenario_aware=True)``
+    # and the planner/solver consumers use it to re-weight candidates.
+    try:
+        from qsight.core import intent_priority as _ip
+
+        signals["scenario"] = await _ip.detect_for_task(store, tid, signals=signals)
+    except Exception:                                            # noqa: BLE001
+        signals["scenario"] = {}
     signals["summary"] = summarize_signals(signals)
     return signals
 
@@ -2178,8 +2294,14 @@ async def rank(store: Any, task_id: Any, candidates: Iterable[Mapping[str, Any]]
                include_hypotheses: bool = True,
                include_blocked: bool = False,
                include_gaps: bool = True,
-               signals: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Rank candidates from the store (or explicit ``candidates``) best-first."""
+               signals: Mapping[str, Any] | None = None,
+               scenario_aware: bool = False) -> list[dict[str, Any]]:
+    """Rank candidates from the store (or explicit ``candidates``) best-first.
+
+    ``scenario_aware=True`` re-weights candidates with ``intent_priority`` using
+    the scenario detected for this task (``priority`` becomes the scenario
+    score; the legacy value is kept as ``legacy_priority``).
+    """
     tid = str(task_id or "").strip()
     if not tid and candidates is None:
         return []
@@ -2190,7 +2312,8 @@ async def rank(store: Any, task_id: Any, candidates: Iterable[Mapping[str, Any]]
                                               include_blocked=include_blocked,
                                               include_gaps=include_gaps)
     return rank_candidates(candidates, signals=sig, weights=weights, limit=limit,
-                           include_ineligible=include_ineligible)
+                           include_ineligible=include_ineligible,
+                           scenario_aware=scenario_aware)
 
 
 async def rank_intents(store: Any, task_id: Any, candidates: Iterable[Mapping[str, Any]] | None = None, *,
@@ -2205,18 +2328,20 @@ async def rank_intents(store: Any, task_id: Any, candidates: Iterable[Mapping[st
 async def rank_from_store(store: Any, task_id: Any, *, limit: int | None = 10,
                           include_hypotheses: bool = True,
                           include_gaps: bool = True,
-                          weights: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+                          weights: Mapping[str, Any] | None = None,
+                          scenario_aware: bool = False) -> list[dict[str, Any]]:
     """Gather signals + candidates from the store and rank them."""
     return await rank(store, task_id, None, limit=limit,
                       include_hypotheses=include_hypotheses, include_gaps=include_gaps,
-                      weights=weights)
+                      weights=weights, scenario_aware=scenario_aware)
 
 
 async def rank_document(store: Any, task_id: Any, *, limit: int = 10,
                         weights: Mapping[str, Any] | None = None,
                         include_hypotheses: bool = True,
                         include_gaps: bool = True,
-                        signals: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                        signals: Mapping[str, Any] | None = None,
+                        scenario_aware: bool = False) -> dict[str, Any]:
     """Build the explainable ranking document (used by snapshot / CLI)."""
     tid = str(task_id or "").strip()
     sig = signals if isinstance(signals, Mapping) else await collect_signals(store, tid)
@@ -2224,19 +2349,37 @@ async def rank_document(store: Any, task_id: Any, *, limit: int = 10,
     # gap, then apply the caller's limit to the stored/displayed candidates.
     all_scored = await rank(store, tid, None, limit=None, weights=weights,
                             include_hypotheses=include_hypotheses,
-                            include_gaps=include_gaps, signals=sig)
+                            include_gaps=include_gaps, signals=sig,
+                            scenario_aware=scenario_aware)
     gap_counts = Counter(str(c.get("gap_kind") or "intent_or_hypothesis")
                          for c in all_scored)
     scored = all_scored
     if limit is not None:
         with contextlib.suppress(Exception):
             scored = all_scored[: max(0, int(limit))]
+    scenario_doc = sig.get("scenario") if isinstance(sig.get("scenario"), Mapping) else {}
+    if not scenario_doc.get("primary") and scored:
+        first = scored[0]
+        scenario_doc = {
+            "primary": str(first.get("scenario") or ""),
+            "label": str(first.get("scenario_label") or ""),
+            "confidence": float(_num(first.get("scenario_confidence")) or 0.0),
+            "secondary": [], "evidence": [],
+        }
+    scenario_weights = {}
+    if scored:
+        scenario_weights = dict(scored[0].get("scenario_weights") or {})
     return {
         "schema": SCHEMA_VERSION,
         "task_id": tid,
         "generated_at": _now_iso(),
         "formula": "evidence_gain + goal_contribution - cost - risk",
         "weights": _weights(weights),
+        "scenario": dict(scenario_doc),
+        "scenario_weights": scenario_weights,
+        "scenario_aware": bool(scenario_aware),
+        "scenario_formula": ("w_info*information_gain + w_impact*impact + w_chain*chain_unlock"
+                             " + w_gap*evidence_gap - w_cost*cost - w_risk*risk - w_repeat*repetition"),
         "candidates": scored,
         "gap_counts": dict(gap_counts.most_common()),
         "gap_summary": gap_summary(sig),
@@ -2247,12 +2390,15 @@ async def rank_document(store: Any, task_id: Any, *, limit: int = 10,
 async def snapshot(store: Any, task_id: Any, *, limit: int = 10,
                    weights: Mapping[str, Any] | None = None,
                    include_hypotheses: bool = True,
-                   include_gaps: bool = True) -> dict[str, Any]:
+                   include_gaps: bool = True,
+                   scenario_aware: bool = False,
+                   signals: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Rank current candidates and persist a bounded snapshot to ``task.info_value.<tid>``."""
     tid = str(task_id or "").strip()
     doc = await rank_document(store, tid, limit=limit, weights=weights,
                               include_hypotheses=include_hypotheses,
-                              include_gaps=include_gaps)
+                              include_gaps=include_gaps,
+                              signals=signals, scenario_aware=scenario_aware)
     with contextlib.suppress(Exception):
         await store.set_setting(_sk.task_key("info_value", tid), doc)
     return doc
@@ -2272,6 +2418,24 @@ def explain(scored: Mapping[str, Any]) -> str:
     """One-line arithmetic explanation for a scored candidate."""
     if not isinstance(scored, Mapping):
         return ""
+    # Scenario-aware ranking replaces ``priority`` with the scenario score and
+    # keeps the legacy value in ``legacy_priority``.  Explain that arithmetic
+    # instead of the legacy four terms.
+    if ("legacy_priority" in scored
+            and scored.get("scenario_priority") is not None):
+        comps = scored.get("scenario_components") if isinstance(
+            scored.get("scenario_components"), Mapping) else {}
+        return (
+            f"{float(scored.get('priority') or 0):+.2f} = 场景分"
+            f"[{scored.get('scenario') or '?'}] "
+            f"IG{float(comps.get('information_gain') or 0):.2f} "
+            f"IMP{float(comps.get('impact') or 0):.2f} "
+            f"CH{float(comps.get('chain_unlock') or 0):.2f} "
+            f"GAP{float(comps.get('evidence_gap') or 0):.2f} "
+            f"-c{float(comps.get('cost') or 0):.2f} "
+            f"-r{float(comps.get('risk') or 0):.2f} "
+            f"-rep{float(comps.get('repetition') or 0):.2f}"
+        )
     return (
         f"{scored.get('priority', 0):+.3f} = EG {float(scored.get('evidence_gain') or 0):.2f}"
         f" + GC {float(scored.get('goal_contribution') or 0):.2f}"
@@ -2302,14 +2466,42 @@ def render_hint(scored: Any, *, limit: int = 3, max_chars: int = 420,
         n = max(1, int(limit or 3))
     except Exception:                                            # noqa: BLE001
         n = 3
+    decision = scored.get("scenario") if isinstance(scored, Mapping) else {}
+    decision = decision if isinstance(decision, Mapping) else {}
+    has_scenario = bool(decision.get("primary")) or any(
+        row.get("scenario_priority") is not None for row in rows)
     lines = ["## 信息价值排序（priority = evidence_gain + goal_contribution - cost - risk）"]
+    if has_scenario:
+        primary = str(decision.get("primary") or rows[0].get("scenario") or "")
+        label = str(decision.get("label") or rows[0].get("scenario_label") or primary)
+        conf = float(_num(decision.get("confidence")) or _num(
+            rows[0].get("scenario_confidence")) or 0.0)
+        w = (decision.get("weights") if isinstance(decision.get("weights"), Mapping) else {})
+        if not w:
+            w = rows[0].get("scenario_weights") if isinstance(
+                rows[0].get("scenario_weights"), Mapping) else {}
+        sline = f"- 场景 {primary}（{label}，置信 {conf:.2f}）"
+        if w:
+            sline += (
+                f"｜权重 IG×{float(w.get('information_gain') or 0):.2f}"
+                f" IMP×{float(w.get('impact') or 0):.2f}"
+                f" CH×{float(w.get('chain_unlock') or 0):.2f}"
+                f" GAP×{float(w.get('evidence_gap') or 0):.2f}"
+                f" cost×{float(w.get('cost') or 0):.2f}"
+                f" risk×{float(w.get('risk') or 0):.2f}"
+                f" rep×{float(w.get('repetition') or 0):.2f}"
+            )
+        lines.append(sline)
     for pos, row in enumerate(rows[:n], 1):
         gk = str(row.get("gap_kind") or "")
         label = GAP_KIND_LABELS.get(gk, "")
         prefix = f"[{label}] " if label else ""
         text = _clip(row.get("text") or row.get("summary") or row.get("id"),
-                     72 if label else 84)
+                     58 if label else (50 if row.get("scenario_priority") is not None else 84))
         line = f"- {pos}. {prefix}{text} ｜ {explain(row)}"
+        if row.get("scenario_priority") is not None and "legacy_priority" not in row:
+            line += (f" ｜ 场景分{float(row.get('scenario_priority') or 0):+.2f}"
+                     + ("(低价值枚举降权)" if row.get("is_enumeration") else ""))
         reason = _clip(row.get("gap_reason") or "", 46) if (show_reasons and label) else ""
         if reason:
             line += f" ｜ 原因:{reason}"
@@ -2325,12 +2517,14 @@ async def render_planner_hint(store: Any, task_id: Any, *, limit: int = 3,
                               include_hypotheses: bool = True,
                               include_gaps: bool = True,
                               show_reasons: bool = True,
-                              weights: Mapping[str, Any] | None = None) -> str:
+                              weights: Mapping[str, Any] | None = None,
+                              scenario_aware: bool = False) -> str:
     """Async helper for planner context: rank current candidates and render a block."""
     try:
         scored = await rank(store, task_id, None, limit=max(1, int(limit or 3)),
                             include_hypotheses=include_hypotheses,
-                            include_gaps=include_gaps, weights=weights)
+                            include_gaps=include_gaps, weights=weights,
+                            scenario_aware=scenario_aware)
     except Exception:                                            # noqa: BLE001
         return ""
     return render_hint(scored, limit=limit, max_chars=max_chars, show_reasons=show_reasons)
@@ -2357,6 +2551,15 @@ def render_report(source: Any, *, task_id: str = "", limit: int = 10,
     gap_rows = [r for r in rows if str(r.get("gap_kind") or "")]
     lines.append(f"- 候选 {len(rows)}（其中缺口候选 {len(gap_rows)}）；"
                  "priority = evidence_gain + goal_contribution - cost - risk")
+    scen = source.get("scenario") if isinstance(source, Mapping) else {}
+    if isinstance(scen, Mapping) and scen.get("primary"):
+        sline = (f"- 场景：{scen.get('primary')}"
+                 f"（{scen.get('label') or scen.get('primary')}）"
+                 f" 置信 {float(_num(scen.get('confidence')) or 0.0):.2f}"
+                 f"｜{str(scen.get('evidence') or '')[:160]}")
+        if source.get("scenario_aware"):
+            sline += "｜本次排序为场景加权（legacy_priority 保留旧分）"
+        lines.append(sline)
     if gs:
         lines.append(
             "- 缺口来源：unresolved_finding "

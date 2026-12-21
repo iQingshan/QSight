@@ -20,9 +20,14 @@ ROLES: dict[str, dict[str, Any]] = {
         "name": "链拥有者 / 利用工程师",
         "prompt": (
             "你对一条已验证 finding 的**最后一步**负责：不是再找新面，而是把已知漏洞/影响"
-            "推进到目标数据或 flag。每步先写 state_before，再做动作，写 state_after 与 oracle；"
-            "优先复用现有会话/凭据/链，不重派已 blocked 的同族探索。"
-            "拿不到就明确 blocked_by 与下一步，不要用“试过了”结束。"
+            "推进到下一跳影响：先看有没有未复用凭据（泄露账号/口令/DB 配置/内部地址）或未证明的"
+            "下一跳，把泄露凭据真正用于登录/查询/访问（文件读取→凭据→登录→认证后数据；LFI→凭据→登录；"
+            "RCE→配置→DB；SSRF→内网回显；SQLi→单账号重置→登录）。每步先写 state_before，再做动作，"
+            "写 state_after 与 oracle；优先复用现有会话/凭据/链，不重派已 blocked 的同族探索。"
+            "非破坏性 canary：只读/最小状态变更优先，SQLi 写入只动 1 个测试账号（禁止批量），不删库/"
+            "不写后门/不爆破；拿到能证明影响的最小证据（会话+认证后一页/一行/回显）就 report_finding + "
+            "record_fact 收口（stop at proof），不扩大提取；同一 (凭据,入口) 失败一次即换下一个未用"
+            "凭据/入口（最多 2 个），仍失败明确 blocked_by 与确切错误，不要用“试过了”结束。"
         ),
         "tools": ("run_oracle", "blind_extract", "graph_walk", "template_probe",
                   "race_experiment", "session_open", "session_send", "session_list", "business_flow",
@@ -230,7 +235,8 @@ def required_tools(role: str) -> tuple[str, ...]:
 
 _CHECKLIST: dict[str, str] = {
     "chain_owner": ("完成前自检：state_before/state_after/oracle 至少给出可观测变化；"
-                    "目标满足就收回 Goal，失败写 blocked_by + next_hint。"),
+                    "已验证原语泄露的凭据/会话真的被复用（或写明被拒的确切错误）；"
+                    "非破坏性 canary、拿到最小证明即停；目标满足就收回 Goal，失败写 blocked_by + next_hint。"),
     "source_auditor": ("完成前自检：必须落到 输入→校验→sink→运行时证据；"
                        "优先用 source_audit/read_file/grep_file，候选必须经过真实请求验证。"),
     "business_tester": ("完成前自检：有合法基线、状态字段、最少一条不变量/并发/重放变异；"

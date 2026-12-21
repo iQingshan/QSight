@@ -13,3 +13,4 @@ Upstream reference: https://github.com/Autumn-27/ARTEX
 3. 需要交付的目标物先交付；未解决项写入 gap；
 4. 调用 finish_intent 说明达成情况、证据引用、未解决缺口与建议下一步；
 5. 不重复已在 run 中执行的动作，不声称未观察到的结果。
+6. **收尾阶段不做任何破坏性/写入动作**：不要重试 `[已拦·安全围栏]` 的动作（同一动作重复会被 `repeat_blocked` 累计阻断）。把被拦原因、未验证影响与缺口写入 fact / finish_intent 的 gap，交给下一轮用**只读 / 布尔 / 时间 oracle** 或**单个自建 canary 对象**验证；不把“被拦”写成“已利用”。

@@ -430,6 +430,19 @@ qsight/
 
 ---
 
+## Beta runtime hardening
+
+The 0.4.0-beta line adds a set of cooperating mechanisms around the existing evidence-first runtime:
+
+- **Deep exploitation and composition chains** — `chain_templates.py` + `credential_reuse.py` build a reuse graph from verified primitives, leaked secrets, login/admin surfaces and internal targets. Five generic chain templates cover `lfi_creds_login`, `file_read_secret_auth`, `rce_config_db`, `sqli_password_reset_login` and `ssrf_internal`, each with preconditions, step proof, expected proof, impact, canary and stop-at-proof rules. When a verified primitive unlocks an unused credential or impact path, chain intents take priority over opening new surface.
+- **Scenario-aware intent priority** — nine scenarios (`anonymous_recon`, `auth_boundary`, `rce_file`, `sqli_data`, `auth_bypass_idor`, `ssrf_internal`, `exploit_chain`, `verification_proof`, `report`) score intents with different weights for information gain, impact, chain unlock, evidence gap, cost, risk and repetition penalty. Low-value repeated enumeration is pushed below verification and chain follow-ups; the decision is persisted as `task.intent_priority.<task_id>` and explained to the planner.
+- **Safety fence with high autonomy** — tool calls are classified as read-only, reversible, credential-changing or destructive. The default `high` autonomy mode allows single-object, non-mass destructive actions within bounded quotas so the Agent can complete end-to-end verification; mass/batch mutation, bulk credential changes and high-blast-radius actions still require an explicit scoped operator grant via `/api/tasks/{id}/safety/approve`. Repeated or task-wide excess is blocked; `QS_SAFETY_AUTONOMY=balanced|strict` tightens the policy.
+- **Coverage matrix** — coverage is tracked as `endpoint × auth_state × parameter × method × technique` with `untested / negative / candidate / verified / not_applicable` states. Anonymous, authenticated and dual-identity contrast coverage are computed separately, so a high URL percentage cannot hide missing authenticated surface.
+- **Verification bridge and finding hygiene** — reproduced results from `verify_http`, `verify_sqli`, `verify_ssrf`, `verify_finding` and retests flow through one proof gate into `verified`/`impact-proven` or an explicit proof gap. Same-root-cause duplicate findings are merged with `affected_endpoints`; `disposition`, `verify_state` and `impact_state` remain separate.
+- **Intent economy and evidence storage** — six-field intent dedupe, family/retry caps and blocked/closed suppression reduce churn; evidence events live in append-only SQLite tables with archive rotation instead of large settings JSON blobs.
+
+---
+
 ## Prompt attribution
 Some role prompts under `prompts/runtime/` are adapted from the ARTEX default prompt set (AGPL-3.0), then modified for QSight's tools, runtime, scope model and evidence-first workflow. Each adapted prompt carries an attribution header. The upstream project is credited as a design and wording reference, not as a runtime dependency.
 

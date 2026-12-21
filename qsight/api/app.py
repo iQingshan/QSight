@@ -19,8 +19,8 @@ from qsight import __version__
 from qsight.api.auth import verify
 from qsight.api.routes import (agents, approvals, assets, bench, browser, cases, chat, domain, exploration, files, final_aliases, findings_extra, intents, knowledge, leases, misc5,
                                tasks_extra, misc, misc2, misc3, misc4, intercept, tools_api, traffic, workspace_api,
-                               observability, oast, operator, proofs, metrics_api, settings as settings_route,
-                               system, tasks, tsec)
+                               observability, oast, operator, proofs, metrics_api, safety,
+                               settings as settings_route, system, tasks, tsec)
 from qsight.config import Settings, get_settings
 from qsight.core.terminal import QSightError
 from qsight.db.store import Store
@@ -144,6 +144,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
               agents.router, knowledge.router, chat.router, files.router, bench.router,
               domain.router, exploration.router, tasks_extra.router, misc.router, intercept.router, traffic.router, misc2.router, misc3.router, misc4.router, findings_extra.router, tools_api.router):
         app.include_router(r)
+
+    # 安全围栏：状态查询 + 显式 scoped approval（仅操作员可授权）
+    app.include_router(safety.router)
 
     app.include_router(workspace_api.router)
 

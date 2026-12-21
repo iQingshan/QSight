@@ -8,7 +8,7 @@ import { Card, Empty, Icon, Mark, relTime, useInterval } from "@/components/ui";
 
 const LEVEL_LABEL: Record<string, string> = { high: "高", medium: "中", low: "低", info: "提示" };
 const KIND_LABEL: Record<string, string> = {
-  all: "全部", planner: "规划", intent: "意图", tool: "工具", approval: "审批", system: "系统",
+  all: "全部", planner: "规划", intent: "意图", tool: "工具", approval: "审批", safety: "安全", system: "系统",
 };
 
 function LogsInner() {

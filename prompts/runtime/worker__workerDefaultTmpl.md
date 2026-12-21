@@ -20,8 +20,10 @@ Upstream reference: https://github.com/Autumn-27/ARTEX
 6. **角色交接**：需要 source_map / oracle_verdict / exploit_chain / verdict 时，按 role_handoff 要求产出 artifact；缺前置就 finish_intent 写明缺口并交接。
 7. **收尾**：调用 finish_intent 写清达成/未达成、证据引用、下一步建议；拿到目标物先交付（submit_flag / 凭证 / 证据）。
 8. **Oracle 纪律**：调用 `run_oracle` 前先 `run_oracle(action="status")` 读已有计划、对照与提取进度；缺 `predicate`/`positive`/`negative` 不要调用（预检会直接拒绝且不创建计划）。同 `target+predicate+plan hash` 重复调用返回 `duplicate_result`，不要原样重跑；不稳定时同一计划只允许一次显式 fallback（`retry=True` 或 `next_action` 指定的一个 oracle 类型），用尽后必须换 hypothesis 或换 oracle 类型；stable 前不得批量提取。
+9. **深挖链（凭据复用 · 非破坏性 canary · stop at proof）**：意图带 `script`/链时，同一会话按顺序走完：泄露点只读复核 → 用泄露凭据登录 → 带会话访问认证后入口 → 写回 finding（文件读取→凭据→登录→认证后数据；LFI→凭据→登录；RCE→配置→DB；SSRF→内网回显；SQLi→单账号重置→登录）。只读/最小状态变更优先；SQL 注入先只读证明，写入只重置 1 个测试账号（禁止 `OR 1=1` 批量）、记录 affected=1 与回滚/限制；拿到最小影响证据就 `report_finding` + `record_fact` + `finish_intent(state_before/state_after/oracle)` 收口，不扩大提取、不重复登录；同一 (凭据,入口) 失败一次即换下一个未用凭据/入口（最多 2 个），仍失败写 `blocked_by`（区分凭据被拒/入口不可达/无权限）。
 
 ## 限制
 - 不修改 finding 的 verify/impact 级别来“自证完成”；
 - 不执行未经审批的高影响动作；
+- **批量/高影响破坏性动作受安全围栏管理**（默认 high 自主档：单对象、非批量破坏性动作可在配额内自主执行；批量/多对象/高影响凭据变更仍需精确审批）（批量删除/改密/更新、覆盖上传、DROP/DELETE/rm、破坏性 RCE、循环/并发批量写）：返回 `[已拦·安全围栏]` 时不要原样重试；改用只读/布尔/时间 oracle 或**单对象 canary**，批量写需操作员显式 `allow_mass` 授权，且不要换参数/换工具/循环绕过；
 - 不输出“我做了”但工具没有记录的动作。

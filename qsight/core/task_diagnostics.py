@@ -580,6 +580,7 @@ async def _verify_diagnostics(store: Any, task_id: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 async def _runtime_state(store: Any, task_id: str) -> dict[str, Any]:
     out: dict[str, Any] = {"info_value": {"present": False},
+                           "intent_priority": {"present": False},
                            "evidence_events": {"present": False},
                            "evidence_events_planner_view": {"present": False},
                            "evidence_events_planner_view_alias": {"present": False},
@@ -609,6 +610,37 @@ async def _runtime_state(store: Any, task_id: str) -> dict[str, Any]:
                 "id": str(x.get("id") or x.get("intent_id") or ""),
                 "text": _clip(x.get("text") or x.get("summary"), 80),
                 "priority": round(float(x.get("priority") or 0), 3),
+            } for x in (doc.get("candidates") or [])[:3] if isinstance(x, Mapping)],
+        }
+
+    # Scenario-aware intent priority snapshot (task.intent_priority.<tid>).
+    raw = await _setting(store, _sk.task_key("intent_priority", task_id), None)
+    present, meta = _meta(raw)
+    if present:
+        doc = _mapping(raw)
+        scen = doc.get("scenario") if isinstance(doc.get("scenario"), Mapping) else {}
+        enum = doc.get("enumeration") if isinstance(doc.get("enumeration"), Mapping) else {}
+        applied = doc.get("applied") if isinstance(doc.get("applied"), Mapping) else {}
+        out["intent_priority"] = {
+            "present": True, **meta,
+            "scenario": str(scen.get("primary") or doc.get("scenario_primary") or ""),
+            "scenario_label": str(scen.get("label") or doc.get("scenario_label") or ""),
+            "confidence": round(float(scen.get("confidence") or 0.0), 3),
+            "secondary": list(scen.get("secondary") or [])[:3],
+            "candidates": len(doc.get("candidates") or []),
+            "enumeration": {
+                "count": int(enum.get("count") or 0),
+                "ratio": float(enum.get("ratio") or 0.0),
+                "avg_repetition": float(enum.get("avg_repetition") or 0.0),
+            },
+            "applied": {k: int(_mapping(applied).get(k) or 0)
+                        for k in ("open", "updated", "skipped")},
+            "top": [{
+                "id": str(x.get("id") or ""),
+                "text": _clip(x.get("text") or x.get("summary"), 80),
+                "priority": round(float(x.get("priority") or 0), 3),
+                "scenario": str(x.get("scenario") or ""),
+                "is_enumeration": bool(x.get("is_enumeration")),
             } for x in (doc.get("candidates") or [])[:3] if isinstance(x, Mapping)],
         }
 
@@ -656,6 +688,20 @@ async def _runtime_state(store: Any, task_id: str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# safety fence status (core/safety_fence.py)
+# --------------------------------------------------------------------------- #
+async def _safety_diagnostics(store: Any, task_id: str, *, settings: Any = None) -> dict[str, Any]:
+    """Read-only snapshot of the impact-safety fence state for one task."""
+    from qsight.core import safety_fence as _sf
+
+    try:
+        return await _sf.status(store, task_id, settings=settings)
+    except Exception as exc:  # noqa: BLE001 - diagnostics must stay readable
+        return {"task_id": task_id, "error": f"{type(exc).__name__}: {exc}",
+                "has_blocks": False, "blocked_total": 0, "needs_attention": False}
+
+
+# --------------------------------------------------------------------------- #
 # collect / render / persist
 # --------------------------------------------------------------------------- #
 async def collect(store: Any, task_id: Any, *, settings: Any = None,
@@ -668,6 +714,7 @@ async def collect(store: Any, task_id: Any, *, settings: Any = None,
     oracle = await _oracle_diagnostics(store, tid)
     verification = await _verify_diagnostics(store, tid)
     runtime = await _runtime_state(store, tid)
+    safety = await _safety_diagnostics(store, tid, settings=settings)
     readiness = await _tc.assess_readiness(store, tid, settings=settings, config=config,
                                            task=task)
     warnings: list[str] = []
@@ -690,6 +737,12 @@ async def collect(store: Any, task_id: Any, *, settings: Any = None,
         warnings.append(
             f"intents cancelled={cancellations['cancelled']['total']} "
             f"blocked={cancellations['blocked']['total']}")
+    if int(safety.get("blocked_total") or 0):
+        decisions = safety.get("decisions") if isinstance(safety.get("decisions"), Mapping) else {}
+        warnings.append(
+            "safety fence blocked "
+            f"{int(safety.get('blocked_total') or 0)} action(s) "
+            f"({', '.join(f'{k}={v}' for k, v in decisions.items() if k in ('approval_required', 'repeat_blocked', 'write_burst', 'write_loop', 'deny'))})")
     return {
         "schema": SCHEMA_VERSION,
         "task_id": tid,
@@ -712,6 +765,7 @@ async def collect(store: Any, task_id: Any, *, settings: Any = None,
         "verification": verification,
         "readiness": readiness,
         "runtime_state": runtime,
+        "safety": safety,
         "warnings": warnings,
     }
 
@@ -788,12 +842,20 @@ def render(diag: Mapping[str, Any] | None, *, max_chars: int = 12000) -> str:
     lines.append("")
     lines.append("## 运行时认知设置在库状态")
     iv = rt.get("info_value") if isinstance(rt.get("info_value"), Mapping) else {}
+    ipr = rt.get("intent_priority") if isinstance(rt.get("intent_priority"), Mapping) else {}
     ee = rt.get("evidence_events") if isinstance(rt.get("evidence_events"), Mapping) else {}
     pv = rt.get("evidence_events_planner_view") if isinstance(rt.get("evidence_events_planner_view"), Mapping) else {}
     ea = rt.get("evidence_applicability") if isinstance(rt.get("evidence_applicability"), Mapping) else {}
     lines.append(
         f"- info_value：{'present' if iv.get('present') else 'MISSING'}"
         + (f" ｜candidates {iv.get('candidates', 0)} ｜{iv.get('generated_at', '')}" if iv.get("present") else ""))
+    lines.append(
+        f"- intent_priority：{'present' if ipr.get('present') else 'MISSING'}"
+        + (f" ｜场景 {ipr.get('scenario') or '?'}"
+           f"（{ipr.get('scenario_label') or '?'}，置信 {ipr.get('confidence', 0)}）"
+           f" ｜候选 {ipr.get('candidates', 0)}"
+           f" ｜低价值枚举 {(ipr.get('enumeration') or {}).get('count', 0)}"
+           if ipr.get("present") else ""))
     lines.append(
         f"- evidence_events：{'present' if ee.get('present') else 'MISSING'}"
         + (f" ｜events {ee.get('event_count', 0)} ｜seq {ee.get('seq', 0)}" if ee.get("present") else ""))
@@ -803,6 +865,39 @@ def render(diag: Mapping[str, Any] | None, *, max_chars: int = 12000) -> str:
     lines.append(
         f"- evidence_applicability：{'present' if ea.get('present') else 'MISSING'}"
         + (f" ｜summary {ea.get('summary') or {}}" if ea.get("present") else ""))
+    safety = diag.get("safety") if isinstance(diag.get("safety"), Mapping) else {}
+    if safety:
+        sc = safety.get("counts") if isinstance(safety.get("counts"), Mapping) else {}
+        sd = safety.get("decisions") if isinstance(safety.get("decisions"), Mapping) else {}
+        sw = safety.get("writes") if isinstance(safety.get("writes"), Mapping) else {}
+        lines.append("")
+        lines.append("## 安全围栏（impact safety fence）")
+        if safety.get("error"):
+            lines.append(f"- 状态读取失败：{_clip(safety.get('error'), 160)}")
+        else:
+            lines.append(
+                f"- 拦截 **{int(safety.get('blocked_total') or 0)}** 次（"
+                + ("、".join(f"{k}={v}" for k, v in sd.items()
+                              if k in ("approval_required", "repeat_blocked", "write_burst",
+                                       "write_loop", "deny")) or "无")
+                + f"）｜ 审批放行 {int(safety.get('approved_total') or 0)}"
+                + f" ｜ 单对象 canary {int(safety.get('canary_total') or 0)}")
+            lines.append(
+                f"- 影响计数：destructive {int(sc.get('destructive') or 0)}"
+                f"（已执行 {int(safety.get('destructive_executed') or 0)}）"
+                f" ｜ credential-changing {int(sc.get('credential-changing') or 0)}"
+                f" ｜ reversible {int(sc.get('reversible') or 0)}"
+                f" ｜ 活动授权 {len(safety.get('active_grants') or [])} 条")
+            lines.append(
+                f"- 写入预算：窗口 {sw.get('window_s', '?')}s ｜ 近期 {sw.get('recent', 0)}"
+                f"/{sw.get('burst_limit', '?')} ｜ 同目标上限 {sw.get('same_target_limit', '?')}"
+                f" ｜ 累计写入对象 {sw.get('total', 0)}")
+            lev = safety.get("last_event") if isinstance(safety.get("last_event"), Mapping) else None
+            if lev:
+                lines.append(
+                    f"- 最近事件：{lev.get('effect') or '?'} · {lev.get('impact') or '-'}"
+                    f" · {lev.get('tool') or '?'} {lev.get('kind') or ''}"
+                    f" · {_clip(lev.get('target'), 100)}")
     warnings = diag.get("warnings") if isinstance(diag.get("warnings"), list) else []
     if warnings:
         lines.append("")

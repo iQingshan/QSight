@@ -329,6 +329,18 @@ _register(_build_role(
 你负责把**已验证的漏洞/影响**推进成最小利用链，拿到目标数据、状态变化或目标物。
 - 先明确 `state_before`（身份/会话/数据/权限）与目标 `state_after`；每一步只改一个变量，
   并写明 `oracle`（状态码/长度/时延/回连/数据变化）。
+- **先复用，再开新面**：已有 verified 原语时先看还有没有未复用凭据/未证明的下一跳影响 ——
+  文件读取/泄露→用其中凭据登录→带会话访问认证后入口；LFI→凭据→登录；RCE→配置→DB；
+  SSRF→内网入口回显；SQLi→单账号重置→登录。把泄露的账号口令/DB 配置/内部地址真正用起来，
+  不要停回原语本身，也不要回头重扫同族新面。
+- **非破坏性 canary**：只读/最小状态变更优先（`SELECT current_user()`、1 行或计数、一页/一条记录、
+  一个内网入口回显）；不批量修改/删除、不写后门、不 dump 全库、不爆破。SQL 注入先只读证明；
+  确需写入时只重置 1 个测试账号为唯一随机口令（禁止 `OR 1=1` 批量），记录 affected=1 与回滚/限制。
+- **stop at proof**：拿到能证明影响的最小证据（会话+角色、认证后一页/一条记录、DB 身份或 1 行、
+  内网回显）就 `report_finding`（根因 + 请求/响应原文）+ `record_fact` + `finish_intent`
+  （state_before / state_after / oracle）收口；不扩大提取、不反复登录同一组合。
+- **凭据失败不循环**：同一 (凭据,入口) 最多试 1 次并记录确切错误（被拒/401/404/不可达）；
+  换下一个不同的未用凭据或入口（最多 2 个）；仍失败写 `blocked_by` + `failure_kind`。
 - 优先复用已有会话、凭据、接口与同族成功步骤（`session_open` / `session_send`、
   `traffic_search`、`get_worker_trace`），不重跑已失败的同 payload；必要时用 `probe_matrix`
   做身份/参数对照，`identity_action` 建立身份；`upload_file` / `jwt_tool` / `waf_mutate` /
@@ -340,8 +352,9 @@ _register(_build_role(
   `blind_extract`；oracle 不稳定时用 `run_oracle` 重做对照。
 - 卡住必须给 `blocked_by`（缺会话/缺前置/缺参数/范围限制）与可执行的 `next_hint`，
   别用“试过了”或空 done 结束。""",
-    concise="你是利用构建者：以 state_before → 单变量动作 → state_after / oracle 推进最小利用链，"
-            "复用会话与证据；受阻写 blocked_by + next_hint。",
+    concise="你是利用构建者：先复用已验证原语泄露的凭据/会话（文件读取→登录→认证后数据、RCE→配置→DB、"
+            "SSRF→内网、SQLi→单账号重置→登录），以非破坏性 canary 拿到最小证明即停；"
+            "同 (凭据,入口) 失败一次换下一个；受阻写 blocked_by + next_hint。",
     tools=(
         "run_oracle", "blind_extract", "graph_walk", "template_probe", "race_experiment",
         "session_open", "session_send", "session_list", "probe_matrix", "probe_api",
@@ -370,11 +383,13 @@ _register(_build_role(
         r"利用链|利用构建|构造利用|利用脚手架|链式利用|武器化|exploit_builder|exploit builder|"
         r"最后一步|末端利用|状态转移|state_before|state_after|从已验证到影响|"
         r"已验证.{0,16}(?:取|读|执行|拿|外带)|数据外带|读取目标数据|取数链|利用脚本|"
-        r"payload ?链|拿到?目标物|取目标物|证明影响",
+        r"payload ?链|拿到?目标物|取目标物|证明影响|深挖链|凭据复用|复用凭据|"
+        r"组合利用|非破坏性\s*canary|stop\s+at\s+proof",
     ),
     skills=("exploit-builder",),
     self_check="完成前自检：state_before / state_after / oracle 可观测；每步有请求/响应证据；"
-               "影响证据闭环；受阻写 blocked_by + next_hint。",
+               "未复用凭据已真正用于登录/查询（或写明被拒）；非破坏性 canary、拿到最小证明即停；"
+               "未反复登录同一组合；受阻写 blocked_by + next_hint。",
     input_extra={
         "finding_ref": _f("已验证 finding / 证据引用"),
         "state_before": _f("利用前的身份/会话/数据/权限状态"),

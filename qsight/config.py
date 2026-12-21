@@ -273,6 +273,28 @@ class Settings(BaseSettings):
     pgvector_dsn: str = ""
     bash_enabled: bool = True
     bash_requires_approval: bool = True
+    # ---- 安全围栏（core/safety_fence.py）：按影响分级拦截破坏性/高影响动作 ----
+    #: 总开关；默认开启。即使关闭，destructive 也不会“自动放行”，只是不再由围栏拦截（逃生开关）。
+    safety_fence_enabled: bool = True
+    #: 自主性档位：high（默认）= 单对象破坏性动作可在配额内自主执行，mass/批量仍需审批；
+    #: balanced/strict = 所有 destructive 都需要显式 scoped grant。
+    safety_autonomy: str = "high"
+    #: 写入风暴滑动窗口（秒）
+    safety_write_window_s: float = 180.0
+    #: 窗口内最多写入多少个对象（一次 mass 动作按影响对象数计）
+    safety_write_burst: int = 40
+    #: 窗口内同一动作指纹最多写多少次
+    safety_same_target_writes: int = 15
+    #: 同一破坏性动作被拒多少次后改为 repeat_blocked（不再给审批提示）
+    safety_max_denied_repeat: int = 3
+    #: 同一破坏性动作绝对最多执行多少次（重新授权也不会超过）
+    safety_max_destructive_repeat: int = 4
+    #: 整个任务最多执行多少次破坏性动作（跨对象/目标累计；批量审批按“一次动作”计）
+    safety_max_destructive_total: int = 12
+    #: 同一凭据变更单对象 canary 最多自动放行多少次
+    safety_max_canary_repeat: int = 3
+    #: 显式范围审批的默认有效期（秒）
+    safety_grant_ttl_s: int = 600
     #: 通用任务 bash 是否改走 core.task_sandbox 受控执行层（环境变量 QS_TASK_SANDBOX）：
     #: 默认 on（未设置/空也按 on）= 走 TaskSandbox.run_command
     #: （与 ctx.workdir 同一任务工作区 + scope 派生的 egress 策略 + 超时/进程树清理）；

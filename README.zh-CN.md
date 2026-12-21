@@ -430,6 +430,19 @@ qsight/
 
 ---
 
+## Beta 运行时强化机制
+
+0.4.0-beta 在原有 Evidence-first 运行时之上新增了一组协同机制：
+
+- **深入利用与组合链** —— `chain_templates.py` + `credential_reuse.py` 从已验证原语、泄露凭据、登录/管理面与内网目标构建凭据复用图。五类通用链模板覆盖 `lfi_creds_login`、`file_read_secret_auth`、`rce_config_db`、`sqli_password_reset_login`、`ssrf_internal`；每条链包含前置条件、逐步证明、预期证据、影响、canary 与 stop-at-proof 纪律。已验证原语解锁未使用凭据或影响路径时，深挖链优先于开启新面。
+- **场景化意图优先级** —— 9 个场景（`anonymous_recon`、`auth_boundary`、`rce_file`、`sqli_data`、`auth_bypass_idor`、`ssrf_internal`、`exploit_chain`、`verification_proof`、`report`）按信息增益、影响、链解锁、证据缺口、成本、风险与重复惩罚使用不同权重。低价值重复枚举会被降到验证与链 follow-up 之后；决策持久化为 `task.intent_priority.<task_id>` 并向 planner 解释原因。
+- **高自主安全围栏** —— 工具调用分为只读、可逆、凭据变更、破坏性四档。默认 `high` 自主档允许单对象、非批量的破坏性动作在有限配额内自主执行，保证 Agent 能完成端到端验证；批量/多对象写、批量改密与高爆炸半径动作仍需通过 `/api/tasks/{id}/safety/approve` 获取精确 scoped 授权。重复与任务级超额会被阻断；`QS_SAFETY_AUTONOMY=balanced|strict` 可收紧策略。
+- **覆盖矩阵** —— 覆盖按 `endpoint × auth_state × parameter × method × technique` 跟踪，状态为 `untested / negative / candidate / verified / not_applicable`。匿名、已认证、双身份对照覆盖率分别计算，避免高 URL 覆盖率掩盖认证后攻击面的空白。
+- **验证桥与 Finding 治理** —— `verify_http`、`verify_sqli`、`verify_ssrf`、`verify_finding` 与复测结果统一经过 proof gate：要么升级为 `verified`/`impact-proven`，要么写明确 proof gap。同根因 finding 自动合并并保留 `affected_endpoints`；`disposition`、`verify_state`、`impact_state` 独立维护。
+- **意图经济与证据存储** —— 六段意图去重键、family/retry 上限与 blocked/closed 抑制降低 churn；证据事件迁移到 append-only SQLite 表并支持冷热轮转，不再把大块事件 JSON 塞在 settings 中。
+
+---
+
 ## 提示词来源说明
 `prompts/runtime/` 中的部分角色提示词借鉴并改编自 ARTEX 默认提示词（AGPL-3.0），随后针对 QSight 的工具、运行时、范围模型和 Evidence-first 工作流进行了修改；每个改编文件顶部都有来源说明。ARTEX 作为设计思路与基础措辞的参考来源被致谢，不是运行时依赖。
 

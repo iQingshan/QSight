@@ -1,4 +1,4 @@
-"""docs/359 P0-2 / P1-3 存量 finding 对账（可重复执行、默认 dry-run）。
+"""docs/359 P0-2 / P1-3 + docs/360 P0-1 存量 finding 对账（可重复执行、默认 dry-run）。
 
 解决两类历史数据问题：
 
@@ -8,10 +8,17 @@
    把重复行并入 canonical：affected_endpoints 取并集、evidence/quotes/traffic_refs
    取并集、severity 只升不降、verification 取最强来源；被并入行 ``status='merged'``，
    不再进入有效指标/报告。
-2. **disposition/status 归一**：``fixed`` 只允许 proof-backed verified；
-   旧 ``fixed + candidate/unverified`` → ``verify_state=not_reproduced`` +
-   ``disposition=open`` + ``status=open``（discarded 保留）。写路径见
+2. **disposition/status 归一（docs/360 修正）**：``fixed`` 只允许 proof-backed
+   verified；旧 ``fixed + candidate/unverified/suspect`` → **保留/恢复原
+   verify_state** + ``disposition=open`` + ``status=open``。**绝不把
+   candidate/unverified 自动写成 not_reproduced**（那等于把"没验证"当"已证伪"）。
+   ``not_reproduced`` / ``discarded`` 只来自独立复核/丢弃。旧版迁移曾把
+   #10/#11/#13 写成 not_reproduced；对账会按旧迁移 note 中的原始状态修复回
+   candidate 并写 ``[状态修复]`` 审计（幂等）。写路径见
    :meth:`qsight.db.repos.findings.FindingsRepo.normalize_finding_dispositions`。
+3. **复测优先级**：输出 ``reverification_priority``（candidate/unverified/suspect，
+   尤其是被旧迁移误判为 not_reproduced 后恢复的行），按严重度与漏洞族排序，
+   附建议的独立复测动作。恢复后的 #10/#11/#13 应优先复测。
 
 安全性：
 
@@ -47,6 +54,8 @@ from qsight.db.rows import (
     _finding_identity,
     _finding_root_cause_tokens,
     _finding_same_cause,
+    finding_legacy_negative_origin,
+    finding_normalize_state,
 )
 
 MERGE_NOTE = "docs/359 对账：同根因重复 finding 合并"
@@ -280,17 +289,19 @@ def _copy_sqlite(src: Path, dst: Path) -> dict[str, Any]:
     }
 
 
-def backup_database(db_path: Path | str, *, backup_root: Path | str | None = None) -> dict[str, Any]:
+def backup_database(db_path: Path | str, *, backup_root: Path | str | None = None,
+                    label: str = "docs359_finding_reconcile") -> dict[str, Any]:
     """apply 前的可还原备份；返回 manifest（目录下另写 backup_manifest.json）。"""
     src_path = Path(db_path).resolve()
     root = Path(backup_root).resolve() if backup_root else src_path.parent
     root.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    out_dir = root / f"backup_{stamp}_before_docs359_finding_reconcile"
+    safe_label = re.sub(r"[^A-Za-z0-9_\-]+", "_", str(label or "finding_reconcile")).strip("_")
+    out_dir = root / f"backup_{stamp}_before_{safe_label or 'finding_reconcile'}"
     suffix = 1
     while out_dir.exists():
         suffix += 1
-        out_dir = root / f"backup_{stamp}_before_docs359_finding_reconcile_{suffix}"
+        out_dir = root / f"backup_{stamp}_before_{safe_label or 'finding_reconcile'}_{suffix}"
     out_dir.mkdir(parents=True)
     info = _copy_sqlite(src_path, out_dir / "qsight.db")
     info["dir"] = str(out_dir)
@@ -382,16 +393,162 @@ def _row_changes(before: Sequence[dict[str, Any]],
 
 
 # --------------------------------------------------------------------------- #
+# 复测优先级（docs/360 P0-1：恢复后的 #10/#11/#13 先测哪些）
+# --------------------------------------------------------------------------- #
+_REVERIFY_SEV = {"critical": 100, "high": 85, "medium": 65, "low": 45, "info": 25}
+_REVERIFY_BOOST = {
+    "sql_injection": 8, "command_injection": 7, "file_deletion": 6, "ssrf": 5,
+    "path_traversal": 4, "file_exposure": 3, "access_control": 4,
+    "weak_credential": 3, "thirdparty_key_leak": 2, "exposure": -8,
+}
+_REVERIFY_FAMILY_ORDER = {
+    "sql_injection": 0, "command_injection": 1, "file_deletion": 2, "ssrf": 3,
+    "path_traversal": 4, "file_exposure": 5, "access_control": 6,
+    "weak_credential": 7, "thirdparty_key_leak": 8, "exposure": 9,
+}
+
+
+def _reverify_action(family: str, endpoint: str, params: str) -> str:
+    ep = endpoint or "该入口"
+    p = params or "相关参数"
+    if family == "sql_injection":
+        return (f"独立复测（不同意图）：对 {ep} 的 {p} 做真假条件/时间盲注对照，"
+                "确认响应/时序差异；把原始请求+响应写入 evidence_quotes"
+                "（proof_level>=3）后 verify_finding(verified)；仍无差异才可判 not_reproduced。")
+    if family == "file_deletion":
+        return (f"安全复测：先在 {ep} 创建一个自有临时标记文件（如 /files/_qsight_reverify_<ts>.txt），"
+                "记录匿名 DELETE 前后 GET 的状态/内容对照；**不要删除业务文件**；"
+                "保存请求+响应后 verify_finding。")
+    if family == "ssrf":
+        return (f"独立复测：对 {ep} 的 {p} 做回环/内网目标 vs 无参数基线对照，"
+                "确认服务端回显或时序差异；保存请求+响应后 verify_finding。")
+    if family in ("file_exposure", "path_traversal"):
+        return (f"独立复测：对 {ep} 读取最小敏感文件（配置/凭据），保存 200 响应原文；"
+                "proof_level>=3 且 evidence_quotes 非空后 verify_finding(verified)。")
+    if family == "command_injection":
+        return (f"独立复测：换一条命令/不同意图对 {ep} 复测命令回显，保存原始响应；"
+                "proof_level>=3 后 verify_finding(verified)。")
+    if family == "access_control":
+        return (f"独立复测：对 {ep} 用匿名/低权/高权身份做同一请求对照，保存两身份响应差异；"
+                "proof_level>=3 后 verify_finding(verified)。")
+    if family == "exposure":
+        return (f"复核 {ep} 的 {p} 是否真的返回敏感值（不是 HTML 字段名/命令回显）；"
+                "有真实值则补 proof 升级 verified，否则显式 discard。")
+    return (f"用不同意图独立复测 {ep}（{p}），保存可复核的请求+响应后再 verify_finding。")
+
+
+def reverification_priority(rows: Iterable[dict[str, Any]], *,
+                            limit: int = 20) -> list[dict[str, Any]]:
+    """candidate/unverified/suspect 的复测优先级队列（尤其旧迁移误否定后恢复的行）。
+
+    只读；排序：严重度 + 漏洞族风险 + "被旧迁移误判恢复"加权，高危先测。
+    ``#10 (SQLi critical)``、``#11 (匿名文件删除 critical)``、``#13 (SSRF high)``
+    恢复后应位于队列最前。
+    """
+    out: list[dict[str, Any]] = []
+    for raw in rows or []:
+        row = dict(raw)
+        if _norm(row.get("status")) == "merged":
+            continue
+        verify = _norm(row.get("verify_state")) or "unverified"
+        note = str(row.get("verify_note") or "")
+        origin = finding_legacy_negative_origin(note)
+        restored = bool(
+            "[状态修复]" in note
+            or (origin and verify != "not_reproduced")
+            or (origin and verify == "not_reproduced"))
+        if verify not in ("candidate", "unverified", "suspect") and not (
+                restored and verify == "not_reproduced"):
+            continue
+        ident = _row_identity(row)
+        family = str(ident.get("family") or "")
+        endpoint = str(row.get("endpoint") or ident.get("endpoint") or "")
+        params = str(row.get("parameter") or ident.get("parameter") or "")
+        sev = _norm(row.get("severity")) or "medium"
+        score = _REVERIFY_SEV.get(sev, 50) + _REVERIFY_BOOST.get(family, 0)
+        if restored:
+            score += 6
+        score = max(0, min(100, score))
+        why = (
+            "旧迁移曾把该候选自动写成 not_reproduced（未复测≠已否定），现已恢复为 "
+            f"{verify}；需独立复测后才能判 negative。"
+            if restored else
+            f"verify_state={verify}，尚未完成独立复核/证明；按严重度与漏洞族优先复测。"
+        )
+        out.append({
+            "id": int(row.get("id") or 0),
+            "task_id": str(row.get("task_id") or ""),
+            "title": str(row.get("title") or "")[:160],
+            "severity": sev,
+            "family": family,
+            "endpoint": endpoint,
+            "parameter": params,
+            "verify_state": verify,
+            "disposition": _norm(row.get("disposition")) or "open",
+            "restored_from_legacy_negative": restored,
+            "priority": int(score),
+            "why": why,
+            "action": _reverify_action(family, endpoint, params),
+        })
+    out.sort(key=lambda q: (
+        -int(q["priority"]),
+        _REVERIFY_SEV.get(q["severity"], 0),
+        _REVERIFY_FAMILY_ORDER.get(q["family"], 99),
+        int(q["id"]),
+    ))
+    return out[:max(1, int(limit))]
+
+
+def render_reverification(queue: Sequence[dict[str, Any]]) -> str:
+    """复测优先级的可读文本（CLI/审计用）。"""
+    if not queue:
+        return "无待复测候选（candidate/unverified/suspect）。"
+    lines = ["## 复测优先级（先测最上面；未复测前不要当成已否定）"]
+    for i, item in enumerate(queue, 1):
+        tag = "（旧迁移误否定已恢复）" if item.get("restored_from_legacy_negative") else ""
+        lines.append(
+            f"{i}. **#{item['id']}** [{item['severity']}/{item['family']}] "
+            f"{item['title']}{tag} — priority {item['priority']}\n"
+            f"   - 状态：verify_state={item['verify_state']}；endpoint="
+            f"`{item.get('endpoint') or '?'}`；parameter=`{item.get('parameter') or '-'}`\n"
+            f"   - 动作：{item['action']}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
 # Store 级对账
 # --------------------------------------------------------------------------- #
 async def reconcile_store(store: Any, task_id: str = "", *,
                           apply: bool = True, note: str = MERGE_NOTE) -> dict[str, Any]:
-    """在已 init 的 Store 上找重复并合并。``apply=False`` 时只报告不写入。"""
+    """在已 init 的 Store 上找重复并合并 + 诚实状态归一。
+
+    ``apply=False`` 时只报告不写入（含"将会发生的状态归一"计划，尤其旧迁移
+    not_reproduced → candidate 的修复）。``not_reproduced`` 不会由本函数自动产生。
+    """
     scope = " WHERE task_id=?" if task_id else ""
     args: tuple[Any, ...] = (task_id,) if task_id else ()
     rows = [dict(r) for r in await store._fetchall(
         "SELECT * FROM findings" + scope + " ORDER BY id", args)]
     groups = find_duplicate_groups(rows)
+    normalization_planned: list[dict[str, Any]] = []
+    for r in rows:
+        norm = finding_normalize_state(r)
+        if not norm["changed"]:
+            continue
+        changes: dict[str, list[Any]] = {}
+        for key in _TRACKED_FIELDS:
+            before_v = str(r.get(key) or "")
+            after_v = str(norm.get(key) or "")
+            if before_v != after_v:
+                changes[key] = [before_v, after_v]
+        normalization_planned.append({
+            "id": int(r.get("id") or 0),
+            "task_id": str(r.get("task_id") or ""),
+            "title": str(r.get("title") or "")[:120],
+            "changes": changes,
+            "restored_from_negative": bool(norm.get("restored_from_negative")),
+            "legacy_negative_origin": str(norm.get("legacy_negative_origin") or ""),
+        })
     merges: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     canonical_ids: set[int] = set()
@@ -428,7 +585,13 @@ async def reconcile_store(store: Any, task_id: str = "", *,
         merges.append(entry)
     normalization_changed = 0
     if apply:
-        for tid in sorted({group["task_id"] for group in groups}):
+        # 归一必须覆盖本次范围内的**所有任务**，不只是有合并组的任务；否则
+        # 没有重复组的旧库（或合并完成后）不会修复 fixed+candidate / 旧 not_reproduced。
+        task_ids = {str(group["task_id"] or "") for group in groups}
+        task_ids |= {str(r.get("task_id") or "") for r in rows}
+        if task_id:
+            task_ids.add(str(task_id))
+        for tid in sorted(t for t in task_ids if t):
             normalization_changed += int(
                 await store.normalize_finding_dispositions(tid) or 0)
     return {
@@ -436,8 +599,12 @@ async def reconcile_store(store: Any, task_id: str = "", *,
         "merges": merges,
         "errors": errors,
         "canonical_ids": sorted(canonical_ids),
+        "normalization_planned": normalization_planned,
         "normalization_changed": normalization_changed,
-        "changed": bool(any(m.get("applied") for m in merges) or normalization_changed),
+        "changed": bool(
+            any(m.get("applied") for m in merges)
+            or normalization_changed
+            or (not apply and normalization_planned)),
     }
 
 
@@ -468,6 +635,7 @@ async def _run_on_path(db_path: Path, *, task_id: str = "") -> dict[str, Any]:
             item["reason"] = "merged"
         else:
             item["reason"] = "merge_retained_verification"
+    reverify = reverification_priority(after_rows)
     return {
         "before": summarize_rows(before_rows),
         "after": summarize_rows(after_rows),
@@ -476,8 +644,11 @@ async def _run_on_path(db_path: Path, *, task_id: str = "") -> dict[str, Any]:
         "merges": result["merges"],
         "errors": result["errors"],
         "normalization_changes": normalization_changes,
+        "normalization_planned": result.get("normalization_planned") or [],
         "merge_changes": merge_changes,
         "merged_row_ids": sorted(merged_row_ids),
+        "reverification_priority": reverify,
+        "reverification_text": render_reverification(reverify),
         "changed": bool(result["changed"] or normalization_changes),
     }
 

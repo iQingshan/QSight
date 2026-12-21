@@ -67,6 +67,11 @@ TASK_KEYS = {
     "flag_outcome": "task.flag_outcome.{task_id}",
     # docs/357 P1：通用信息价值排序快照（info_value.py 写；planner/审计读）
     "info_value": "task.info_value.{task_id}",
+    # 场景化意图优先级快照（intent_priority.py 写；solver/planner/诊断读）
+    "intent_priority": "task.intent_priority.{task_id}",
+    # 破坏性高影响动作安全围栏（safety_fence.py 写；活动流/诊断/API 读）
+    "safety_state": "task.safety.state.{task_id}",
+    "safety_grants": "task.safety.grants.{task_id}",
     # docs/357 P2：append-only 证据事件流（evidence_events.py 写；投影见下两键）
     "evidence_events": "task.evidence_events.{task_id}",
     "evidence_events_planner_view": "task.evidence_events.{task_id}.planner_view",

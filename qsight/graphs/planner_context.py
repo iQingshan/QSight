@@ -143,6 +143,22 @@ async def target_epoch(store: Any, task_id: str) -> str:
         _ev = await _ea.planner_context(store, task_id, max_chars=700, limit=4)
         if _ev:
             out = (out + "\n\n" + _ev) if out else ("\n\n" + _ev)
+    # 场景化意图优先级 + 凭据复用/利用链：task.py 每轮必取 target_epoch，
+    # 所以不需要改 task.py 就能进入旧 planner 路径（controller 路径由
+    # solver_controller._append_planner_blocks 渲染同样的块）。两块都有界、
+    # 失败安全；没有候选/没有链时不会产生任何文本。
+    with contextlib.suppress(Exception):
+        _sp = await intent_priority(store, task_id, limit=2, max_chars=900)
+        if _sp:
+            out = (out + "\n\n" + _sp) if out else ("\n\n" + _sp)
+    # 覆盖矩阵：把认证态/参数/方法/技术维度上的空白与候选显式交给 planner，
+    # 避免只看 URL 百分比，也避免开放式目标漏掉认证后攻击面。
+    with contextlib.suppress(Exception):
+        from qsight.core import coverage_matrix as _cm
+
+        _cov = await _cm.planner_context(store, task_id, limit=8, max_chars=1800)
+        if _cov:
+            out = (out + "\n\n" + _cov) if out else ("\n\n" + _cov)
     return out
 
 
@@ -1394,6 +1410,95 @@ async def unused_tools(store: Any, task_id: str) -> str:
             + "、".join(f"`{t}`" for t in miss[:8])
             + "\n它们比手搓 `bash`/`http_request` 便宜得多；当前形态可能正好用得上"
               "（形状探测 / CVE 检索 / 令牌解析 / 上传 / 批量判活 / 带外回连）。")
+
+
+async def credential_chain_context(store: Any, task_id: str, *, max_chars: int = 900) -> str:
+    """Guard-wrapped credential-reuse chain block (owned by credential_reuse.py).
+
+    Returns ``""`` when the module/function is absent or fails, so planner
+    rendering never breaks because an auxiliary block is missing.
+    """
+    cap = int(max_chars or 0)
+    if cap <= 0:
+        return ""
+    try:
+        from qsight.core import credential_reuse as _cr
+
+        fn = getattr(_cr, "render_chain_context", None)
+        if not callable(fn):
+            return ""
+        text = await fn(store, task_id, max_chars=cap)
+        text = str(text or "").strip()
+        if len(text) > cap:
+            text = text[: max(0, cap - 1)].rstrip() + "…"
+        return text
+    except Exception:                                     # noqa: BLE001
+        return ""
+
+
+async def intent_priority(store: Any, task_id: str, *, settings: Any = None,
+                          limit: int = 3, max_chars: int = 900,
+                          include_chain_context: bool = True,
+                          persist: bool = False, apply_to_open: bool = False,
+                          stage: str = "", goal: str = "") -> str:
+    """场景化意图优先级块 + 凭据复用/利用链块（有界、可失败）。
+
+    * 第一块来自 ``qsight.core.intent_priority.planner_context``：场景检测、
+      该场景的权重、top-N 场景分与低价值重复枚举降权说明；
+    * 第二块来自 ``qsight.core.credential_reuse.render_chain_context``（如果
+      该模块存在）：已获得的凭据/原语如何继续推进利用链。两块都失败时返回
+      空串；预算不足时优先保留场景块、再按剩余额度截断链块。
+    """
+    cap = int(max_chars or 0)
+    if cap <= 0:
+        return ""
+    blocks: list[str] = []
+
+    # Does the credential-reuse block exist?  If so reserve a bounded slice of
+    # the budget for it instead of letting the scenario block eat everything.
+    chain_ok = False
+    if include_chain_context:
+        try:
+            import importlib.util as _ilu
+
+            chain_ok = _ilu.find_spec("qsight.core.credential_reuse") is not None
+        except Exception:                                 # noqa: BLE001
+            chain_ok = False
+    reserve = min(320, max(120, cap // 3)) if chain_ok else 0
+    ip_cap = max(120, cap - (reserve + 2 if reserve else 0))
+    try:
+        from qsight.core import intent_priority as _ip
+
+        ip_text = await _ip.planner_context(
+            store, task_id, limit=max(1, int(limit or 3)), max_chars=ip_cap,
+            persist=persist, apply_to_open=apply_to_open,
+            stage=stage, goal=goal)
+        ip_text = str(ip_text or "").strip()
+        if ip_text:
+            if len(ip_text) > ip_cap:
+                ip_text = ip_text[: max(0, ip_cap - 1)].rstrip() + "…"
+            blocks.append(ip_text)
+    except Exception:                                     # noqa: BLE001
+        pass
+
+    if chain_ok:
+        used = len("\n\n".join(blocks)) if blocks else 0
+        remain = cap - used - (2 if blocks else 0)
+        if remain >= 80:
+            chain_text = await credential_chain_context(
+                store, task_id, max_chars=min(remain, 900))
+            if chain_text:
+                blocks.append(chain_text)
+
+    out = "\n\n".join(blocks)
+    if len(out) > cap:
+        out = out[: max(0, cap - 1)].rstrip() + "…"
+    return out
+
+
+#: 语义别名（planner 侧按“场景优先级/凭据链”取块时都可用）。
+planner_intent_priority = intent_priority
+scenario_priority = intent_priority
 
 
 async def budget_state(store: Any, task_id: str, settings: Any) -> tuple[str, bool]:
