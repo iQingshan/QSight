@@ -130,6 +130,13 @@ class Settings(BaseSettings):
     checkpoint_keep_per_thread: int = 40
     #: 已结束任务只留最后几条（续跑用不到那么多）
     checkpoint_keep_done: int = 5
+    #: docs/359：evidence_events 每任务热表事件上限；超出后旧事件轮转到 archive 表
+    #: （审计链仍可完整读取，settings 只留轻量 head）。0 = 关闭 append 自动轮转。
+    evidence_events_hot_limit: int = 1000
+    #: 轮转/compact 后每任务保留在热表的最新事件数
+    evidence_events_keep_hot: int = 800
+    #: 每任务保留的 planner 投影快照（旧 buffer 自动裁剪）
+    evidence_events_planner_buffers: int = 8
     #: 后台自动清理间隔（秒）；0 = 只在 /api/gc 时清
     checkpoint_gc_interval_s: int = 1800
     #: 长跑保活轮询间隔（PITFALLS A4）。DB 里 running 但进程已死的任务会被自动拉起，

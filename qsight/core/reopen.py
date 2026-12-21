@@ -144,7 +144,8 @@ async def reconsider(ctx: Any, new_text: str) -> str:
     with contextlib.suppress(Exception):
         hot = await ctx.store._fetchone(
             "SELECT COUNT(*) c FROM findings WHERE task_id=? AND"
-            " lower(severity) IN ('critical','high')", (ctx.task_id,))
+            " lower(severity) IN ('critical','high')"
+            " AND COALESCE(status,'') <> 'merged'", (ctx.task_id,))
         stuck = await ctx.store._fetchone(
             "SELECT COUNT(*) c FROM exploration_nodes WHERE task_id=? AND kind='intent'"
             " AND state='done' ORDER BY id DESC LIMIT 3", (ctx.task_id,))

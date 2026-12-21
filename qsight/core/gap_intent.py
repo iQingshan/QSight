@@ -1915,7 +1915,8 @@ async def collect_evidence(
             if rows is None:
                 with contextlib.suppress(Exception):
                     rows = await store._fetchall(
-                        "SELECT * FROM findings WHERE task_id=? ORDER BY id DESC LIMIT ?",
+                        "SELECT * FROM findings WHERE task_id=?"
+                        " AND COALESCE(status,'') <> 'merged' ORDER BY id DESC LIMIT ?",
                         (tid, 80))
             findings = [d for d in (_row_dict(f) for f in (rows or ())) if d is not None]
 

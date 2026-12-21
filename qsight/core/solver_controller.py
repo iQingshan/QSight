@@ -1292,6 +1292,10 @@ async def _refresh_runtime_views(
             "ok": bool(stored is not None or doc),
             "persisted": bool(stored is not None),
             "candidates": len(doc.get("candidates") or []),
+            "gap_candidates": sum(1 for c in (doc.get("candidates") or [])
+                                  if isinstance(c, Mapping) and c.get("gap_kind")),
+            "gap_counts": dict(doc.get("gap_counts") or {}),
+            "gap_summary": dict(doc.get("gap_summary") or {}),
             "generated_at": str(doc.get("generated_at") or ""),
         }
     except Exception as exc:                                  # noqa: BLE001
@@ -1306,12 +1310,13 @@ async def _refresh_runtime_views(
         sync = await _eev.sync_from_store(store, tid) or {}
         proj = await _eev.project(store, tid) or {}
         # docs/359 的排查口径把 planner 投影写成 task.evidence_events_planner_view.*；
-        # 这里额外落一份顶层别名，内容与 canonical .planner_view 完全相同。
+        # 这里额外落一份顶层别名；docs/359 storage fix 后 settings 只放轻量投影
+        # 元数据（完整 planner_view 在 evidence_event_projections 表里）。
         if isinstance(proj.get("planner_view"), Mapping):
             with contextlib.suppress(Exception):
                 await store.set_setting(
                     _sk.task_key("evidence_events_planner_view_alias", tid),
-                    dict(proj["planner_view"]))
+                    _eev.planner_view_meta(proj["planner_view"]))
         out["evidence_events"] = {
             "ok": True,
             "created_stream": bool(ensured.get("created")),
@@ -1353,6 +1358,27 @@ async def _refresh_runtime_views(
     except Exception as exc:                                  # noqa: BLE001
         out["evidence_applicability"] = {
             "ok": False, "error": f"{type(exc).__name__}:{exc}"}
+
+    # 4) docs/359 P1-2 intent churn snapshot -> task.intent_churn.<tid>
+    try:
+        from qsight.core import intent_churn as _ich
+
+        churn = await _ich.snapshot(store, tid, persist=True) or {}
+        out["intent_churn"] = {
+            "ok": True,
+            "persisted": True,
+            "total_intents": int(churn.get("total_intents") or 0),
+            "cancelled": int(churn.get("cancelled") or 0),
+            "blocked": int(churn.get("blocked") or 0),
+            "done": int(churn.get("done") or 0),
+            "churn_rate": float(churn.get("churn_rate") or 0),
+            "families_over_cap": len(churn.get("families_over_cap") or []),
+            "retry_over_cap": len(churn.get("retry_over_cap") or []),
+            "generated_at": str(churn.get("generated_at") or ""),
+        }
+    except Exception as exc:                                  # noqa: BLE001
+        out["intent_churn"] = {"ok": False,
+                               "error": f"{type(exc).__name__}:{exc}"}
     return out
 
 

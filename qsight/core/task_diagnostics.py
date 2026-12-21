@@ -294,13 +294,15 @@ async def _findings_rows(store: Any, task_id: str) -> list[dict[str, Any]]:
         store,
         "SELECT id, intent_id, title, severity, status, verify_state, impact_state,"
         " COALESCE(proof_level,0) proof_level, COALESCE(report,'') report"
-        " FROM findings WHERE task_id=? ORDER BY id", (task_id,))
+        " FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'"
+        " ORDER BY id", (task_id,))
     if full:
         return full
     return await _rows(
         store,
         "SELECT id, intent_id, title, severity, status, verify_state, impact_state"
-        " FROM findings WHERE task_id=? ORDER BY id", (task_id,))
+        " FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'"
+        " ORDER BY id", (task_id,))
 
 
 async def _verify_diagnostics(store: Any, task_id: str) -> dict[str, Any]:
@@ -373,6 +375,31 @@ async def _verify_diagnostics(store: Any, task_id: str) -> dict[str, Any]:
         attempts.append(rec)
         by_tool[tool] += 1
         by_outcome[rec["outcome"]] += 1
+
+    # docs/359 P0-2: verify_* / retester bridge activities record the promoted
+    # finding explicitly (`finding #N gate=verified`) and proof gaps record the
+    # handling intent.  Use them to avoid flagging a verifier intent that
+    # successfully promoted a finding owned by another (original) intent.
+    bridge_verified: dict[int, set[int]] = defaultdict(set)
+    gap_handled_intents: set[int] = set()
+    bridge_acts = await _rows(
+        store,
+        "SELECT intent_id, title, body FROM activity WHERE task_id=?"
+        " AND intent_id>0 AND (title LIKE '%独立复现%' OR title LIKE '%验证回写缺口%')"
+        " ORDER BY id DESC LIMIT 300", (task_id,))
+    for row in bridge_acts:
+        iid = int(row.get("intent_id") or 0)
+        title = str(row.get("title") or "")
+        body = str(row.get("body") or "")
+        if "验证回写缺口" in title or "proof gap" in body.lower():
+            gap_handled_intents.add(iid)
+            continue
+        m = re.search(r"finding #(\d+)", body)
+        if m and "gate=verified" in body:
+            f = findings_by_id.get(int(m.group(1)))
+            if (f and f["verify_state"] == "verified"
+                    and int(f.get("proof_level") or 0) >= 3):
+                bridge_verified[iid].add(int(m.group(1)))
 
     retests_rows = await _rows(
         store,
@@ -448,6 +475,10 @@ async def _verify_diagnostics(store: Any, task_id: str) -> dict[str, Any]:
     for iid, tools in sorted(repro_by_intent.items()):
         linked = findings_by_intent.get(iid, [])
         if not any(f["verify_state"] == "verified" for f in linked):
+            if bridge_verified.get(iid):
+                continue
+            if iid in gap_handled_intents:
+                continue
             _gap("reproduced_verify_not_converted", intent_id=iid,
                  tool=",".join(sorted(tools)),
                  linked_findings=[f["id"] for f in linked],
@@ -600,7 +631,14 @@ async def _runtime_state(store: Any, task_id: str) -> dict[str, Any]:
                          "source_seq": int(doc.get("source_seq") or 0),
                          "headline": _clip(doc.get("headline"), 120)})
         else:
-            info.update({"events": len(doc.get("events") or []),
+            # docs/359 storage fix：settings 里 audit_view 只剩轻量元数据
+            # （events_count），完整事件列表在 evidence_event_projections 表；
+            # 旧格式仍带 events 列表，保持兼容。
+            raw_events = doc.get("events")
+            ev_count = doc.get("events_count")
+            if ev_count is None:
+                ev_count = len(raw_events) if isinstance(raw_events, list) else 0
+            info.update({"events": int(ev_count or 0),
                          "chain": doc.get("chain") if isinstance(doc.get("chain"), Mapping) else {},
                          "gaps": len(doc.get("gaps") or [])})
         out[label] = info

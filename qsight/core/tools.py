@@ -2170,11 +2170,26 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
         # 复核不是“再发一次同样的请求”：verified 必须带正/负对照和
         # 因果 oracle；否则只会把验证码提示/形状差异当成密码有效（hfsz #214）。
         # 验证器 verdict 用 reproduced；统一别名到 verified（仍要过下面的证据门禁）。
+        _fid_now = int(finding_id or 0)
+        _iid_now = int(ctx.intent_id or 0)
+
+        async def _gate_gap(detail: str) -> None:
+            """docs/359 P0-2: a claimed verified that fails the gate is a proof gap."""
+            with contextlib.suppress(Exception):
+                from qsight.core.proof_gate import record_proof_gap
+
+                await record_proof_gap(
+                    ctx.store, ctx.task_id, _fid_now, source="verify_finding",
+                    detail=detail, intent_id=_iid_now)
+
         if str(result or "").strip().lower() in ("reproduced", "reproducible"):
             result = "verified"
         if str(result) == "verified" and (
                 not str(positive or "").strip() or not str(negative or "").strip()
                 or not str(oracle or "").strip()):
+            await _gate_gap(
+                f"verify_finding(#{_fid_now}, result=verified) 缺少 positive/negative/oracle；"
+                "未写入 verified。")
             return ("暂不记为 verified：独立复核必须同时给出 "
                     "positive（正对照）、negative（同请求形状的负对照）、"
                     "oracle（为何正负差异只能由这个漏洞解释）。\n"
@@ -2185,14 +2200,23 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                         (f"\n负对照：{negative}" if str(negative or "").strip() else "") +
                         (f"\noracle：{oracle}" if str(oracle or "").strip() else ""))[:1000]
         if str(result) == "verified" and str(proof_basis or "").strip().lower() == "static-analysis-unexecuted":
+            await _gate_gap(
+                f"verify_finding(#{_fid_now}) proof_basis=static-analysis-unexecuted；"
+                "未执行的静态结论不能记为 verified。")
             return "暂不记为 verified：未执行的静态结论只能算 suspect/静态线索，不能当作已执行验证。"
         if str(result) == "verified":
             if int(proof_level or 0) < 3:
+                await _gate_gap(
+                    f"verify_finding(#{_fid_now}) proof_level={int(proof_level or 0)}<3；"
+                    "proof gate 未放行。")
                 return ("暂不记为 verified：proof_level 必须 >=3（真实数据/关键影响），"
                         "1=报错/差异，2=结构操纵，3=真实数据，4=关键影响。")
             _quotes = [x.strip() for x in str(evidence_quotes or "").splitlines()
                        if len(x.strip()) >= 4]
             if not _quotes:
+                await _gate_gap(
+                    f"verify_finding(#{_fid_now}) 缺少 evidence_quotes（逐字引用）；"
+                    "proof gate 未放行。")
                 return "暂不记为 verified：必须提供 evidence_quotes，逐字引用绑定响应/输出中的关键行。"
             _f = await ctx.store._fetchone(
                 "SELECT evidence, COALESCE(report,'') report FROM findings WHERE task_id=? AND id=?",
@@ -2201,7 +2225,8 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
             _rp_txt = str(_f["report"] or "") if _f else ""
             _ev_all = f"{_ev_txt}\n{_rp_txt}"
             _ex = await ctx.store._fetchall(
-                "SELECT resp_body AS body FROM exchanges WHERE task_id=? ORDER BY id DESC LIMIT 200",
+                "SELECT id, resp_body AS body FROM exchanges WHERE task_id=? "
+                "ORDER BY id DESC LIMIT 200",
                 (ctx.task_id,))
             # docs/326: identity_action/login 的 200 响应（token + user/roles）常被
             # 原样保存为 credential.source；它也是已校验的真实响应，允许作为
@@ -2226,6 +2251,9 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
             _corpus += "\n" + "\n".join(q for q in _obs_quotes if q)
             _miss = [q for q in _quotes if q not in _corpus]
             if _miss:
+                await _gate_gap(
+                    f"verify_finding(#{_fid_now}) 有 {len(_miss)} 条 evidence_quotes "
+                    "在绑定证据/响应里找不到逐字文本；proof gate 未放行。")
                 return (f"暂不记为 verified：有 {len(_miss)} 条 evidence_quotes 在绑定证据/"
                         "响应里找不到逐字文本（不能凭记忆复述）。请从真实响应重新引用，"
                         "或者降为 suspect。")
@@ -2270,48 +2298,100 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                 or _has_exchange_quote)
             _unobserved = sorted(_ref_unobs | _unobs_content)
             if _unobserved and not _observed_support:
+                await _gate_gap(
+                    f"verify_finding(#{_fid_now}) 绑定证据只靠未观察事实 "
+                    f"#{_unobserved[0]}，没有 observed 事实/真实响应引用/已复核发现支撑；"
+                    "proof gate 未放行。")
                 return ("暂不记为 verified：绑定证据只靠未观察事实 "
                         f"#{_unobserved[0]}（payload.observed!=true，或仅模型自述/输入回显），"
                         "没有 observed 事实、真实响应逐字引用或已复核发现支撑。"
                         "请从真实响应重新引用 evidence_quotes，或先用 record_fact("
                         "provenance_ref='exchange:<id>'|'activity:<id>', "
                         "observed_quote='…') 固化 observed 事实；否则请降为 suspect。")
-        try:
-            await ctx.store.verify_finding(ctx.task_id, int(finding_id),
-                                           intent_id=ctx.intent_id,
-                                           result=result, note=_verify_note,
-                                           proof_level=int(proof_level or 0),
-                                           proof_basis=str(proof_basis or ""),
-                                           evidence_quotes=str(evidence_quotes or ""),
-                                           counterevidence=str(counterevidence or ""))
-        except ValueError as exc:
-            return (f"ERROR: {exc}\n复核必须由**另一条意图**发起：派一条新意图重新触发这个漏洞，"
-                    "再用那条意图的 worker 调 verify_finding。")
         _proof_meta: dict[str, Any] = {}
+        _state_final = str(result or "")
         if str(result) == "verified":
-            # docs/323: verified findings get an auditable Proof Object.  The
-            # helper swallows its own errors so verification never regresses.
-            _stored_proof = await _store_verified_finding_proof(
-                ctx, int(finding_id), positive=positive, negative=negative,
-                oracle=oracle, evidence_quotes=evidence_quotes,
-                proof_level=proof_level, proof_basis=proof_basis,
-                counterevidence=counterevidence)
-            if _stored_proof is not None:
-                _proof_meta = {"proof_id": _stored_proof.proof_id,
-                               "proof_digest": _stored_proof.certificate_digest}
+            # docs/359 P0-2: verified success must attach exchange refs/quotes,
+            # go through store.verify_finding + ProofObject, and record a proof
+            # gap when any gate (or the certificate) fails.
+            from qsight.core.proof_gate import promote_finding_from_verification
+
+            _quotes_bridge = [x.strip() for x in str(evidence_quotes or "").splitlines()
+                              if len(x.strip()) >= 4]
+            _matched_ex_ids: list[int] = []
+            for _x in (_ex or []):
+                _body_x = str(_x["body"] or "")
+                if not any(q in _body_x for q in _quotes_bridge):
+                    continue
+                try:
+                    _eid_x = int(_x["id"] or 0)
+                except (KeyError, TypeError, ValueError):
+                    _eid_x = 0
+                if _eid_x and _eid_x not in _matched_ex_ids:
+                    _matched_ex_ids.append(_eid_x)
+                if len(_matched_ex_ids) >= 8:
+                    break
+            _wb = await promote_finding_from_verification(
+                ctx.store, ctx.task_id, _fid_now,
+                source="verify_finding", intent_id=_iid_now,
+                worker=str(getattr(ctx, "worker", "") or "worker"),
+                note=_verify_note, success_detail=_verify_note[:400],
+                positive=str(positive or ""), negative=str(negative or ""),
+                oracle=str(oracle or ""), evidence_quotes=str(evidence_quotes or ""),
+                proof_level=int(proof_level or 0),
+                proof_basis=str(proof_basis or ""),
+                counterevidence=str(counterevidence or ""),
+                exchange_ids=_matched_ex_ids,
+                retests=[f"verify_finding: independent intent={_iid_now}, controls + quotes"],
+                verifier=(f"verify_finding:intent:{_iid_now}" if _iid_now
+                          else "verify_finding:independent"),
+                extra={"controls": {"positive": str(positive)[:300],
+                                    "negative": str(negative)[:300],
+                                    "oracle": str(oracle)[:300]}})
+            if _wb.get("gap") == "same_intent":
+                return ("ERROR: 复核必须来自不同意图：原始发现意图不能给自己作证\n"
+                        "复核必须由**另一条意图**发起：派一条新意图重新触发这个漏洞，"
+                        "再用那条意图的 worker 调 verify_finding。")
+            _state_final = str(_wb.get("verify_state") or "")
+            if _wb.get("gate") != "verified":
+                if _wb.get("gap") in ("finding_not_found", "verify_error", "no_linked_finding"):
+                    return f"ERROR: {_wb.get('detail') or _wb.get('gap')}"
+                if _state_final in ("suspect", "not_reproduced", "discarded"):
+                    return (f"已记录复核结论：#{finding_id} → {_state_final}"
+                            f"（proof gap 已记录：{_wb.get('gap') or 'proof_gate'}）")
+                return (f"暂不记为 verified：{_wb.get('detail') or 'proof gate 未放行'}"
+                        "（proof gap 已记录）")
+            _proof_meta = {
+                "proof_id": str(_wb.get("proof_id") or ""),
+                "proof_digest": str(_wb.get("proof_digest") or ""),
+            }
+            _proof_meta = {k: v for k, v in _proof_meta.items() if v}
+        else:
+            try:
+                _res = await ctx.store.verify_finding(
+                    ctx.task_id, int(finding_id), intent_id=ctx.intent_id,
+                    result=result, note=_verify_note,
+                    proof_level=int(proof_level or 0),
+                    proof_basis=str(proof_basis or ""),
+                    evidence_quotes=str(evidence_quotes or ""),
+                    counterevidence=str(counterevidence or ""))
+                _state_final = str((_res or {}).get("verify_state") or result)
+            except ValueError as exc:
+                return (f"ERROR: {exc}\n复核必须由**另一条意图**发起：派一条新意图重新触发这个漏洞，"
+                        "再用那条意图的 worker 调 verify_finding。")
         with contextlib.suppress(Exception):
             from qsight.core import event_log as _elog
 
-            _kind = ("finding.verified" if str(result) == "verified"
-                     else "finding.discarded" if str(result) in ("discarded", "not_reproduced")
+            _kind = ("finding.verified" if _state_final == "verified"
+                     else "finding.discarded" if _state_final in ("discarded", "not_reproduced")
                      else "finding.suspect")
-            _payload = {"finding_id": int(finding_id), "result": str(result),
+            _payload = {"finding_id": int(finding_id), "result": _state_final,
                         "note": str(_verify_note or "")[:400]}
             _payload.update(_proof_meta)
             await _elog.append(ctx.store, ctx.task_id, _kind,
                                _payload,
                                actor="worker", ref=f"finding:{finding_id}")
-        return f"已记录复核结论：#{finding_id} → {result}"
+        return f"已记录复核结论：#{finding_id} → {_state_final}"
 
     # ---------------- 文件 ----------------
     def _as_handle(path: str) -> str:

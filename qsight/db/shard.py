@@ -30,6 +30,8 @@ from typing import Any
 
 #: 按 task_id 归属的数据表（顺序 = 删除顺序，先子后父）
 TASK_TABLES: tuple[str, ...] = (
+    "evidence_event_planner_buffers", "evidence_event_projections",
+    "evidence_event_heads", "evidence_events", "evidence_event_archive",
     "exploration_edges", "exploration_anchors", "exploration_nodes",
     "task_assets", "findings", "flag_candidates", "retests", "credentials",
     "intelligence", "knowledge_exposure", "activity", "tool_runs", "tool_io",

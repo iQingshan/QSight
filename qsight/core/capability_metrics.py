@@ -691,12 +691,12 @@ async def overview(store: Any, *, limit_tasks: int = 200,
             store,
             f"SELECT id, task_id, verify_state, status, impact_state,"
             f" evidence_quotes, proof_level FROM findings"
-            f" WHERE task_id IN ({ph})", id_args)
+            f" WHERE task_id IN ({ph}) AND COALESCE(status,'') <> 'merged'", id_args)
         if not frows:
             frows = await _rows(
                 store,
                 f"SELECT id, task_id, verify_state, status FROM findings"
-                f" WHERE task_id IN ({ph})", id_args)
+                f" WHERE task_id IN ({ph}) AND COALESCE(status,'') <> 'merged'", id_args)
         finding_task: dict[int, str] = {}
         for row in frows:
             tid = str(row.get("task_id") or "")

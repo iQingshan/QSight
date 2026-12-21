@@ -57,8 +57,8 @@ async def score(store: Any, task_id: str) -> tuple[int, list[str]]:
         total += 60
         why.append(f"拿到 {n} 份凭据/会话")
 
-    fnd = await _one(store, "SELECT COUNT(*) c FROM findings WHERE task_id=? AND created_at>=?",
-                     (task_id, cut))
+    fnd = await _one(store, "SELECT COUNT(*) c FROM findings WHERE task_id=? AND created_at>=?"
+                            " AND COALESCE(status,'') <> 'merged'", (task_id, cut))
     if int((fnd or {})["c"] or 0):
         n = int(fnd["c"])
         total += 40

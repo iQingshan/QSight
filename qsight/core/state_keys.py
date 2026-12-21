@@ -79,6 +79,8 @@ TASK_KEYS = {
     "readiness": "task.readiness.{task_id}",
     # docs/359 P1-3：任务诊断汇总（task_diagnostics 可选持久化；CLI/API 读）
     "diagnostics": "task.diagnostics.{task_id}",
+    # docs/359 P1-2：意图 churn 快照（intent_churn 写；planner/CLI 读：取消原因、family/retry 上限）
+    "intent_churn": "task.intent_churn.{task_id}",
     # docs/358 P0：长程任务唯一状态（longhorizon_state.py 写/读；计划/计数/预算/租约/报告状态都在这一份 JSON 里）
     "longhorizon_state": "task.longhorizon_state.{task_id}",
 }

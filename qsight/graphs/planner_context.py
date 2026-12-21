@@ -53,6 +53,15 @@ async def intent_ledger(store: Any, task_id: str, settings: Any, *, min_total: i
         out += "- 待执行已超过并发闸门的 2 倍：本轮只补 1 条最有价值的方向即可。\n"
     out += ("- 每条意图都有结局才叫推进：能跑的跑掉，跑不动的在 finish_intent 里"
             "写清卡点，别让它们堆成「以后再说」。")
+    # docs/359 P1-2：取消原因 + family/retry 上限 + blocked/closed 不重派。
+    # 状态来自 intent_churn（复用 intent_dedupe 的六段键/取消原因口径）。
+    with contextlib.suppress(Exception):
+        from qsight.core import intent_churn as _churn
+
+        _churn_block = await _churn.planner_context(store, task_id, settings=settings,
+                                                    max_chars=900)
+        if _churn_block:
+            out += "\n\n" + _churn_block
     return out
 
 
@@ -261,7 +270,9 @@ async def efficiency(store: Any, task_id: str, *, min_tokens: int = 500_000) -> 
         return ""
     facts = await _one(store, "SELECT COUNT(*) c FROM exploration_nodes"
                               " WHERE task_id=? AND kind='fact'", (task_id,))
-    finds = await _one(store, "SELECT COUNT(*) c FROM findings WHERE task_id=?", (task_id,))
+    finds = await _one(
+        store, "SELECT COUNT(*) c FROM findings WHERE task_id=?"
+               " AND COALESCE(status,'') <> 'merged'", (task_id,))
     openf = await _one(store, "SELECT COUNT(*) c FROM exploration_nodes"
                               " WHERE task_id=? AND kind='intent' AND state='open'", (task_id,))
     per_m = used / 1_000_000
@@ -345,7 +356,9 @@ async def closure_priority(store: Any, task_id: str) -> str:
     conf = await _one(store, "SELECT COUNT(*) c FROM exploration_nodes WHERE task_id=?"
                              " AND kind='hypothesis' AND state='confirmed'", (task_id,))
     n_conf = int((conf or {})["c"] or 0)
-    fnd = await _one(store, "SELECT COUNT(*) c FROM findings WHERE task_id=?", (task_id,))
+    fnd = await _one(
+        store, "SELECT COUNT(*) c FROM findings WHERE task_id=?"
+               " AND COALESCE(status,'') <> 'merged'", (task_id,))
     n_fnd = int((fnd or {})["c"] or 0)
     cand = await _one(store, "SELECT COUNT(*) c FROM flag_candidates WHERE task_id=?"
                              " AND status IN ('pending','picked')", (task_id,))
@@ -376,7 +389,9 @@ async def conclusion_gap(store: Any, task_id: str, *, min_confirmed: int = 2) ->
     n_conf = int((conf or {})["c"] or 0)
     if n_conf < min_confirmed:
         return ""
-    finds = await _one(store, "SELECT COUNT(*) c FROM findings WHERE task_id=?", (task_id,))
+    finds = await _one(
+        store, "SELECT COUNT(*) c FROM findings WHERE task_id=?"
+               " AND COALESCE(status,'') <> 'merged'", (task_id,))
     if int((finds or {})["c"] or 0) > 0:
         return ""
     rows = []
@@ -721,6 +736,16 @@ async def _intent_gate_impl(store: Any, task_id: str, summary: str, *, family_ma
                                 "**这一条先换成侦察**（按目标形态给，不要自己写新路径）：\n"
                                 + recon_advice(_shape, _host))
 
+    # docs/359 P1-2：canonical dedupe / blocked-closed 不再重派 / 同键重试上限。
+    # family 上限仍由下面的规则 2 处理（保留维度菜单），这里只做键级 churn 控制。
+    with contextlib.suppress(Exception):
+        from qsight.core import intent_churn as _churn
+
+        _churn_ok, _churn_why = await _churn.gate(
+            store, task_id, text, family_max=family_max, check_family=False)
+        if not _churn_ok:
+            return (False, _churn_why)
+
     # 规则 2：同族单点验证已够多
     if urls or _re.search(r"((?:/[\w\-.$~%]+)+)", text):
         fam = _family_of(text)
@@ -969,7 +994,8 @@ async def convergence(store: Any, task_id: str, *, window: int = 80,
     d = await _one(store, """
         SELECT (SELECT COUNT(*) FROM exploration_nodes WHERE task_id=? AND kind='fact'
                    AND id >= ?) f,
-               (SELECT COUNT(*) FROM findings WHERE task_id=?) d,
+               (SELECT COUNT(*) FROM findings WHERE task_id=?
+                   AND COALESCE(status,'') <> 'merged') d,
                (SELECT COUNT(*) FROM exchanges WHERE task_id=? AND id >=
                    (SELECT COALESCE(MIN(id),0) FROM exchanges WHERE task_id=?)) e""",
                     (task_id, lo_id, task_id, task_id, task_id)) or {}
@@ -1149,6 +1175,7 @@ async def exploit_pairing(store: Any, task_id: str, *, limit: int = 4) -> str:
     rows = await _rows(store,
                        "SELECT id, title, severity, verify_state, evidence FROM findings"
                        " WHERE task_id=? AND severity IN ('critical','high')"
+                       " AND COALESCE(status,'') <> 'merged'"
                        " ORDER BY id DESC LIMIT ?", (task_id, limit))
     if not rows:
         return ""
@@ -1190,7 +1217,8 @@ async def static_dwell(store: Any, task_id: str, *, keep_min: int = 12,
         if mins < keep_min:
             return ""
         f = await store._fetchone(
-            "SELECT COUNT(*) c FROM findings WHERE task_id=?", (task_id,))
+            "SELECT COUNT(*) c FROM findings WHERE task_id=?"
+            " AND COALESCE(status,'') <> 'merged'", (task_id,))
         if int((f or {})["c"] or 0) > 0:
             return ""
         t = await store._fetchall(
@@ -1323,7 +1351,8 @@ async def effort_roi(store: Any, task_id: str) -> str:
     try:
         row = await store._fetchone(
             "SELECT (SELECT MIN(ts) FROM llm_records WHERE task_id=?) s,"
-            " (SELECT COUNT(*) FROM findings WHERE task_id=?) f,"
+            " (SELECT COUNT(*) FROM findings WHERE task_id=?"
+            "     AND COALESCE(status,'') <> 'merged') f,"
             " (SELECT COUNT(*) FROM flag_candidates WHERE task_id=?) fc,"
             " (SELECT COUNT(*) FROM exploration_nodes WHERE task_id=? AND kind='fact') fa",
             (task_id, task_id, task_id, task_id))

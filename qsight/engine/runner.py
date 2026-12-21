@@ -758,7 +758,8 @@ class TaskRunner:
 
             rows = await self.store._fetchall(
                 "SELECT id, title, severity, evidence FROM findings"
-                " WHERE task_id=? AND verify_state='verified' LIMIT 5", (self.task_id,))
+                " WHERE task_id=? AND verify_state='verified'"
+                " AND COALESCE(status,'') <> 'merged' LIMIT 5", (self.task_id,))
             if not rows:
                 return
             facts = await self.store._fetchall(

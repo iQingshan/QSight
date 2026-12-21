@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from typing import Any
 
@@ -26,6 +27,8 @@ class RetestState(TypedDict, total=False):
     messages: Annotated[list[Any], add_messages]
     verdict: str
     evidence: str
+    exchange_baseline: int
+    writeback: dict
 
 
 def parse_verdict(text: str) -> str:
@@ -146,6 +149,72 @@ def decide_verdict_with_finding(verdict_text: str, evidence: str, tool_text: str
     return v
 
 
+async def _retester_evidence(store: Any, task_id: str, *, baseline: int,
+                             evidence: str, tool_text: str) -> dict[str, Any]:
+    """Collect exchanges produced by the independent retester session.
+
+    The retester ToolContext has ``intent_id=0`` and its own HTTP session, so
+    only exchanges created after ``baseline`` with intent_id=0 are candidates.
+    Rows are narrowed to those whose URL / response body matches the finding's
+    key strings (or the tool output the model actually saw).  The returned
+    quotes are verbatim lines from the recorded response bodies.
+    """
+    keys = key_strings(evidence)
+    out: dict[str, Any] = {"rows": [], "quotes": [], "keys": [], "exchange_ids": []}
+    try:
+        raw = await store._fetchall(
+            "SELECT id, intent_id, method, url, status, req_body, resp_body"
+            " FROM exchanges WHERE task_id=? AND id>? ORDER BY id", (task_id, baseline))
+    except Exception:                                          # noqa: BLE001
+        raw = []
+    candidates: list[dict[str, Any]] = []
+    for r in raw or []:
+        row = dict(r)
+        if int(row.get("intent_id") or 0) != 0:
+            continue
+        candidates.append(row)
+    matched: list[dict[str, Any]] = []
+    for row in candidates:
+        blob = (str(row.get("url") or "") + "\n" + str(row.get("resp_body") or "")).lower()
+        if any(k.lower() in blob for k in keys):
+            matched.append(row)
+    if not matched:
+        for row in candidates:
+            url = str(row.get("url") or "")
+            body = str(row.get("resp_body") or "")
+            if (url and url in tool_text) or (
+                    len(body.strip()) >= 4 and body.strip()[:80] in tool_text):
+                matched.append(row)
+    # Keep the newest few evidence rows; older rows may be unrelated probes.
+    matched = matched[-6:]
+    keys_hit: list[str] = []
+    quotes: list[str] = []
+    for row in matched:
+        body = str(row.get("resp_body") or "")
+        url = str(row.get("url") or "")
+        for k in keys:
+            if k not in keys_hit and k.lower() in (body + "\n" + url).lower():
+                keys_hit.append(k)
+        for line in body.splitlines():
+            line = line.strip()
+            if len(line) < 4:
+                continue
+            if any(k.lower() in line.lower() for k in keys) or not quotes:
+                if line[:240] not in quotes:
+                    quotes.append(line[:240])
+            if len(quotes) >= 6:
+                break
+        if len(quotes) >= 6:
+            break
+    out["rows"] = matched
+    out["quotes"] = quotes[:6]
+    out["keys"] = keys_hit[:8]
+    out["exchange_ids"] = [int(row.get("id") or 0) for row in matched
+                           if int(row.get("id") or 0) > 0]
+    out["all_new"] = len(candidates)
+    return out
+
+
 def build_retester_graph(*, model: BaseChatModel, store: Any, ctx: ToolContext,
                          checkpointer: Any = None):
     tools = [t for t in build_worker_tools(ctx) if t.name in
@@ -156,6 +225,12 @@ def build_retester_graph(*, model: BaseChatModel, store: Any, ctx: ToolContext,
         fid = int(state["finding_id"])
         rows = await store.list_findings(None, limit=1000)
         rec = next((r for r in rows if r["id"] == fid), None) or {}
+        baseline = 0
+        with contextlib.suppress(Exception):
+            brow = await store._fetchone(
+                "SELECT COALESCE(MAX(id),0) AS m FROM exchanges WHERE task_id=?",
+                (str(rec.get("task_id") or ""),))
+            baseline = int(brow["m"] or 0) if brow is not None else 0
         system = (f"你是复测者。只验证一个结论：原漏洞是否仍可复现\n"
                   f"标题：{rec.get('title','')}\n等级：{rec.get('severity','')}\n证据：{rec.get('evidence','')[:1500]}\n"
                   "复现必须证明**利用/影响**，不是只拿 200 或关键词：认证/授权类要有「无会话 vs 有会话」"
@@ -165,6 +240,7 @@ def build_retester_graph(*, model: BaseChatModel, store: Any, ctx: ToolContext,
         rid = await store.record_retest_start(finding_id=fid, task_id=str(rec.get("task_id") or ""),
                                              note=str(state.get("note") or ""))
         return {"finding": rec, "retest_id": rid,
+                "exchange_baseline": baseline,
                 "messages": [SystemMessage(system), HumanMessage("开始复测。")]}
 
     async def agent(state: RetestState) -> dict[str, Any]:
@@ -178,41 +254,119 @@ def build_retester_graph(*, model: BaseChatModel, store: Any, ctx: ToolContext,
         text = str(getattr(msgs[-1], "content", "")) if msgs else ""
         tool_text = "\n".join(str(getattr(m, "content", "")) for m in msgs
                               if str(getattr(m, "type", "")) == "tool")
-        evidence = str((state.get("finding") or {}).get("evidence") or "")
-        _title = str((state.get("finding") or {}).get("title") or "")
+        finding = state.get("finding") or {}
+        evidence = str(finding.get("evidence") or "")
+        _title = str(finding.get("title") or "")
+        task_id = str(finding.get("task_id") or "")
         verdict = decide_verdict_with_finding(text, evidence, tool_text, _title)
         fid = int(state["finding_id"])
+        from qsight.core.proof_gate import (
+            promote_finding_from_verification, record_proof_gap,
+            record_verification_evidence)
+
+        # Exchanges created by this independent retester (intent_id=0, after
+        # load's baseline) are the audit evidence for the verdict.
+        evid = await _retester_evidence(
+            store, task_id, baseline=int(state.get("exchange_baseline") or 0),
+            evidence=evidence, tool_text=tool_text)
+        ex_ids = list(evid.get("exchange_ids") or [])
+        quotes = list(evid.get("quotes") or [])
+        keys_hit = list(evid.get("keys") or [])
+        keys_all = key_strings(evidence)
+        wb: dict[str, Any] = {}
         # docs/359 P1-3：fixed / open 是 disposition，不是 verify_state；且只有
         # proof-backed verified finding 才能被独立复测标 fixed（candidate 不得标 fixed）。
         status = "open"
         disp_result: dict = {}
         if verdict == "fixed":
-            disp_result = await store.set_finding_disposition(
-                str((state.get("finding") or {}).get("task_id") or ""), fid, "fixed",
-                independent_retest=True,
-                note=f"LLM 独立复测确认已修复：{text[:300]}")
-            status = "fixed" if disp_result.get("ok") else str(
-                disp_result.get("status") or "open")
-            if not disp_result.get("ok"):
-                from qsight.core.proof_gate import record_proof_gap
-
+            # Fix evidence must be attached to the finding even when the
+            # disposition gate refuses to mark a candidate fixed.
+            fixed_block = (
+                f"[retester 独立复测｜fixed]\n结论：{text[:500]}"
+                + ("\n" + " ".join(f"exchange:{x}" for x in ex_ids[:10]) if ex_ids else "")
+            )
+            await record_verification_evidence(
+                store, task_id, fid, source="retester.fixed", exchange_ids=ex_ids,
+                evidence_append=fixed_block, intent_id=0, worker="retester",
+                activity_title="复测证据回写（fixed）",
+                activity_body=f"finding #{fid} fixed verdict；"
+                              f"exchanges={ex_ids[:8]}；{text[:500]}")
+            if not tool_text.strip():
                 await record_proof_gap(
-                    store, str((state.get("finding") or {}).get("task_id") or ""), fid,
-                    source="retester.fixed",
-                    detail=str(disp_result.get("reason") or "fixed 需要 verified+proof"))
+                    store, task_id, fid, source="retester.fixed",
+                    detail="retester 判定已修复但没有任何工具输出/独立复测证据；"
+                           "不标 fixed。")
+                status = str(finding.get("disposition") or "open")
+                wb = {"finding_id": fid, "gate": "gap", "gap": "no_tool_evidence",
+                      "verify_state": str(finding.get("verify_state") or ""),
+                      "exchange_refs": [f"exchange:{x}" for x in ex_ids]}
+            else:
+                disp_result = await store.set_finding_disposition(
+                    task_id, fid, "fixed", independent_retest=True,
+                    note=f"LLM 独立复测确认已修复：{text[:300]}")
+                status = "fixed" if disp_result.get("ok") else str(
+                    disp_result.get("status") or "open")
+                if disp_result.get("ok"):
+                    wb = {"finding_id": fid, "gate": "fixed",
+                          "verify_state": str(disp_result.get("verify_state") or ""),
+                          "exchange_refs": [f"exchange:{x}" for x in ex_ids]}
+                else:
+                    await record_proof_gap(
+                        store, task_id, fid, source="retester.fixed",
+                        detail=str(disp_result.get("reason") or "fixed 需要 verified+proof"))
+                    wb = {"finding_id": fid, "gate": "gap", "gap": "fixed_requires_verified",
+                          "verify_state": str(disp_result.get("verify_state") or ""),
+                          "exchange_refs": [f"exchange:{x}" for x in ex_ids]}
         elif verdict == "reproduced":
-            disp_result = await store.set_finding_disposition(
-                str((state.get("finding") or {}).get("task_id") or ""), fid, "open",
-                independent_retest=True, note="LLM 独立复测仍可复现 → disposition=open")
+            # docs/359 P0-2: reproduced must go through the same proof bridge as
+            # verify_*: exchange refs + quotes -> proof gate -> store.verify_finding
+            # + ProofObject, else an explicit proof gap.
+            matched = bool(quotes) and (bool(keys_hit) or not keys_all)
+            positive = (f"独立 retester 会话（新 HTTP 客户端/空 cookie jar）重放仍可复现："
+                        f"{text[:500]}")[:900]
+            negative = ("独立复测未出现「关键串不在/不匹配/已修复」等负向结论；"
+                        "reproduced_ok/注入差分门槛已通过"
+                        + (f"；命中关键串 {keys_hit[:5]}" if keys_hit else ""))[:900]
+            oracle = ("独立会话重放 finding 证据中的最小请求，响应仍命中特异性关键串"
+                      + (f" {keys_hit[:5]}" if keys_hit else "")
+                      + f"（本次新增 exchange {ex_ids[:6]}）；"
+                      "HTTP 200 本身不构成证明，关键串/差分/结构判据才是 oracle。")[:1200]
+            wb = await promote_finding_from_verification(
+                store, task_id, fid, source="retester.reproduced",
+                intent_id=0, worker="retester",
+                note=f"LLM 独立复测仍可复现：{text[:300]}",
+                success_detail=f"独立 retester 复现 finding #{fid}：{text[:300]}",
+                positive=positive, negative=negative, oracle=oracle,
+                evidence_quotes="\n".join(quotes[:6]),
+                proof_level=(3 if matched else 0),
+                exchange_ids=ex_ids,
+                retests=[f"retester: verdict=reproduced, exchanges={ex_ids[:6]}, "
+                         f"keys={keys_hit[:5]}"],
+                verifier="retester:independent",
+                extra={"retester": True, "keys": keys_hit[:8],
+                       "exchanges": ex_ids[:8], "new_exchange_count":
+                       int(evid.get("all_new") or 0)})
+            if wb.get("gate") != "verified":
+                # Reproduced contradicts a pending fixed disposition even when
+                # the proof gate cannot promote to verified.
+                with contextlib.suppress(Exception):
+                    await store.set_finding_disposition(
+                        task_id, fid, "open", independent_retest=True,
+                        note="LLM 独立复测仍可复现 → disposition 重新打开（proof gap 另记）")
             status = "open"
         await store.audit("finding.retest.result", {"finding_id": fid, "verdict": verdict,
-                                                    "evidence": text[:500]})
+                                                    "evidence": text[:500],
+                                                    "writeback_gate": wb.get("gate", "")})
         await store.record_retest_result(retest_id=int(state.get("retest_id") or 0),
                                          finding_id=fid, verdict=verdict, status=status,
                                          evidence=text[:2000])
-        await store.add_activity(f"retest:{fid}", fid, 0, "retester", "复测结论",
-                                 f"{verdict}：{text[:300]}", kind="system")
-        return {"verdict": verdict, "evidence": text[:2000]}
+        wb_note = ("" if not wb else
+                   f"\n[回写] gate={wb.get('gate')} verify_state={wb.get('verify_state', '')}"
+                   + (f" gap={wb.get('gap')}" if wb.get("gap") else "")
+                   + (f" proof_id={wb.get('proof_id')}" if wb.get("proof_id") else ""))
+        await store.add_activity(task_id, 0, 0, "retester", "复测结论",
+                                 f"{verdict}：{text[:300]}{wb_note}", kind="system")
+        return {"verdict": verdict, "evidence": text[:2000], "writeback": wb}
 
     g = StateGraph(RetestState)
     g.add_node("load", load)

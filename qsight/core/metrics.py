@@ -41,7 +41,7 @@ async def task_metrics(store: Any, task_id: str) -> dict[str, Any]:
             " SUM(CASE WHEN COALESCE(report,'')<>'' THEN 1 ELSE 0 END) report,"
             " SUM(CASE WHEN lower(severity) IN ('critical','high') THEN 1 ELSE 0 END) high,"
             " SUM(CASE WHEN lower(severity)='medium' THEN 1 ELSE 0 END) medium"
-            " FROM findings WHERE task_id=?", (tid,))
+            " FROM findings WHERE task_id=? AND COALESCE(status,'') <> 'merged'", (tid,))
         if row:
             for k in f:
                 if k in row.keys():
@@ -166,7 +166,8 @@ async def overview(store: Any, *, limit_tasks: int = 200) -> dict[str, Any]:
         " SUM(CASE WHEN COALESCE(report,'')<>'' THEN 1 ELSE 0 END) report,"
         " SUM(CASE WHEN lower(severity) IN ('critical','high') THEN 1 ELSE 0 END) high,"
         " SUM(CASE WHEN lower(severity)='medium' THEN 1 ELSE 0 END) medium"
-        f" FROM findings WHERE task_id IN ({ph}) GROUP BY task_id", tuple(ids))
+        f" FROM findings WHERE task_id IN ({ph}) AND COALESCE(status,'') <> 'merged'"
+        " GROUP BY task_id", tuple(ids))
     fmap = {str(r["task_id"]): r for r in frows}
     crows = await rows(
         "SELECT task_id, COUNT(*) n FROM flag_candidates"

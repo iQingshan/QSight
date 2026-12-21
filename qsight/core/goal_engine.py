@@ -447,6 +447,7 @@ async def ensure_chain_goals(store: Any, task_id: str) -> int:
             "   verify_state='verified' OR COALESCE(impact_state,'')='impact-proven'"
             "   OR verify_state='candidate'"
             " )"
+            " AND COALESCE(status,'')<>'merged'"
             " ORDER BY CASE lower(trim(severity)) WHEN 'critical' THEN 0 WHEN 'high' THEN 1"
             " WHEN 'medium' THEN 2 ELSE 3 END, id DESC"
             " LIMIT 80", (tid,))
@@ -537,7 +538,8 @@ async def ensure_chain_goals(store: Any, task_id: str) -> int:
             _hit = await store._fetchone(
                 "SELECT COUNT(*) c FROM findings WHERE task_id=?"
                 " AND verify_state='verified'"
-                " AND COALESCE(impact_state,'')='impact-proven'", (tid,))
+                " AND COALESCE(impact_state,'')='impact-proven'"
+                " AND COALESCE(status,'')<>'merged'", (tid,))
             if int((_hit or {"c": 0})["c"] or 0) > 0:
                 await create_goal(
                     store, tid,
@@ -627,6 +629,7 @@ async def dispatch_goal_intents(store: Any, task_id: str, *, limit: int = 1,
                     "SELECT id,title,severity,status,verify_state,impact_state,evidence,traffic_refs"
                     " FROM findings WHERE task_id=? AND verify_state='verified'"
                     " AND impact_state='impact-proven'"
+                    " AND COALESCE(status,'')<>'merged'"
                     " ORDER BY CASE lower(severity) WHEN 'critical' THEN 0"
                     " WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, id DESC LIMIT 1",
                     (tid,))

@@ -54,8 +54,8 @@ async def stalled(store: Any, task_id: str) -> dict:
                              " WHERE task_id=? AND kind='hypothesis' AND state='confirmed'",
                       (task_id,))
     n_conf = int((conf or {})["c"] or 0)
-    fnd = await _one(store, "SELECT COUNT(*) c, MIN(created_at) t FROM findings WHERE task_id=?",
-                     (task_id,))
+    fnd = await _one(store, "SELECT COUNT(*) c, MIN(created_at) t FROM findings WHERE task_id=?"
+                            " AND COALESCE(status,'') <> 'merged'", (task_id,))
     n_fnd = int((fnd or {})["c"] or 0)
     cand = await _one(store, "SELECT COUNT(*) c, MIN(created_at) t FROM flag_candidates"
                              " WHERE task_id=? AND status IN ('pending','picked')", (task_id,))

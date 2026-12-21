@@ -1338,7 +1338,8 @@ async def _dispatch_coverage(ctx: Any, store: Any, task_id: str, *, deep: bool =
     # ③ 同模式横向
     rows = await store._fetchall(
         "SELECT id, title, severity, evidence, repro, verify_note FROM findings"
-        " WHERE task_id=? ORDER BY id DESC LIMIT 20", (task_id,))
+        " WHERE task_id=? AND COALESCE(status,'')<>'merged'"
+        " ORDER BY id DESC LIMIT 20", (task_id,))
     if deep:
         rows = []                      # 深度模式：不再横向铺同模式
     for f in rows or []:
@@ -1582,6 +1583,7 @@ async def _dispatch_coverage(ctx: Any, store: Any, task_id: str, *, deep: bool =
     up_rows = await store._fetchall(
         "SELECT id, title, severity, evidence, repro, verify_note FROM findings"
         " WHERE task_id=? AND COALESCE(status,'open')<>'closed'"
+        " AND COALESCE(status,'')<>'merged'"
         " ORDER BY id DESC LIMIT 30", (task_id,))
     for f in up_rows or []:
         # docs/325 P1-6：只有 high/medium/critical 才自动进入升级链；low/info 必须
@@ -1839,7 +1841,8 @@ async def _dispatch_chain_steps(store: Any, task_id: str,
                     if _u.startswith("http") and _u not in _urls:
                         _urls.append(_u)
                 for _fr in await store._fetchall(
-                        "SELECT evidence FROM findings WHERE task_id=? ORDER BY id DESC LIMIT 5",
+                        "SELECT evidence FROM findings WHERE task_id=?"
+                        " AND COALESCE(status,'')<>'merged' ORDER BY id DESC LIMIT 5",
                         (task_id,)):
                     _urls += [u for u in _pk2.urls_in({"evidence": _fr["evidence"] or ""})
                               if u not in _urls]
@@ -2776,7 +2779,8 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                     _t1 = _dt.datetime.fromisoformat(_now().replace("Z", "+00:00"))
                     for _r in await store._fetchall(
                             "SELECT id, created_at FROM findings WHERE task_id=?"
-                            " AND verify_state='candidate'", (task_id,)):
+                            " AND verify_state='candidate'"
+                            " AND COALESCE(status,'')<>'merged'", (task_id,)):
                         try:
                             _t0 = _dt.datetime.fromisoformat(
                                 str(_r["created_at"]).replace("Z", "+00:00"))
@@ -3064,7 +3068,8 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                        if str(g.get("goal_kind") or "") in ("delivery", "flag")]
                 _hf = await store._fetchone(
                     "SELECT COUNT(*) c FROM findings WHERE task_id=?"
-                    " AND COALESCE(impact_state,'')='impact-proven'", (task_id,))
+                    " AND COALESCE(impact_state,'')='impact-proven'"
+                    " AND COALESCE(status,'')<>'merged'", (task_id,))
                 _delivery_pending = bool(_dg or int((_hf or {"c": 0})["c"] or 0) > 0)
         if _delivery_pending:
             system += (
@@ -3836,6 +3841,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             _vrow_all = await store._fetchall(
                 "SELECT id, title, severity, evidence, repro, verify_note FROM findings"
                 " WHERE task_id=? AND verify_state='verified'"
+                " AND COALESCE(status,'')<>'merged'"
                 " ORDER BY id DESC LIMIT 20", (task_id,))
             from qsight.core import goal_engine as _ge_sec_v
 
@@ -4101,7 +4107,8 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             if not _engMC.is_bench(ctx) and _cov is not None:
                 _fr = await store._fetchall(
                     "SELECT id, title, severity, evidence, repro, verify_note FROM findings"
-                    " WHERE task_id=? ORDER BY id DESC LIMIT 20",
+                    " WHERE task_id=? AND COALESCE(status,'')<>'merged'"
+                    " ORDER BY id DESC LIMIT 20",
                     (task_id,))
                 for _f in _fr or []:
                     from qsight.core import goal_engine as _ge_sec_mc
@@ -4141,7 +4148,8 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
 
             if not _engR.is_bench(ctx):
                 _fc = await store._fetchone(
-                    "SELECT COUNT(*) n FROM findings WHERE task_id=?", (task_id,))
+                    "SELECT COUNT(*) n FROM findings WHERE task_id=?"
+                    " AND COALESCE(status,'')<>'merged'", (task_id,))
                 _rep = await store._fetchone(
                     "SELECT COUNT(*) n FROM exploration_nodes WHERE task_id=? AND kind='intent'"
                     " AND (summary LIKE '%结论%' OR summary LIKE '%报告%')", (task_id,))

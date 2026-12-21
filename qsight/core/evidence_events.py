@@ -23,11 +23,32 @@ dropped silently)::
     claim_supported / claim_contradicted
     oracle_changed
 
-Storage keys (see ``qsight.core.state_keys``)::
+Storage (docs/359 storage fix)
+------------------------------
+The authoritative stream, projections and head now live in dedicated SQLite
+tables (``evidence_events`` / ``evidence_event_archive`` /
+``evidence_event_heads`` / ``evidence_event_projections`` /
+``evidence_event_planner_buffers``, see
+``qsight.core.evidence_event_store``).  The historical settings keys are kept
+as **lightweight metadata only** (head / projection summaries); they never
+carry the event list or the full audit history again::
 
-    task.evidence_events.<task_id>                 # append-only stream (source of truth)
-    task.evidence_events.<task_id>.planner_view    # derived, cached read model
-    task.evidence_events.<task_id>.audit_view      # derived, cached read model
+    task.evidence_events.<task_id>                 # lightweight stream head
+    task.evidence_events.<task_id>.planner_view    # planner projection metadata
+    task.evidence_events.<task_id>.audit_view      # audit projection metadata
+
+Legacy databases whose settings still contain the old large JSON payload are
+migrated lazily (and eagerly at ``Store.init`` via
+``migrate_from_settings``): the stream events are imported with their original
+hash chain, old projections are rebuilt from the imported events, and the old
+settings values are replaced with the lightweight metadata.  All public
+functions remain compatible; on a non-SQL fake store they transparently fall
+back to the old settings-JSON behaviour.
+
+Retention is bounded: appends auto-rotate old rows into
+``evidence_event_archive`` (audit history is kept, never deleted), and the
+planner snapshot ring buffer is pruned.  ``rotate()`` / ``compact()`` and the
+CLI ``python -m qsight.core.evidence_events`` expose these controls.
 
 The stream is never rewritten in place: appends only add a new event carrying
 the previous event's hash, and each event keeps its original payload.  The
@@ -59,6 +80,12 @@ Public API
 ``sync_from_store(store, task_id)``
     Idempotent backfill: mirror current intents / facts / hypotheses / oracle
     failure state into the stream (dedupe-keyed, so repeated calls are no-ops).
+``migrate_from_settings(store, task_id=None)``
+    One-shot / idempotent migration of legacy settings JSON into the tables.
+``rotate(store, task_id=None, keep_hot=...)`` / ``compact(...)``
+    Archive old hot events (keeping audit complete) and prune old planner buffers.
+``storage_stats(store, task_id=None)``
+    Read-only storage diagnostics (counts, bytes, legacy detection).
 
 Every read/projection helper is failure-tolerant: a missing/odd setting or a
 broken stream degrades to an empty projection rather than raising.  Writes are
@@ -77,6 +104,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from qsight.core import state_keys as _sk
+from qsight.core import evidence_event_store as _evs
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -94,6 +122,7 @@ __all__ = [
     "append_event",
     "append",
     "record",
+    "append_many",
     "list_events",
     "get_stream",
     "is_empty",
@@ -116,6 +145,23 @@ __all__ = [
     "render_planner_view",
     "render_planner_hint",
     "sync_from_store",
+    "migrate_from_settings",
+    "migrate_legacy_settings",
+    "migrate_settings",
+    "rotate",
+    "rotate_events",
+    "archive_old_events",
+    "compact",
+    "compact_events",
+    "compact_and_rotate",
+    "rotate_stream",
+    "storage_stats",
+    "planner_view_meta",
+    "audit_view_meta",
+    "stream_head_meta",
+    "DEFAULT_HOT_LIMIT",
+    "DEFAULT_KEEP_HOT",
+    "DEFAULT_PLANNER_BUFFERS",
 ]
 
 SCHEMA_VERSION = 1
@@ -139,6 +185,11 @@ MAX_PLANNER_INTENTS = 20
 MAX_PLANNER_EVIDENCE = 20
 MAX_PLANNER_CLAIMS = 30
 MAX_PLANNER_RECENT = 8
+
+#: docs/359 storage retention defaults (overridable via ``Settings``).
+DEFAULT_HOT_LIMIT = _evs.DEFAULT_HOT_LIMIT
+DEFAULT_KEEP_HOT = _evs.DEFAULT_KEEP_HOT
+DEFAULT_PLANNER_BUFFERS = _evs.DEFAULT_PLANNER_BUFFERS
 
 _ACTIVE_INTENT_STATES = frozenset({"open", "running", "claimed", "pending", "new", ""})
 _TERMINAL_INTENT_STATES = frozenset({
@@ -164,6 +215,29 @@ def planner_view_key(task_id: Any) -> str:
 
 def audit_view_key(task_id: Any) -> str:
     return _sk.task_key("evidence_events_audit_view", str(task_id or "").strip())
+
+
+def planner_view_alias_key(task_id: Any) -> str:
+    """docs/359 top-level alias key (same lightweight metadata as ``.planner_view``)."""
+    return _sk.task_key("evidence_events_planner_view_alias", str(task_id or "").strip())
+
+
+def _retention(store: Any) -> tuple[int, int, int]:
+    """Return ``(hot_limit, keep_hot, planner_buffers)`` from Settings or defaults."""
+    st = getattr(store, "settings", None)
+
+    def _get(name: str, default: int) -> int:
+        raw = getattr(st, name, None) if st is not None else None
+        try:
+            return max(0, int(raw)) if raw is not None else max(0, int(default))
+        except Exception:                                        # noqa: BLE001
+            return max(0, int(default))
+
+    return (
+        _get("evidence_events_hot_limit", DEFAULT_HOT_LIMIT),
+        _get("evidence_events_keep_hot", DEFAULT_KEEP_HOT),
+        _get("evidence_events_planner_buffers", DEFAULT_PLANNER_BUFFERS),
+    )
 
 
 _LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
@@ -319,13 +393,115 @@ def _coerce_stream(raw: Any, task_id: str = "") -> dict[str, Any]:
     }
 
 
-async def _load_stream(store: Any, task_id: str) -> dict[str, Any]:
+async def _load_stream_legacy(store: Any, task_id: str) -> dict[str, Any]:
+    """Old settings-JSON reader (kept for non-SQL/fake stores and migration)."""
     raw: Any = None
     try:
         raw = await store.get_setting(stream_key(task_id), None)
     except Exception:                                            # noqa: BLE001
         raw = None
     return _coerce_stream(raw, task_id)
+
+
+def _event_from_row(row: Any) -> dict[str, Any] | None:
+    """Rebuild a full event dict from a storage row (``body`` is authoritative)."""
+    d = dict(row) if isinstance(row, Mapping) else {}
+    raw = _loads(d.get("body"), None)
+    if not isinstance(raw, Mapping):
+        raw = {k: d.get(k) for k in (
+            "seq", "id", "kind", "ts", "actor", "ref", "payload", "dedupe_key",
+            "prev_hash", "hash") if k in d}
+        if isinstance(raw.get("payload"), str):
+            raw["payload"] = _loads(raw.get("payload"), {})
+    if isinstance(raw.get("payload"), str):
+        raw["payload"] = _loads(raw.get("payload"), {})
+    return _coerce_event(raw)
+
+
+def _stream_from_head(head: Mapping[str, Any] | None, events: list[dict[str, Any]],
+                      task_id: str) -> dict[str, Any]:
+    h = head if isinstance(head, Mapping) else {}
+    evs = sorted((dict(e) for e in events), key=lambda e: _int(e.get("seq")))
+    seq = max([_int(h.get("seq")), len(evs), *(e.get("seq") or 0 for e in evs)])
+    last = evs[-1] if evs else {}
+    first = evs[0] if evs else {}
+    return {
+        "schema": SCHEMA_VERSION,
+        "task_id": str(task_id or ""),
+        "seq": seq,
+        "event_count": len(evs),
+        "updated_at": str(h.get("updated_at") or last.get("ts") or ""),
+        "events": evs,
+        "storage": "sqlite",
+        "head_hash": str(h.get("head_hash") or last.get("hash") or GENESIS_HASH),
+        "first_seq": _int(h.get("first_seq")) or _int(first.get("seq")),
+        "last_seq": _int(h.get("last_seq")) or _int(last.get("seq")),
+        "archived_count": _int(h.get("archived_count")),
+        "archived_through_seq": _int(h.get("archived_through_seq")),
+        "migrated_from_settings": bool(h.get("migrated_from_settings")),
+        "migrated_at": str(h.get("migrated_at") or ""),
+        "compacted_at": str(h.get("compacted_at") or ""),
+    }
+
+
+def _is_head_meta_doc(doc: Any) -> bool:
+    """True for the new lightweight settings document (never contains ``events``)."""
+    return (
+        isinstance(doc, Mapping)
+        and "events" not in doc
+        and str(doc.get("storage") or "").startswith("sqlite")
+    )
+
+
+async def _load_stream_sql(store: Any, task_id: str) -> dict[str, Any]:
+    head = await _evs.head(store, task_id)
+    rows = await _evs.event_rows(store, task_id)
+    events: list[dict[str, Any]] = []
+    for row in rows:
+        ev = _event_from_row(row)
+        if ev is not None:
+            events.append(ev)
+    return _stream_from_head(head, events, task_id)
+
+
+_MIGRATING: set[tuple[int, str]] = set()
+
+
+async def _ensure_task_migrated(store: Any, task_id: str) -> None:
+    """Lazily import a task's legacy settings JSON when the tables are empty."""
+    if not _evs.sql_available(store):
+        return
+    key = (id(store), str(task_id or ""))
+    if key in _MIGRATING:
+        return
+    head = await _evs.head(store, task_id)
+    raw: Any = None
+    with contextlib.suppress(Exception):
+        raw = await store.get_setting(stream_key(task_id), None)
+    if raw is None:
+        # A head row exists only after a write/migration; nothing to import.
+        return
+    if _is_head_meta_doc(raw) and head is not None:
+        return
+    if head is not None and _int(head.get("seq")) > 0 and _is_head_meta_doc(raw):
+        return
+    if head is not None and _int(head.get("seq")) > 0:
+        # Events already exist in SQL but settings are still old: only rewrite
+        # the metadata (migration is idempotent and keeps existing rows).
+        pass
+    _MIGRATING.add(key)
+    try:
+        await migrate_from_settings(store, task_id)
+    finally:
+        _MIGRATING.discard(key)
+
+
+async def _load_stream(store: Any, task_id: str) -> dict[str, Any]:
+    """Load the full logical stream (hot + archive) for a task."""
+    if _evs.sql_available(store):
+        await _ensure_task_migrated(store, task_id)
+        return await _load_stream_sql(store, task_id)
+    return await _load_stream_legacy(store, task_id)
 
 
 def _canonical_event(event: Mapping[str, Any]) -> str:
@@ -396,8 +572,175 @@ def _append_locked(stream: dict[str, Any], task_id: str, kind: str, payload: Any
     return event
 
 
-async def _persist_stream(store: Any, task_id: str, stream: Mapping[str, Any]) -> None:
-    await store.set_setting(stream_key(task_id), dict(stream))
+def stream_head_meta(stream: Mapping[str, Any] | None, task_id: Any = "") -> dict[str, Any]:
+    """Build the lightweight stream head mirrored into the old settings key.
+
+    Contains counters / chain head / archive watermarks only -- never the
+    ``events`` list (docs/359: settings must stay lightweight).
+    """
+    s = stream if isinstance(stream, Mapping) else {}
+    events = s.get("events") if isinstance(s.get("events"), list) else []
+    seq = _int(s.get("seq"))
+    count = _int(s.get("event_count"))
+    if not count:
+        count = len(events)
+    first_seq = _int(s.get("first_seq"))
+    last_seq = _int(s.get("last_seq"))
+    if not first_seq and events:
+        first_seq = min(_int(e.get("seq")) for e in events)
+    if not last_seq:
+        last_seq = seq or max((_int(e.get("seq")) for e in events), default=0)
+    head_hash = str(s.get("head_hash") or "")
+    if not head_hash:
+        head_hash = str(events[-1].get("hash") or "") if events else GENESIS_HASH
+    meta: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "task_id": str(task_id or s.get("task_id") or ""),
+        "seq": seq,
+        "event_count": count,
+        "first_seq": first_seq,
+        "last_seq": last_seq,
+        "updated_at": str(s.get("updated_at") or ""),
+        "head_hash": head_hash or GENESIS_HASH,
+        "archived_count": _int(s.get("archived_count")),
+        "archived_through_seq": _int(s.get("archived_through_seq")),
+        "storage": "sqlite:evidence_events",
+    }
+    if s.get("migrated_from_settings"):
+        meta["migrated_from_settings"] = True
+        meta["migrated_at"] = str(s.get("migrated_at") or "")
+    return meta
+
+
+def planner_view_meta(view: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Compact planner projection metadata for the settings mirror.
+
+    Keeps counters, headline, oracle state and bounded conflict/needs-recheck
+    id lists so existing diagnostic readers work; drops the item arrays and the
+    "recent" buffer (the full view lives in ``evidence_event_projections``).
+    """
+    v = view if isinstance(view, Mapping) else {}
+    ints = v.get("intents") if isinstance(v.get("intents"), Mapping) else {}
+    evs = v.get("evidence") if isinstance(v.get("evidence"), Mapping) else {}
+    claims = v.get("claims") if isinstance(v.get("claims"), Mapping) else {}
+    oracle = v.get("oracle") if isinstance(v.get("oracle"), Mapping) else {}
+    counts = v.get("counts") if isinstance(v.get("counts"), Mapping) else {}
+    oracle_meta = {k: oracle.get(k) for k in
+                   ("state", "stable", "kind", "reason", "seq", "changes")
+                   if oracle.get(k) not in (None, "")}
+    return {
+        "schema": _int(v.get("schema")) or SCHEMA_VERSION,
+        "view": "planner_view",
+        "task_id": str(v.get("task_id") or ""),
+        "source_seq": _int(v.get("source_seq")),
+        "generated_at": str(v.get("generated_at") or ""),
+        "event_count": _int(v.get("event_count")),
+        "headline": str(v.get("headline") or ""),
+        "intents": {
+            "counts": dict(ints.get("counts") or {}),
+            "active_count": len(_seq(ints.get("active"))),
+            "recent_completed_count": len(_seq(ints.get("recent_completed"))),
+        },
+        "evidence": {
+            "counts": dict(evs.get("counts") or {}),
+            "active_count": len(_seq(evs.get("active"))),
+            "invalidated_count": len(_seq(evs.get("invalidated"))),
+        },
+        "claims": {
+            "counts": dict(claims.get("counts") or {}),
+            "conflicts": [str(x) for x in _seq(claims.get("conflicts"))][:10],
+            "needs_recheck": [str(x) for x in _seq(claims.get("needs_recheck"))][:10],
+        },
+        "oracle": oracle_meta,
+        "counts": {"by_kind": dict(counts.get("by_kind") or {}),
+                   "event_count": _int(counts.get("event_count"))},
+        "storage": "sqlite:evidence_event_projections",
+    }
+
+
+def audit_view_meta(view: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Compact audit projection metadata for the settings mirror."""
+    v = view if isinstance(view, Mapping) else {}
+    events = v.get("events") if isinstance(v.get("events"), list) else []
+    chain = v.get("chain") if isinstance(v.get("chain"), Mapping) else {}
+    gaps = [x for x in _seq(v.get("gaps"))][:50]
+    return {
+        "schema": _int(v.get("schema")) or SCHEMA_VERSION,
+        "view": "audit_view",
+        "task_id": str(v.get("task_id") or ""),
+        "source_seq": _int(v.get("source_seq")),
+        "generated_at": str(v.get("generated_at") or ""),
+        "append_only": True,
+        "total": _int(v.get("total")) or len(events),
+        "events_count": len(events),
+        "by_kind": dict(v.get("by_kind") or {}),
+        "by_actor": dict(v.get("by_actor") or {}),
+        "first_seq": _int(v.get("first_seq")),
+        "last_seq": _int(v.get("last_seq")),
+        "first_ts": str(v.get("first_ts") or ""),
+        "last_ts": str(v.get("last_ts") or ""),
+        "gaps": gaps,
+        "gaps_count": len(_seq(v.get("gaps"))),
+        "chain": dict(chain),
+        "truncated": bool(v.get("truncated")),
+        "storage": "sqlite:evidence_event_projections",
+    }
+
+
+async def _mirror_settings_meta(store: Any, task_id: str, stream: Mapping[str, Any], *,
+                                planner: Mapping[str, Any] | None = None,
+                                audit: Mapping[str, Any] | None = None) -> None:
+    """Write the four lightweight evidence settings documents (best-effort)."""
+    tid = str(task_id)
+    with contextlib.suppress(Exception):
+        await store.set_setting(stream_key(tid), stream_head_meta(stream, tid))
+    if planner is not None:
+        meta = planner_view_meta(planner)
+        with contextlib.suppress(Exception):
+            await store.set_setting(planner_view_key(tid), dict(meta))
+            await store.set_setting(planner_view_alias_key(tid), dict(meta))
+    if audit is not None:
+        with contextlib.suppress(Exception):
+            await store.set_setting(audit_view_key(tid), audit_view_meta(audit))
+
+
+async def _persist_stream(store: Any, task_id: str, stream: dict[str, Any],
+                          new_events: Iterable[Mapping[str, Any]] | None = None) -> dict[str, Any] | None:
+    """Persist the stream: SQL tables when available, else legacy settings JSON.
+
+    ``new_events`` is the list appended in this pass; when omitted the rows
+    whose seq is not in the tables yet are derived from ``stream["events"]``.
+    Returns the refreshed SQL head (or ``None`` for the legacy fallback).
+    """
+    tid = str(task_id)
+    if not _evs.sql_available(store):
+        await store.set_setting(stream_key(tid), dict(stream))
+        return None
+    evs: list[Mapping[str, Any]] | None = None
+    if new_events is None:
+        existing = {_int(r.get("seq")) for r in await _evs.event_rows(store, tid)}
+        evs = [e for e in stream.get("events") or []
+               if _int(e.get("seq")) not in existing]
+    else:
+        evs = list(new_events)
+    hot_limit, keep_hot, _buffers = _retention(store)
+    result = await _evs.append_events(
+        store, tid, evs, hot_limit=hot_limit, keep_hot=keep_hot,
+        updated_at=str(stream.get("updated_at") or ""))
+    head = result.get("head") or {}
+    if head:
+        stream["seq"] = _int(head.get("seq"))
+        stream["event_count"] = len(stream.get("events") or [])
+        stream["updated_at"] = str(head.get("updated_at") or stream.get("updated_at") or "")
+        stream["head_hash"] = str(head.get("head_hash") or "")
+        stream["first_seq"] = _int(head.get("first_seq"))
+        stream["last_seq"] = _int(head.get("last_seq"))
+        stream["archived_count"] = _int(head.get("archived_count"))
+        stream["archived_through_seq"] = _int(head.get("archived_through_seq"))
+        stream["migrated_from_settings"] = bool(head.get("migrated_from_settings"))
+        stream["migrated_at"] = str(head.get("migrated_at") or "")
+        stream["compacted_at"] = str(head.get("compacted_at") or "")
+    return head
 
 
 async def append_event(store: Any, task_id: Any, kind: str, payload: Any = None, *,
@@ -426,10 +769,13 @@ async def append_event(store: Any, task_id: Any, kind: str, payload: Any = None,
         event = _append_locked(stream, tid, k, payload, actor=actor, ref=ref,
                                dedupe_key=dkey, ts=ts)
         assert event is not None
-        await _persist_stream(store, tid, stream)
+        await _persist_stream(store, tid, stream, new_events=[event])
         if project:
             with contextlib.suppress(Exception):
                 await _write_views(store, tid, stream)
+        else:
+            with contextlib.suppress(Exception):
+                await store.set_setting(stream_key(tid), stream_head_meta(stream, tid))
         return dict(event)
 
 
@@ -458,10 +804,13 @@ async def append_many(store: Any, task_id: Any, records: Iterable[Mapping[str, A
                 dedupe_key=str(item.get("dedupe_key") or ""), ts=item.get("ts"))
             if event is not None:
                 out.append(dict(event))
-        await _persist_stream(store, tid, stream)
+        await _persist_stream(store, tid, stream, new_events=out)
         if project:
             with contextlib.suppress(Exception):
                 await _write_views(store, tid, stream)
+        else:
+            with contextlib.suppress(Exception):
+                await store.set_setting(stream_key(tid), stream_head_meta(stream, tid))
     return out
 
 
@@ -471,6 +820,16 @@ async def list_events(store: Any, task_id: Any, *, kind: str = "",
     tid = str(task_id or "").strip()
     if not tid:
         return []
+    if _evs.sql_available(store):
+        await _ensure_task_migrated(store, tid)
+        rows = await _evs.event_rows(store, tid, kind=kind, limit=limit,
+                                     ascending=ascending)
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            ev = _event_from_row(row)
+            if ev is not None:
+                out.append(ev)
+        return out
     stream = await _load_stream(store, tid)
     evs = [dict(e) for e in stream["events"]]
     if kind:
@@ -502,6 +861,13 @@ async def is_empty(store: Any, task_id: Any) -> bool:
     tid = str(task_id or "").strip()
     if not tid:
         return True
+    if _evs.sql_available(store):
+        await _ensure_task_migrated(store, tid)
+        head = await _evs.head(store, tid)
+        if head is not None:
+            return _int(head.get("event_count")) == 0
+        rows = await _evs.event_rows(store, tid, limit=1)
+        return not rows
     stream = await _load_stream(store, tid)
     return not stream["events"]
 
@@ -952,12 +1318,24 @@ def _view_is_fresh(cached: Any, stream: Mapping[str, Any]) -> bool:
 async def _write_views(store: Any, task_id: str, stream: Mapping[str, Any]) -> dict[str, Any]:
     now = _now_iso()
     events = list(stream.get("events") or [])
-    planner = fold_planner_view(events, task_id=task_id, source_seq=_int(stream.get("seq")),
+    seq = _int(stream.get("seq"))
+    planner = fold_planner_view(events, task_id=task_id, source_seq=seq,
                                 generated_at=now)
-    audit = fold_audit_view(events, task_id=task_id, source_seq=_int(stream.get("seq")),
+    audit = fold_audit_view(events, task_id=task_id, source_seq=seq,
                             generated_at=now)
-    await store.set_setting(planner_view_key(task_id), planner)
-    await store.set_setting(audit_view_key(task_id), audit)
+    if _evs.sql_available(store):
+        _hot, _keep, buffers = _retention(store)
+        await _evs.save_projection(
+            store, task_id, "planner_view", source_seq=seq, generated_at=now,
+            payload=planner, planner_buffer=True, keep_buffers=buffers)
+        await _evs.save_projection(
+            store, task_id, "audit_view", source_seq=seq, generated_at=now,
+            payload=audit)
+        await _mirror_settings_meta(store, task_id, stream, planner=planner, audit=audit)
+    else:
+        # Legacy non-SQL fallback (fake stores in tests): full documents in settings.
+        await store.set_setting(planner_view_key(task_id), planner)
+        await store.set_setting(audit_view_key(task_id), audit)
     return {"planner_view": planner, "audit_view": audit}
 
 
@@ -987,6 +1365,24 @@ async def ensure_stream(store: Any, task_id: Any) -> dict[str, Any]:
     tid = str(task_id or "").strip()
     if not tid:
         return {"task_id": "", "seq": 0, "event_count": 0, "created": False}
+    if _evs.sql_available(store):
+        async with _lock_for(store, tid):
+            await _ensure_task_migrated(store, tid)
+            head = await _evs.head(store, tid)
+            created = False
+            if head is None:
+                head = await _evs.refresh_head(store, tid)
+                created = True
+            raw: Any = None
+            with contextlib.suppress(Exception):
+                raw = await store.get_setting(stream_key(tid), None)
+            if created or not _is_head_meta_doc(raw):
+                with contextlib.suppress(Exception):
+                    await store.set_setting(
+                        stream_key(tid),
+                        stream_head_meta({**head, "events": []}, tid))
+            return {"task_id": tid, "seq": _int(head.get("seq")),
+                    "event_count": _int(head.get("event_count")), "created": created}
     async with _lock_for(store, tid):
         raw: Any = None
         with contextlib.suppress(Exception):
@@ -1005,6 +1401,21 @@ async def planner_view(store: Any, task_id: Any, *, refresh: bool = False) -> di
     tid = str(task_id or "").strip()
     if not tid:
         return fold_planner_view([])
+    if _evs.sql_available(store):
+        await _ensure_task_migrated(store, tid)
+        head = await _evs.head(store, tid)
+        head_seq = _int(head.get("seq")) if head is not None else 0
+        if not refresh:
+            cached = await _evs.get_projection(store, tid, "planner_view")
+            if cached is not None and _view_is_fresh(
+                    cached.get("payload"), {"seq": head_seq}):
+                return dict(cached.get("payload") or {})
+        stream = await _load_stream(store, tid)
+        if not stream["events"]:
+            return fold_planner_view([], task_id=tid, source_seq=head_seq,
+                                     generated_at=_now_iso())
+        views = await _write_views(store, tid, stream)
+        return views["planner_view"]
     stream = await _load_stream(store, tid)
     if not refresh:
         cached: Any = None
@@ -1024,6 +1435,25 @@ async def audit_view(store: Any, task_id: Any, *, refresh: bool = False,
     tid = str(task_id or "").strip()
     if not tid:
         return fold_audit_view([], limit=limit or MAX_AUDIT_EVENTS)
+    if _evs.sql_available(store):
+        await _ensure_task_migrated(store, tid)
+        head = await _evs.head(store, tid)
+        head_seq = _int(head.get("seq")) if head is not None else 0
+        if limit is not None:
+            stream = await _load_stream(store, tid)
+            return fold_audit_view(stream["events"], task_id=tid, source_seq=head_seq,
+                                   generated_at=_now_iso(), limit=limit)
+        if not refresh:
+            cached = await _evs.get_projection(store, tid, "audit_view")
+            if cached is not None and _view_is_fresh(
+                    cached.get("payload"), {"seq": head_seq}):
+                return dict(cached.get("payload") or {})
+        stream = await _load_stream(store, tid)
+        if not stream["events"]:
+            return fold_audit_view([], task_id=tid, source_seq=head_seq,
+                                   generated_at=_now_iso())
+        views = await _write_views(store, tid, stream)
+        return views["audit_view"]
     stream = await _load_stream(store, tid)
     if limit is not None:
         return fold_audit_view(stream["events"], task_id=tid, source_seq=_int(stream["seq"]),
@@ -1295,6 +1725,7 @@ async def sync_from_store(store: Any, task_id: Any, *, max_intents: int = 200,
     async with _lock_for(store, tid):
         stream = await _load_stream(store, tid)
         events: list[dict[str, Any]] = stream["events"]
+        appended: list[dict[str, Any]] = []
 
         def _add(kind: str, payload: dict[str, Any], *, dedupe: str, actor: str = "system",
                  ref: str = "", ts: str | None = None) -> None:
@@ -1307,6 +1738,7 @@ async def sync_from_store(store: Any, task_id: Any, *, max_intents: int = 200,
                 stats["skipped"] += 1
             else:
                 stats["appended"] += 1
+                appended.append(dict(ev))
 
         # ---- intents ----
         try:
@@ -1436,9 +1868,314 @@ async def sync_from_store(store: Any, task_id: Any, *, max_intents: int = 200,
 
         if stats["appended"]:
             stream["updated_at"] = _now_iso()
-            await _persist_stream(store, tid, stream)
+            await _persist_stream(store, tid, stream, new_events=appended)
             with contextlib.suppress(Exception):
                 await _write_views(store, tid, stream)
         stats["seq"] = _int(stream.get("seq"))
         stats["event_count"] = len(events)
     return stats
+
+
+# --------------------------------------------------------------------------- #
+# docs/359 storage fix: legacy settings migration + bounded retention
+# --------------------------------------------------------------------------- #
+async def _legacy_settings_docs(store: Any, task_id: str = "") -> dict[str, dict[str, Any]]:
+    """Group legacy evidence settings rows by task: ``{tid: {kind: raw_value}}``."""
+    try:
+        rows = await store._fetchall(
+            "SELECT key, value FROM settings"
+            " WHERE key LIKE 'task.evidence_events.%'"
+            " OR key LIKE 'task.evidence_events_planner_view.%'")
+    except Exception:                                            # noqa: BLE001
+        return {}
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in rows or []:
+        try:
+            d = dict(row)
+        except Exception:                                        # noqa: BLE001
+            d = {}
+        key = str(d.get("key") or "")
+        parts = _evs.legacy_key_parts(key)
+        if parts is None:
+            continue
+        tid, kind = parts
+        if task_id and tid != task_id:
+            continue
+        grouped.setdefault(tid, {})[kind] = d.get("value")
+    return grouped
+
+
+def _docs_already_migrated(docs: Mapping[str, Any]) -> bool:
+    """True when every evidence settings document for a task is already new meta.
+
+    Startup calls ``migrate_from_settings`` on every init; without this check a
+    task already on SQLite would be re-imported (and its ``migrated`` flag /
+    planner buffer churn reset) on every restart.
+    """
+    if not docs:
+        return False
+    if "stream" in docs:
+        stream_doc = _loads(docs.get("stream"), None)
+        if not _is_head_meta_doc(stream_doc):
+            return False
+    for kind in ("planner_view", "audit_view", "planner_view_alias"):
+        if kind not in docs:
+            continue
+        doc = _loads(docs.get(kind), None)
+        if not (isinstance(doc, Mapping)
+                and str(doc.get("storage") or "").startswith("sqlite")):
+            return False
+    return True
+
+
+async def migrate_from_settings(store: Any, task_id: Any = None, *,
+                                include_empty: bool = True) -> dict[str, Any]:
+    """Import legacy ``settings`` JSON evidence streams into the SQLite tables.
+
+    Idempotent: rows already present are left untouched, missing rows are
+    inserted with their original hash chain, projections are rebuilt from the
+    imported events, and the old large settings values are rewritten to the
+    lightweight head/projection metadata (so they can never grow large again).
+    Pass ``task_id`` to migrate a single task (lazily used on first read/write).
+    """
+    report: dict[str, Any] = {
+        "ok": True, "migrated_tasks": 0, "imported_events": 0, "skipped_events": 0,
+        "rewritten_settings": 0, "settings_rewritten": 0, "tasks": [], "errors": [],
+    }
+    if not _evs.sql_available(store):
+        report["ok"] = False
+        report["reason"] = "sql store unavailable (legacy fallback)"
+        return report
+    await _evs.ensure_schema(store)
+    tid_filter = str(task_id or "").strip()
+    grouped = await _legacy_settings_docs(store, tid_filter)
+    if tid_filter and not grouped:
+        # Nothing legacy for this task: if a head exists just ensure metadata is
+        # lightweight; never create phantom heads for unknown tasks.
+        head = await _evs.head(store, tid_filter)
+        if head is not None:
+            raw: Any = None
+            with contextlib.suppress(Exception):
+                raw = await store.get_setting(stream_key(tid_filter), None)
+            if raw is not None and not _is_head_meta_doc(raw):
+                with contextlib.suppress(Exception):
+                    await store.set_setting(
+                        stream_key(tid_filter),
+                        stream_head_meta({**head, "events": []}, tid_filter))
+                report["rewritten_settings"] += 1
+                report["settings_rewritten"] += 1
+        report["ok"] = not report["errors"]
+        return report
+
+    for tid, docs in sorted(grouped.items()):
+        if _docs_already_migrated(docs):
+            # Settings are already the lightweight SQLite head/projection meta.
+            continue
+        try:
+            item = await _migrate_one_task(store, tid, docs, include_empty=include_empty)
+            report["migrated_tasks"] += 1
+            report["imported_events"] += int(item.get("imported_events") or 0)
+            report["skipped_events"] += int(item.get("skipped_events") or 0)
+            report["rewritten_settings"] += int(item.get("rewritten_settings") or 0)
+            report["settings_rewritten"] = report["rewritten_settings"]
+            report["tasks"].append(item)
+        except Exception as exc:                                 # noqa: BLE001
+            report["errors"].append({
+                "task_id": tid, "error": f"{type(exc).__name__}:{exc}"})
+    report["ok"] = not report["errors"]
+    return report
+
+
+async def _migrate_one_task(store: Any, tid: str, docs: Mapping[str, Any], *,
+                            include_empty: bool = True) -> dict[str, Any]:
+    """Migrate one task's legacy stream/views. Caller must not hold the task lock."""
+    raw_stream = docs.get("stream")
+    legacy = _coerce_stream(raw_stream, tid) if raw_stream is not None else None
+    legacy_events = list(legacy["events"]) if legacy else []
+    existing_rows = await _evs.event_rows(store, tid)
+    existing_seqs = {_int(r.get("seq")) for r in existing_rows}
+    new_events: list[dict[str, Any]] = []
+    skipped = 0
+    for ev in legacy_events:
+        seq = _int(ev.get("seq"))
+        if seq <= 0 or seq in existing_seqs:
+            if seq <= 0:
+                skipped += 1
+            continue
+        new_events.append(ev)
+        existing_seqs.add(seq)
+
+    inserted = 0
+    if new_events:
+        res = await _evs.append_events(store, tid, new_events, hot_limit=0)
+        inserted = int(res.get("inserted") or 0)
+
+    head_existed = (await _evs.head(store, tid)) is not None
+    if legacy is not None or head_existed or include_empty:
+        head = await _evs.refresh_head(
+            store, tid, updated_at=(legacy.get("updated_at") if legacy else ""),
+            migrated=True)
+    else:
+        head = await _evs.head(store, tid) or {}
+
+    # Bounded retention also applies to imported history: rotate the oldest
+    # rows to the archive (kept for audit) when the legacy stream is huge.
+    hot_limit, keep_hot, _buffers = _retention(store)
+    rotated = 0
+    if hot_limit and _int(head.get("event_count")) > hot_limit:
+        rot = await _evs.rotate_events(store, tid, keep_hot=keep_hot,
+                                       reason="migration")
+        rotated = int(rot.get("archived") or 0)
+        head = await _evs.head(store, tid) or head
+
+    # Rebuild projections from the authoritative table stream; this also
+    # rewrites all four settings keys to lightweight metadata.
+    stream = await _load_stream_sql(store, tid)
+    await _write_views(store, tid, stream)
+    rewritten = 0
+    for kind, key in (
+            ("stream", stream_key(tid)),
+            ("planner_view", planner_view_key(tid)),
+            ("audit_view", audit_view_key(tid)),
+            ("planner_view_alias", planner_view_alias_key(tid))):
+        if kind in docs or kind == "planner_view_alias":
+            rewritten += 1
+    return {
+        "task_id": tid,
+        "imported_events": inserted,
+        "skipped_events": skipped,
+        "legacy_events": len(legacy_events),
+        "rewritten_settings": rewritten,
+        "rotated_events": rotated,
+        "seq": _int(head.get("seq")),
+        "event_count": _int(head.get("event_count")),
+        "archived_count": _int(head.get("archived_count")),
+        "verified_chain": verify_chain(stream["events"]).get("ok"),
+    }
+
+
+#: Explicit aliases (discoverable names for callers/CLI).
+migrate_legacy_settings = migrate_from_settings
+migrate_settings = migrate_from_settings
+
+
+async def _refresh_task_meta(store: Any, tid: str) -> bool:
+    """Refresh the lightweight settings mirrors from head + stored projections."""
+    if not _evs.sql_available(store):
+        return False
+    head = await _evs.head(store, tid)
+    if head is None:
+        return False
+    pseudo = {**head, "events": []}
+    planner = await _evs.get_projection(store, tid, "planner_view")
+    audit = await _evs.get_projection(store, tid, "audit_view")
+    await _mirror_settings_meta(
+        store, tid, pseudo,
+        planner=(planner.get("payload") if planner else None),
+        audit=(audit.get("payload") if audit else None))
+    return True
+
+
+async def rotate(store: Any, task_id: Any = None, *,
+                 keep_hot: int = DEFAULT_KEEP_HOT) -> dict[str, Any]:
+    """Archive old hot events (keeping the full audit chain) and refresh metadata.
+
+    Old rows are *moved* to ``evidence_event_archive``; nothing is deleted, so
+    ``get_stream`` / ``audit_view`` / ``verify_chain`` still see every event.
+    """
+    if not _evs.sql_available(store):
+        return {"ok": False, "reason": "sql store unavailable"}
+    tid = str(task_id or "").strip() or None
+    if tid:
+        await _ensure_task_migrated(store, tid)
+    else:
+        await migrate_from_settings(store)
+    result = await _evs.rotate_events(store, tid, keep_hot=int(keep_hot),
+                                      reason="rotate")
+    for item in result.get("tasks") or []:
+        with contextlib.suppress(Exception):
+            await _refresh_task_meta(store, str(item.get("task_id") or ""))
+    return result
+
+
+rotate_events = rotate
+archive_old_events = rotate
+
+
+async def compact(store: Any, task_id: Any = None, *,
+                  keep_hot: int = DEFAULT_KEEP_HOT,
+                  keep_planner: int = DEFAULT_PLANNER_BUFFERS,
+                  vacuum: bool = False, migrate: bool = True) -> dict[str, Any]:
+    """One-shot maintenance: migrate + rotate hot events + prune planner buffers.
+
+    * legacy settings JSON is imported first (``migrate=True``);
+    * events beyond ``keep_hot`` are moved to the archive (audit kept);
+    * planner snapshot ring buffers are trimmed to ``keep_planner`` per task;
+    * projections/settings metadata are refreshed and optionally VACUUMed.
+    """
+    if not _evs.sql_available(store):
+        return {"ok": False, "reason": "sql store unavailable"}
+    tid = str(task_id or "").strip() or None
+    migration: dict[str, Any] = {"ok": True, "migrated_tasks": 0, "imported_events": 0}
+    if migrate:
+        migration = await migrate_from_settings(store, tid)
+    rotation = await rotate(store, tid, keep_hot=int(keep_hot))
+    tids = [str(x.get("task_id") or "") for x in rotation.get("tasks") or [] if x.get("task_id")]
+    for one in tids:
+        head = await _evs.head(store, one)
+        if head is None:
+            continue
+        planner = await _evs.get_projection(store, one, "planner_view")
+        audit = await _evs.get_projection(store, one, "audit_view")
+        seq = _int(head.get("seq"))
+        stale = (
+            planner is None or audit is None
+            or _int(planner.get("source_seq")) != seq
+            or _int(audit.get("source_seq")) != seq
+        )
+        if stale:
+            with contextlib.suppress(Exception):
+                await project(store, one)
+        else:
+            with contextlib.suppress(Exception):
+                await _refresh_task_meta(store, one)
+    # Prune after any projection rebuild above (project() appends one buffer).
+    pruning = await _evs.prune_planner_buffers(store, tid, keep=int(keep_planner))
+    if rotation.get("archived"):
+        for item in rotation.get("tasks") or []:
+            one = str(item.get("task_id") or "")
+            if one:
+                with contextlib.suppress(Exception):
+                    await _evs.refresh_head(store, one, compacted=True)
+    opt = await _evs.optimize(store, vacuum=bool(vacuum))
+    stats = await _evs.storage_stats(store, tid)
+    return {
+        "ok": True,
+        "keep_hot": int(keep_hot),
+        "keep_planner": int(keep_planner),
+        "migration": migration,
+        "rotation": rotation,
+        "archived": int(rotation.get("archived") or 0),
+        "rotated": int(rotation.get("archived") or 0),
+        "planner_buffers": pruning,
+        "planner_buffers_removed": int(pruning.get("removed") or 0),
+        "optimize": opt,
+        "vacuumed": bool(opt.get("vacuumed")),
+        "stats": stats,
+    }
+
+
+compact_events = compact
+compact_and_rotate = compact
+rotate_stream = rotate
+
+
+async def storage_stats(store: Any, task_id: Any = None) -> dict[str, Any]:
+    """Read-only storage diagnostics (counts/bytes/legacy-detection)."""
+    return await _evs.storage_stats(store, str(task_id or "").strip() or None)
+
+
+if __name__ == "__main__":                                # pragma: no cover - CLI
+    from qsight.core.evidence_events_cli import main as _cli_main
+
+    raise SystemExit(_cli_main())

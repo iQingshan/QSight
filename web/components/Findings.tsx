@@ -31,6 +31,17 @@ const IMPACT_LABEL: Record<string, string> = {
 const IMPACT_CHIP: Record<string, string> = {
   suspected: "chip-warn", vulnerable: "chip-ok", "impact-proven": "chip-ok",
 };
+const DISP_LABEL: Record<string, string> = {
+  open: "待处置", fixed: "已修复", accepted: "已接受",
+};
+const DISP_CHIP: Record<string, string> = {
+  open: "chip-warn", fixed: "chip-ok", accepted: "chip-muted",
+};
+/** 处置状态独立于 verify_state / impact_state；旧数据只有 status 时回退读取。 */
+function dispOf(f: any): string {
+  const d = String(f?.disposition || f?.status || "open").toLowerCase();
+  return DISP_LABEL[d] ? d : "open";
+}
 
 /** 把 HTML 文本切成可安全插入 spans 的片段（先转义，再按 token 着色）。 */
 function esc(s: string): string {
@@ -235,6 +246,7 @@ export function FindingDetail({ id }: { id: number }) {
 
   const f = data.finding || {};
   const sev = String(f.severity || "medium").toLowerCase();
+  const disp = dispOf(f);
 
   return (
     <div className="finding-detail">
@@ -254,13 +266,17 @@ export function FindingDetail({ id }: { id: number }) {
             影响：{IMPACT_LABEL[f.impact_state] || f.impact_state}
           </span>
         ) : null}
+        <span className={`chip ${DISP_CHIP[disp] || "chip-warn"}`} title="处置状态，独立于验证状态（fixed 只允许 proof-backed verified）">
+          处置：{DISP_LABEL[disp] || disp}
+        </span>
       </div>
       <div className="fd-meta">
         <span>#{f.id}</span>
         <span>任务 {data.task?.title || "-"}</span>
         <span>意图 {data.intent?.id || "-"}</span>
         <span>创建 {relTime(f.created_at)}</span>
-        {f.status ? <span>状态 {f.status}</span> : null}
+        <span>处置 {disp}</span>
+        {f.status && f.status !== disp ? <span>状态 {f.status}</span> : null}
       </div>
       {data.intent?.summary ? (
         <div className="fd-intent"><Icon name="target" size={13} /> {data.intent.summary}</div>
@@ -416,6 +432,7 @@ export function FindingList({ taskId, findings, pool }: {
         {shown.map((f) => {
           const on = open === f.id;
           const sev = String(f.severity || "medium").toLowerCase();
+          const disp = dispOf(f);
           return (
             <div key={f.id} className={`fd-item ${on ? "on" : ""}`}>
               <button className="fd-row" onClick={() => setOpen(on ? 0 : f.id)}>
@@ -435,6 +452,10 @@ export function FindingList({ taskId, findings, pool }: {
                     {IMPACT_LABEL[f.impact_state] || f.impact_state}
                   </span>
                 ) : null}
+                <span className={`chip ${DISP_CHIP[disp] || "chip-warn"}`}
+                  title="处置状态（独立于验证状态）">
+                  {DISP_LABEL[disp] || disp}
+                </span>
                 {f.proof ? (
                   <span className={`chip ${f.proof.verified ? "chip-ok" : "chip-warn"}`}
                     title={`Proof Object ${f.proof.proof_id} · certificate_digest ${f.proof.certificate_digest}`}>

@@ -54,8 +54,10 @@ async def task_row(store: Any, task_id: str) -> dict[str, Any]:
     except Exception:
         pass
     for sql, key in (
-        ("SELECT COUNT(*) c FROM findings WHERE task_id=?", "findings"),
-        ("SELECT COUNT(*) c FROM findings WHERE task_id=? AND verify_state='verified'",
+        ("SELECT COUNT(*) c FROM findings WHERE task_id=?"
+         " AND COALESCE(status,'') <> 'merged'", "findings"),
+        ("SELECT COUNT(*) c FROM findings WHERE task_id=? AND verify_state='verified'"
+         " AND COALESCE(status,'') <> 'merged'",
          "verified"),
     ):
         try:

@@ -173,7 +173,8 @@ class TasksRepo(StoreBase):
             "SELECT COUNT(*) c, SUM(status='running') running, SUM(status='done') done,"
             " SUM(token_used) tokens FROM tasks"
         )
-        f = await self._fetchone("SELECT COUNT(*) c FROM findings")
+        f = await self._fetchone(
+            "SELECT COUNT(*) c FROM findings WHERE COALESCE(status,'') <> 'merged'")
         a = await self._fetchone("SELECT COUNT(*) c FROM assets")
         return {
             "tasks": row["c"] or 0,
@@ -208,6 +209,7 @@ class TasksRepo(StoreBase):
         # findings 以 findings 表为准（node 可能还没同步）
         rows = await self._fetchall(
             f"SELECT task_id, COUNT(*) AS n FROM findings WHERE task_id IN ({marks})"
+            f" AND COALESCE(status,'') <> 'merged'"
             f" GROUP BY task_id", tuple(task_ids))
         for r in rows:
             out[str(r["task_id"])]["findings"] = int(r["n"])

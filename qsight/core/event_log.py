@@ -126,7 +126,7 @@ async def project(store: Any, task_id: str, *, event_limit: int = 2000) -> dict[
             " SUM(CASE WHEN COALESCE(report,'')<>'' THEN 1 ELSE 0 END) report,"
             " SUM(CASE WHEN lower(severity) IN ('critical','high') THEN 1 ELSE 0 END) high,"
             " SUM(CASE WHEN lower(severity)='medium' THEN 1 ELSE 0 END) medium"
-            " FROM findings WHERE task_id=?", (tid,))
+            " FROM findings WHERE task_id=? AND COALESCE(status,'') <> 'merged'", (tid,))
         if row:
             f = {k: int(row[k] or 0) for k in f}
 

@@ -292,7 +292,8 @@ async def _verified_signal(store: Any, task_id: str, minimum: int) -> dict[str, 
     try:
         rows = await store._fetchall(
             "SELECT id, severity, status, verify_state, impact_state, proof_level,"
-            " COALESCE(report,'') report FROM findings WHERE task_id=?", (task_id,)) or []
+            " COALESCE(report,'') report FROM findings WHERE task_id=?"
+            " AND COALESCE(status,'') <> 'merged'", (task_id,)) or []
     except Exception as exc:                                     # noqa: BLE001
         out["error"] = f"{type(exc).__name__}: {exc}"
         return out

@@ -553,7 +553,8 @@ async def evidence_for(store: Any, task_id: str, kind: str) -> tuple[bool, str]:
         # verified+proof finding 或有效 ProofObject —— 仅「有 finding 数 / 有报告事实」
         # 不再自动证明报告类目标。
         r = await one(
-            "SELECT COUNT(*) fd FROM findings WHERE task_id=?", (task_id,))
+            "SELECT COUNT(*) fd FROM findings WHERE task_id=?"
+            " AND COALESCE(status,'') <> 'merged'", (task_id,))
         fd = int((r or {"fd": 0})["fd"] or 0)
         f = await _og.observed_fact_count(
             store, task_id, any_of=("report", "报告", "结论"))
@@ -879,7 +880,7 @@ async def encrypted_login_targets(store: Any, task_id: str, *, limit: int = 1
             "  OR lower(COALESCE(title,'')||' '||COALESCE(evidence,'')) LIKE '%encrypt%'"
             "  OR lower(COALESCE(title,'')||' '||COALESCE(evidence,'')) LIKE '%加密%'"
             "  OR lower(COALESCE(title,'')||' '||COALESCE(evidence,'')) LIKE '%key%'"
-            ") ORDER BY id DESC LIMIT 3", (task_id,))
+            ") AND COALESCE(status,'') <> 'merged' ORDER BY id DESC LIMIT 3", (task_id,))
         lrows = await store._fetchall(
             "SELECT path, url FROM exchanges WHERE task_id=? AND lower(path) LIKE '%login%'"
             " AND method='POST' ORDER BY id DESC LIMIT 3", (task_id,))

@@ -78,7 +78,8 @@ async def publish(store: Any, task_id: str, summary: str, *, priority: int = DEF
         if not any(k in str(summary) for k in ("取数据", "读一次", "提交", "复核")):
             row = await store._fetchone(
                 "SELECT COUNT(*) c FROM findings WHERE task_id=? AND"
-                " lower(severity) IN ('critical','high')", (task_id,))
+                " lower(severity) IN ('critical','high')"
+                " AND COALESCE(status,'') <> 'merged'", (task_id,))
             # 有未使用的高危发现 → 所有"开新面"的意图都让路（docs/153 P6）
             _demote = int((row or {})["c"] or 0) > 0 or int(priority) < 70 and False
     key = str(summary)[:300]

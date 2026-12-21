@@ -288,9 +288,12 @@ def _parameter(value: Any, summary: str = "") -> str:
         return ",".join(toks[:4])
     text = str(summary or "")
     found: list[str] = []
-    # 1) explicit query params (`?name=` / `&name=`), then `name 参数`, then
-    #    `参数: name`, then `name=value`; stop at the first strategy that hits.
-    for rx in (_QS_PARAM_RE, _PARAM_BEFORE_RE, _PARAM_WORD_RE, _ASSIGN_RE):
+    # 1) explicit query params (`?name=` / `&name=`), then `参数: name`, then
+    #    `name 参数`, then `name=value`; stop at the first strategy that hits.
+    #    `参数 name` must win over `name 参数`: in "GET /api/users 参数 uid" the
+    #    token before 参数 is the path segment `users`, not the parameter `uid`
+    #    (docs/359 regression: wrong param collapsed distinct directions).
+    for rx in (_QS_PARAM_RE, _PARAM_WORD_RE, _PARAM_BEFORE_RE, _ASSIGN_RE):
         for m in rx.finditer(text):
             tok = str(m.group(1) or "").strip().lower().strip("`'\"")
             tok = tok.strip(".,;:，。；：")

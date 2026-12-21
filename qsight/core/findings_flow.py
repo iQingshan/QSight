@@ -37,7 +37,8 @@ async def note_used(ctx: Any) -> None:
         return
     with contextlib.suppress(Exception):
         rows = await ctx.store._fetchall(
-            "SELECT id FROM findings WHERE task_id=? AND lower(severity) IN ('critical','high')",
+            "SELECT id FROM findings WHERE task_id=? AND lower(severity) IN ('critical','high')"
+            " AND COALESCE(status,'') <> 'merged'",
             (ctx.task_id,))
         for r in rows or []:
             book[str(r["id"])] = True
@@ -50,6 +51,7 @@ async def unused(ctx: Any, *, limit: int = 6) -> list[dict]:
     with contextlib.suppress(Exception):
         rows = await ctx.store._fetchall(
             "SELECT id, title, severity, verify_state FROM findings WHERE task_id=?"
+            " AND COALESCE(status,'') <> 'merged'"
             " AND lower(severity) IN ('critical','high') ORDER BY id DESC LIMIT ?",
             (ctx.task_id, limit))
         for r in rows or []:
@@ -127,6 +129,7 @@ async def exploit_targets(store: Any, task_id: str, *, limit: int = 3) -> list[d
         rows = await store._fetchall(
             "SELECT id, title, severity, status, verify_state, evidence, traffic_refs"
             " FROM findings WHERE task_id=? AND status IN ('open','verified','correct')"
+            " AND COALESCE(status,'') <> 'merged'"
             # docs/253 C4：low/info 不再锚定"取目标物"链；high/critical 可直接用，
             # medium 必须 verified（低价值发现只做证据，不占利用意图）
             " AND (lower(severity) IN ('critical','high')"

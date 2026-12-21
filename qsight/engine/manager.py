@@ -356,7 +356,8 @@ class Manager:
                 row = await self.store._fetchone(
                     "SELECT COUNT(*) c FROM findings WHERE task_id=? AND ("
                     " COALESCE(verify_state,'')='candidate'"
-                    " OR (verify_state='verified' AND COALESCE(report,'')=''))", (tid,))
+                    " OR (verify_state='verified' AND COALESCE(report,'')=''))"
+                    " AND COALESCE(status,'') <> 'merged'", (tid,))
                 if not int((row or {"c": 0})["c"] or 0):
                     continue
                 pol = ScopePolicy.parse(t.get("scope") or [],

@@ -305,8 +305,27 @@ class GraphRepo(StoreBase):
         # 被拦的意图**仍然建节点**、但置 `blocked` —— 保住 `return int` 的契约，
         # 又不会被黑板领走白烧一个回合。规划者直调 store 的路径也走这里，绕不过去。
         _state, _why_txt = "open", ""
+        # docs/359 P1-2：churn 控制（canonical dedupe / blocked·closed 不重派 /
+        # 同键重试上限）在所有调用路径生效（CLI/worker/测试未必绑 gate hook）。
+        # 在途重复 → 合并（返回已有 id，不新建）；blocked/closed/超重试 → 走 blocked。
+        _churn: dict[str, Any] = {}
+        _churn_fields: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            from qsight.core import intent_churn as _churn_mod
+
+            _churn = await _churn_mod.precheck(self, task_id, summary, technique=technique) or {}
+            _churn_fields = dict(_churn.get("fields") or {})
+            if (_churn.get("action") == "merge"
+                    and int(_churn.get("duplicate_id") or 0) > 0):
+                return int(_churn.get("duplicate_id"))
+        _churn_reason_code = str(_churn.get("reason_code") or "")
+        if _churn.get("action") == "block":
+            _state = "blocked"
+            _why_txt = str(_churn.get("reason") or "意图 churn 控制拒绝")[:600]
+            await self.add_activity(task_id, 0, 0, "system", "派单被拦",
+                                    _why_txt, kind="system")
         _hook = getattr(self, "intent_gate_hook", None)
-        if _hook is not None:
+        if _hook is not None and _state != "blocked":
             with contextlib.suppress(Exception):
                 _ok, _why = await _hook(task_id, summary)
                 if not _ok:
@@ -333,6 +352,37 @@ class GraphRepo(StoreBase):
                             _old = str(await self.get_setting(_key, "") or "")
                             if _sk not in _old:
                                 await self.set_setting(_key, (_old + "\n" + _sk).strip()[:4000])
+        _blocked_kind = ""
+        if _state == "blocked":
+            _blocked_kind = ("rule0_compound" if "多个" in _why_txt else
+                             "rule1_recon" if "先侦察" in _why_txt else
+                             "rule2_family" if "同族" in _why_txt else
+                             "rule3_negative" if ("否定" in _why_txt or "证伪" in _why_txt) else
+                             "rule4_closed" if ("判死" in _why_txt or "封闭" in _why_txt) else
+                             "rule6_scope" if "越界" in _why_txt else
+                             "other")
+            # 键级 churn 拒绝使用独立的 blocked_kind，便于取消原因统计/CLI 归因。
+            if "已 blocked，不再重派" in _why_txt:
+                _blocked_kind = "churn_blocked_not_redispatched"
+            elif "已关闭/取消，不再重派" in _why_txt:
+                _blocked_kind = "churn_closed_not_redispatched"
+            elif "同一方向已重试" in _why_txt:
+                _blocked_kind = "churn_retry_cap"
+            elif "跳过重复意图" in _why_txt:
+                _blocked_kind = "churn_active_duplicate"
+            elif "条在途（上限" in _why_txt:
+                _blocked_kind = "churn_family_active_cap"
+        _churn_payload: dict[str, Any] = {}
+        _dkey = str(_churn.get("key") or _churn_fields.get("key") or "").strip()
+        if _dkey:
+            _churn_payload["dedupe_key"] = _dkey
+            _churn_payload["dedupe_fields"] = {
+                str(k): str(_churn_fields.get(k) or "")
+                for k in ("target", "endpoint", "parameter", "method", "technique",
+                          "evidence_gap") if k in _churn_fields
+            }
+        if _state == "blocked" and _churn_reason_code:
+            _churn_payload["churn_reason_code"] = _churn_reason_code
         nid = await self.add_node(
             task_id, "intent", summary, state=_state, detail=_why_txt,
             payload={"asset_ids": asset_ids, "parents": parents or [],
@@ -340,17 +390,12 @@ class GraphRepo(StoreBase):
                      "depends_on": list(depends_on or []),
                      "goal_id": int(goal_id or 0),
                      "technique": str(technique or "")[:60],
+                     **_churn_payload,
                      # 拦截原因结构化落库（docs/193 P0-2）：旧实现只写 detail 自然语言，
                      # payload 里没有任何可归因字段 → 450 条 blocked 无法统计、无法复活、
                      # 也无法在下一轮 plan 时把"被写法拦掉"的意图自动放回来。
                      **({"blocked_reason": _why_txt[:400],
-                         "blocked_kind": ("rule0_compound" if "多个" in _why_txt else
-                                          "rule1_recon" if "先侦察" in _why_txt else
-                                          "rule2_family" if "同族" in _why_txt else
-                                          "rule3_negative" if ("否定" in _why_txt or "证伪" in _why_txt) else
-                                          "rule4_closed" if ("判死" in _why_txt or "封闭" in _why_txt) else
-                                          "rule6_scope" if "越界" in _why_txt else
-                                          "other")}
+                         "blocked_kind": _blocked_kind}
                         if _state == "blocked" else {})},
         )
         for pid in parents or []:

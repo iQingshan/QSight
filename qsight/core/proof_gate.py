@@ -11,8 +11,10 @@ reconciliation pass all use it instead of re-implementing their own checks.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 MIN_VERIFIED_PROOF_LEVEL = 3
@@ -138,6 +140,454 @@ async def record_proof_gap(store: Any, task_id: str, finding_id: int, *,
                 await store._exec(
                     "UPDATE findings SET verify_note=? WHERE task_id=? AND id=?",
                     (new, task_id, fid))
+
+
+# --------------------------------------------------------------------------- #
+# docs/359 P0-2: verification success -> finding verified bridge
+# --------------------------------------------------------------------------- #
+#: Minimum quote length accepted by Proof Object validation.
+_MIN_QUOTE_CHARS = 4
+
+
+def _quote_lines(text: Any, *, limit: int = 8) -> list[str]:
+    """Split a quote block into non-empty lines usable by the proof gate."""
+    out: list[str] = []
+    for line in str(text or "").splitlines():
+        value = line.strip()
+        if len(value) < _MIN_QUOTE_CHARS or value in out:
+            continue
+        out.append(value[:400])
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _traffic_ref_ids(value: Any) -> list[int]:
+    if isinstance(value, str):
+        with contextlib.suppress(Exception):
+            value = json.loads(value or "[]")
+    out: list[int] = []
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            with contextlib.suppress(TypeError, ValueError):
+                eid = int(item)
+                if eid > 0 and eid not in out:
+                    out.append(eid)
+    return out
+
+
+def _first_url(*values: Any) -> str:
+    for value in values:
+        match = re.search(r"https?://[^\s'\"<>)\]}]+", str(value or ""))
+        if match:
+            return match.group(0).rstrip(".,;，。；）】")[:512]
+    return ""
+
+
+async def _exchange_ids_for_quotes(store: Any, task_id: str, quotes: Sequence[str],
+                                   *, limit: int = 8) -> list[int]:
+    """Find the newest exchanges whose response body contains any quote."""
+    if not quotes:
+        return []
+    out: list[int] = []
+    with contextlib.suppress(Exception):
+        rows = await store._fetchall(
+            "SELECT id, resp_body FROM exchanges WHERE task_id=? ORDER BY id DESC LIMIT 400",
+            (task_id,))
+        for row in rows or []:
+            body = str(row["resp_body"] or "")
+            if not any(q and q in body for q in quotes):
+                continue
+            eid = int(row["id"] or 0)
+            if eid > 0 and eid not in out:
+                out.append(eid)
+            if len(out) >= limit:
+                break
+    return out
+
+
+async def _attach_exchange_evidence(store: Any, task_id: str, finding: dict[str, Any],
+                                    exchange_ids: Sequence[int], evidence_append: str) -> list[int]:
+    """Attach exchange ids and a human-readable proof record to a finding."""
+    fid = int(finding.get("id") or 0)
+    merged: list[int] = _traffic_ref_ids(finding.get("traffic_refs"))
+    for eid in exchange_ids:
+        with contextlib.suppress(TypeError, ValueError):
+            value = int(eid)
+            if value > 0 and value not in merged:
+                merged.append(value)
+    if not fid:
+        return merged
+    if merged != _traffic_ref_ids(finding.get("traffic_refs")):
+        with contextlib.suppress(Exception):
+            await store._exec(
+                "UPDATE findings SET traffic_refs=?, updated_at=datetime('now')"
+                " WHERE task_id=? AND id=?",
+                (json.dumps(merged[:60]), task_id, fid))
+            finding["traffic_refs"] = json.dumps(merged[:60])
+    block = str(evidence_append or "").strip()
+    old = str(finding.get("evidence") or "")
+    if block and block[:240] not in old:
+        new = (old + ("\n\n" if old else "") + block)[:80000]
+        with contextlib.suppress(Exception):
+            await store._exec(
+                "UPDATE findings SET evidence=?, updated_at=datetime('now')"
+                " WHERE task_id=? AND id=?",
+                (new, task_id, fid))
+            finding["evidence"] = new
+    return merged
+
+
+async def record_verification_evidence(
+    store: Any, task_id: str, finding_id: int, *,
+    source: str = "", exchange_ids: Sequence[int] = (),
+    exchange_payloads: Sequence[Mapping[str, Any]] = (),
+    evidence_append: str = "", intent_id: int = 0, worker: str = "",
+    activity_title: str = "", activity_body: str = "",
+) -> dict[str, Any]:
+    """Record exchange refs / quotes for a retest or verification result.
+
+    Used by the ``fixed`` path (which must not rewrite ``verify_state``) and by
+    callers that only want to persist evidence.  Best-effort: returns the ids
+    actually attached and never raises on a missing finding.
+    """
+    fid = int(finding_id or 0)
+    ids: list[int] = []
+    for eid in exchange_ids or []:
+        with contextlib.suppress(TypeError, ValueError):
+            value = int(eid)
+            if value > 0 and value not in ids:
+                ids.append(value)
+    for payload in exchange_payloads or []:
+        if not isinstance(payload, Mapping):
+            continue
+        with contextlib.suppress(Exception):
+            eid = int(await store.add_exchange(
+                task_id=task_id, intent_id=int(intent_id or 0),
+                method=str(payload.get("method") or "GET").upper(),
+                url=str(payload.get("url") or ""),
+                status=int(payload.get("status") or 0),
+                req_body=str(payload.get("req_body") or payload.get("body") or ""),
+                resp_body=str(payload.get("resp_body") or payload.get("text") or ""),
+                req_headers=str(payload.get("req_headers") or ""),
+                resp_headers=str(payload.get("resp_headers") or "")))
+            if eid > 0 and eid not in ids:
+                ids.append(eid)
+    finding: dict[str, Any] = {}
+    if fid:
+        with contextlib.suppress(Exception):
+            row = await store._fetchone(
+                "SELECT * FROM findings WHERE task_id=? AND id=?", (task_id, fid))
+            if row is not None:
+                finding = dict(row)
+    if not finding:
+        return {"finding_id": fid, "attached": False, "exchange_ids": ids,
+                "traffic_refs": []}
+    refs = await _attach_exchange_evidence(store, task_id, finding, ids, evidence_append)
+    if activity_title or activity_body:
+        with contextlib.suppress(Exception):
+            await store.add_activity(
+                task_id, int(intent_id or 0), 0, str(worker or "system"),
+                str(activity_title or "验证证据回写")[:120],
+                str(activity_body or evidence_append or "")[:900], kind="system")
+    return {"finding_id": fid, "attached": True, "exchange_ids": ids,
+            "traffic_refs": refs}
+
+
+async def promote_finding_from_verification(
+    store: Any, task_id: str, finding_id: int, *,
+    source: str = "verify",
+    intent_id: int = 0,
+    worker: str = "",
+    note: str = "",
+    success_detail: str = "",
+    positive: str = "",
+    negative: str = "",
+    oracle: str = "",
+    evidence_quotes: str = "",
+    proof_level: int = 3,
+    proof_basis: str = "executed-live",
+    counterevidence: str = "",
+    exchange_ids: Sequence[int] = (),
+    exchange_payloads: Sequence[Mapping[str, Any]] = (),
+    evidence_append: str = "",
+    activity_title: str = "",
+    activity_body: str = "",
+    minimal_request: str = "",
+    scope_asset: str = "",
+    retests: Sequence[str] = (),
+    verifier: str = "",
+    extra: Mapping[str, Any] | None = None,
+    reopen_fixed: bool = True,
+) -> dict[str, Any]:
+    """Promote a reproduced verification to a proof-backed verified finding.
+
+    docs/359 P0-2: every verify path (``verify_*`` / ``verify_finding`` /
+    LLM retester) must use this bridge instead of only recording a verdict.
+
+    Flow: record exchange refs + evidence -> check independence / same-intent ->
+    require proof_level>=3 + non-empty quotes + controls -> ``store.verify_finding``
+    (the authoritative proof gate / critic) -> build + store a ``ProofObject``
+    -> reopen disposition=fixed when a still-reproducible bug is confirmed.
+
+    Whenever a successful reproduction cannot be promoted (no linked finding,
+    same intent, missing controls/quotes, critic downgrade or proof-object
+    error) an explicit ``record_proof_gap`` entry is written.  Callers should
+    surface the returned ``gate`` / ``gap`` in their tool output.
+    """
+    import contextlib as _ctx
+
+    fid = int(finding_id or 0)
+    src = str(source or "verify")[:80]
+    iid = int(intent_id or 0)
+    worker_name = str(worker or src or "system")[:80]
+    basis = str(proof_basis or "").strip().lower() or "executed-live"
+    detail = str(success_detail or note or "").strip()[:500]
+    ids: list[int] = []
+    for eid in exchange_ids or []:
+        with _ctx.suppress(TypeError, ValueError):
+            value = int(eid)
+            if value > 0 and value not in ids:
+                ids.append(value)
+    for payload in exchange_payloads or []:
+        if not isinstance(payload, Mapping):
+            continue
+        with _ctx.suppress(Exception):
+            eid = int(await store.add_exchange(
+                task_id=task_id, intent_id=iid,
+                method=str(payload.get("method") or "GET").upper(),
+                url=str(payload.get("url") or ""),
+                status=int(payload.get("status") or 0),
+                req_body=str(payload.get("req_body") or payload.get("body") or ""),
+                resp_body=str(payload.get("resp_body") or payload.get("text") or ""),
+                req_headers=str(payload.get("req_headers") or ""),
+                resp_headers=str(payload.get("resp_headers") or "")))
+            if eid > 0 and eid not in ids:
+                ids.append(eid)
+
+    async def _gap(reason: str, *, gap_kind: str, state: str = "",
+                   detail_text: str = "", refs: Sequence[int] = ()) -> dict[str, Any]:
+        text = detail_text or reason
+        await record_proof_gap(
+            store, task_id, fid, source=src,
+            detail=(f"{detail}；{text}" if detail else text)[:700], intent_id=iid)
+        return {"finding_id": fid, "verify_state": state, "gate": "gap",
+                "promoted": False, "gap": gap_kind, "detail": text[:400],
+                "exchange_refs": [f"exchange:{x}" for x in refs or ids],
+                "evidence_refs": [f"exchange:{x}" for x in refs or ids]}
+
+    if not fid:
+        return await _gap(
+            f"{src} 验证成功，但没有 linked finding（未传 finding_id 且未能按证据唯一匹配）；"
+            "请先 report_finding 或显式传 finding_id。",
+            gap_kind="no_linked_finding")
+    row = None
+    with _ctx.suppress(Exception):
+        row = await store._fetchone(
+            "SELECT * FROM findings WHERE task_id=? AND id=?", (task_id, fid))
+    if row is None:
+        return await _gap(
+            f"{src} 验证成功，但 finding #{fid} 不存在/不属于本任务。",
+            gap_kind="finding_not_found", refs=[])
+    finding = dict(row)
+    finding_intent = int(finding.get("intent_id") or 0)
+
+    # Quotes that came from real exchanges are attached even when the
+    # independence/proof gate later refuses promotion, so the evidence is not
+    # silently lost.
+    quotes = _quote_lines(evidence_quotes)
+    if not ids and quotes:
+        ids.extend(await _exchange_ids_for_quotes(store, task_id, quotes))
+    block = str(evidence_append or "").strip()
+    if not block:
+        lines = [f"[{src} 独立复现｜proof_level={int(proof_level or 0)}]"]
+        if detail:
+            lines.append(detail[:400])
+        if positive:
+            lines.append("正对照：" + str(positive)[:300])
+        if negative:
+            lines.append("负对照：" + str(negative)[:300])
+        if oracle:
+            lines.append("oracle：" + str(oracle)[:400])
+        if ids:
+            lines.append(" ".join(f"exchange:{x}" for x in ids[:10]))
+        block = "\n".join(lines)
+    refs = await _attach_exchange_evidence(store, task_id, finding, ids, block)
+
+    if finding_intent == iid:
+        return await _gap(
+            "复核意图与原始发现意图相同；独立复核必须来自另一条意图（或独立 retester）。",
+            gap_kind="same_intent",
+            state=str(finding.get("verify_state") or ""), refs=refs)
+
+    if (str(finding.get("verify_state") or "").strip().lower() == "verified"
+            and proof_sufficient(finding.get("proof_level"), finding.get("evidence_quotes"))):
+        if reopen_fixed and (
+                str(finding.get("disposition") or "").strip().lower() == "fixed"
+                or str(finding.get("status") or "").strip().lower() == "fixed"):
+            with _ctx.suppress(Exception):
+                await store.set_finding_disposition(
+                    task_id, fid, "open", intent_id=iid,
+                    note=f"{src} 再次复现成功 → disposition 重新打开")
+        return {"finding_id": fid, "verify_state": "verified", "gate": "verified",
+                "promoted": False, "already_verified": True,
+                "exchange_refs": [f"exchange:{x}" for x in refs],
+                "evidence_refs": [f"finding:{fid}"] + [f"exchange:{x}" for x in refs]}
+
+    # Proof gate: verified requires controls + proof_level>=3 + verbatim quotes.
+    _quotes = quotes
+    missing: list[str] = []
+    if not str(positive or "").strip():
+        missing.append("positive")
+    if not str(negative or "").strip():
+        missing.append("negative")
+    if not str(oracle or "").strip():
+        missing.append("oracle")
+    if int(proof_level or 0) < MIN_VERIFIED_PROOF_LEVEL:
+        missing.append(f"proof_level>={MIN_VERIFIED_PROOF_LEVEL}")
+    if not _quotes:
+        missing.append("evidence_quotes")
+    if basis not in ("executed-live", "executed-lab"):
+        missing.append("proof_basis=executed-live")
+    if missing:
+        return await _gap(
+            "验证器判定复现成功，但缺少 " + "、".join(missing)
+            + "，proof gate 未放行，finding 保持 "
+            + repr(str(finding.get("verify_state") or "candidate"))
+            + "；请用 verify_finding 补全正/负对照、oracle、proof_level 与逐字 quotes。",
+            gap_kind="proof_gate", state=str(finding.get("verify_state") or ""),
+            refs=refs)
+
+    try:
+        result = await store.verify_finding(
+            task_id, fid, intent_id=iid, result="verified",
+            note=str(note or detail or f"{src} 独立复现")[:1000],
+            proof_level=int(proof_level or 0),
+            proof_basis=basis[:80],
+            evidence_quotes=str(evidence_quotes or "")[:4000],
+            counterevidence=str(counterevidence or "")[:2000])
+    except Exception as exc:                                   # noqa: BLE001
+        return await _gap(
+            f"{src} 复现成功，但 verify_finding 写回失败："
+            f"{type(exc).__name__}: {str(exc)[:200]}",
+            gap_kind="verify_error", state=str(finding.get("verify_state") or ""),
+            refs=refs)
+    state = str(result.get("verify_state") or "suspect")
+    if state != "verified":
+        issues = ", ".join(str(x) for x in
+                           (result.get("critique") or {}).get("issue_codes", [])[:6])
+        return await _gap(
+            f"{src} 复现成功，但 store proof gate/critic 未放行为 verified"
+            f"（state={state}" + (f", issues={issues}" if issues else "") + "）。",
+            gap_kind="proof_gate", state=state, refs=refs)
+    if reopen_fixed and (
+            str(finding.get("disposition") or "").strip().lower() == "fixed"
+            or str(finding.get("status") or "").strip().lower() == "fixed"):
+        with _ctx.suppress(Exception):
+            await store.set_finding_disposition(
+                task_id, fid, "open", intent_id=iid,
+                note=f"{src} 再次复现成功 → disposition 重新打开")
+
+    # Auditable verification activity; its id becomes a proof evidence ref.
+    act_id = 0
+    try:
+        act_title = activity_title or f"{src} 独立复现与回写"
+        act_body = activity_body or "\n".join(
+            [detail[:300], f"finding #{fid} gate=verified",
+             block[:500],
+             " ".join(f"exchange:{x}" for x in refs[:10])]).strip()
+        seq = await store.add_activity(
+            task_id, iid, 0, worker_name, str(act_title)[:120],
+            str(act_body or detail)[:1800], kind="system")
+        arow = await store._fetchone(
+            "SELECT id FROM activity WHERE task_id=? AND seq=?", (task_id, int(seq or 0)))
+        act_id = int(arow["id"]) if arow else 0
+    except Exception:                                          # noqa: BLE001
+        act_id = 0
+
+    proof_id = ""
+    proof_digest = ""
+    proof_error = ""
+    proof_refs = [f"finding:{fid}"]
+    if act_id:
+        proof_refs.append(f"activity:{act_id}")
+    proof_refs.extend(f"exchange:{x}" for x in refs[:12])
+    try:
+        from qsight.core import proof_object as _po
+
+        first_ex = None
+        for x in (refs or [])[:1]:
+            with _ctx.suppress(Exception):
+                erow = await store._fetchone(
+                    "SELECT method, url, req_body FROM exchanges WHERE task_id=? AND id=?",
+                    (task_id, int(x)))
+                if erow is not None:
+                    first_ex = dict(erow)
+        scope = (str(scope_asset or "").strip()
+                 or str(finding.get("target") or "").strip()
+                 or str(finding.get("endpoint") or "").strip()
+                 or (str((first_ex or {}).get("url") or "").strip())
+                 or _first_url(finding.get("evidence"), finding.get("report"))
+                 or f"finding:{fid}")
+        min_req = str(minimal_request or "").strip()
+        if not min_req and first_ex:
+            min_req = (f"{first_ex.get('method') or 'GET'} {first_ex.get('url') or ''} "
+                       f"body={str(first_ex.get('req_body') or '')[:500]}")
+        if not min_req:
+            min_req = (str(finding.get("repro") or "").strip()
+                       or str(finding.get("evidence") or "").strip()
+                       or f"finding #{fid}")
+        proof = _po.build_proof_object(
+            claim=(str(finding.get("title") or "").strip() or f"finding #{fid}")[:300],
+            scope_asset=scope[:512],
+            minimal_request=min_req[:4000],
+            positive_control=str(positive or "")[:1000],
+            negative_control=str(negative or "")[:1000],
+            oracle=str(oracle or "")[:2000],
+            counterevidence=str(counterevidence or "")[:1000],
+            proof_level=int(proof_level or 0),
+            proof_basis=basis,
+            evidence_refs=proof_refs[:16],
+            quotes=_quotes,
+            retests=list(retests or [])[:8] or [f"{src}: independent verification"],
+            verifier=(str(verifier or "").strip()
+                      or (f"{src}:intent:{iid}" if iid else f"{src}:independent")),
+            created_by=worker_name,
+            task_id=str(task_id or ""),
+            finding_id=fid,
+            proof_id="",
+            extra={"intent_id": iid, "source": src,
+                   **dict(extra or {})},
+        )
+        stored = await _po.store_proof(
+            store, task_id, proof, require_verified=True, actor=worker_name,
+            intent_id=iid)
+        proof_id = str(getattr(stored, "proof_id", "") or "")
+        proof_digest = str(getattr(stored, "certificate_digest", "") or "")
+        if proof_id:
+            suffix = (f"\nproof_id={proof_id} "
+                      f"proof_digest={getattr(stored, 'certificate_digest', '')}")
+            with _ctx.suppress(Exception):
+                nrow = await store._fetchone(
+                    "SELECT COALESCE(verify_note,'') verify_note FROM findings"
+                    " WHERE task_id=? AND id=?", (task_id, fid))
+                old_note = str(nrow["verify_note"] or "") if nrow else ""
+                await store._exec(
+                    "UPDATE findings SET verify_note=? WHERE task_id=? AND id=?",
+                    ((old_note[:max(0, 1000 - len(suffix))] + suffix)[:1000],
+                     task_id, fid))
+    except Exception as exc:                                   # noqa: BLE001
+        proof_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+        await record_proof_gap(
+            store, task_id, fid, source=f"{src}.proof_object",
+            detail=f"finding 已升级 verified，但 ProofObject 生成/存储失败：{proof_error}",
+            intent_id=iid)
+    return {"finding_id": fid, "verify_state": "verified", "gate": "verified",
+            "promoted": True, "already_verified": False,
+            "proof_id": proof_id, "proof_digest": proof_digest,
+            "proof_error": proof_error,
+            "exchange_refs": [f"exchange:{x}" for x in refs],
+            "evidence_refs": proof_refs}
 
 
 # --------------------------------------------------------------------------- #
@@ -367,4 +817,6 @@ __all__ = [
     "credential_login_only",
     "transient_auth_failure",
     "effective_impact_state",
+    "record_verification_evidence",
+    "promote_finding_from_verification",
 ]

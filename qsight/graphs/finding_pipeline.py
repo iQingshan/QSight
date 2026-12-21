@@ -182,31 +182,44 @@ async def process_finding(ctx: Any, finding_id: int) -> None:
                 if verdict != "reproduced":
                     await _clear_tries(store, tid, fid)
                     return
-                # docs/proof gate：复测 reproduced 只是复核结论，不能绕过
-                # proof_level>=3 + evidence_quotes 门禁；store 层统一决定
-                # 是 verified 还是降为 suspect（无 proof 的旧路径不再直写
-                # verified，旧的 vulnerable / impact_state 也会被撤销）。
-                _promoted: dict = {}
-                with contextlib.suppress(Exception):
-                    _promoted = await store.apply_retest_reproduction(
-                        tid, fid, note="自动 LLM 复测复现")
-                if str(_promoted.get("verify_state") or "") == "verified":
-                    with contextlib.suppress(Exception):
-                        from qsight.core import event_log as _elog
+                # docs/359 P0-2：retester settle 已通过统一桥（exchange 证据引用 +
+                # quotes -> proof gate -> store.verify_finding + ProofObject）处理
+                # reproduced；这里只消费 writeback，不再用 apply_retest_reproduction
+                # 直接改状态（那会丢掉 proof_id 或绕过本次新增证据）。
+                _wb = dict((out or {}).get("writeback") or {})
+                _after = await store._fetchone(
+                    "SELECT verify_state, proof_level, evidence_quotes"
+                    " FROM findings WHERE id=?", (fid,))
+                _proof_ok = False
+                if _after is not None:
+                    from qsight.core.proof_gate import proof_sufficient
 
-                        await _elog.append(store, tid, "finding.verified",
-                                           {"finding_id": fid, "result": "verified",
-                                            "note": "自动 LLM 复测复现"},
-                                           actor="verifier", ref=f"finding:{fid}")
+                    _proof_ok = (str(_after["verify_state"] or "") == "verified"
+                                 and proof_sufficient(_after["proof_level"],
+                                                      _after["evidence_quotes"]))
+                if _proof_ok and _wb.get("gate") == "verified":
+                    if _wb.get("promoted"):
+                        with contextlib.suppress(Exception):
+                            from qsight.core import event_log as _elog
+
+                            await _elog.append(
+                                store, tid, "finding.verified",
+                                {"finding_id": fid, "result": "verified",
+                                 "note": "自动 LLM 复测复现",
+                                 "proof_id": str(_wb.get("proof_id") or "")},
+                                actor="verifier", ref=f"finding:{fid}")
+                elif _wb.get("gate") == "gap":
+                    # settle 的 bridge 已写 proof gap（含 exchange/quote 证据不足原因）。
+                    pass
                 else:
-                    # docs/359 P0-2：复测 reproduced 但 proof gate 不足 → 写显式 gap，
-                    # 不能把“复现成功”静默丢成 candidate/suspect。
+                    # 兜底：任何 reproduced 但未 verified 的路径都必须留显式 gap。
                     from qsight.core.proof_gate import record_proof_gap
 
                     await record_proof_gap(
                         store, tid, fid, source="retester.reproduced",
-                        detail="复测 reproduced，但 finding 缺少 proof_level>=3 + "
-                               "evidence_quotes（或有反证），未升级 verified；"
+                        detail="复测 reproduced，但 finding 未通过 proof gate"
+                               "（proof_level>=3 + evidence_quotes + ProofObject）"
+                               f"或缺少 writeback 记录（gate={_wb.get('gate', '')}）；"
                                "请用 verify_finding(positive/negative/oracle/proof_level/"
                                "evidence_quotes) 补全。")
             elif has_report:
@@ -270,6 +283,7 @@ async def schedule_pending(ctx: Any, store: Any, *, limit: int = 2) -> int:
     done_set = set(done)
     rows = await store._fetchall(
         "SELECT id, verify_state, COALESCE(report,'') report FROM findings WHERE task_id=?"
+        " AND COALESCE(status,'') <> 'merged'"
         " AND (COALESCE(verify_state,'')='candidate'"
         "      OR (verify_state='verified' AND COALESCE(report,'')=''))"
         # 先补 verified-无报告（便宜且直接产出），再排队 candidate 复测

@@ -327,6 +327,25 @@ async def retest_finding(store: Any, ctx: Any, finding_id: int, *,
         _activity = evidence[:600]
         if verdict == "reproduced":
             _activity += "\n（机械重放仅证明响应一致，未证明正/负对照；不自动置 verified）"
+            # docs/359 P0-2：候选 finding 的复测 verdict=reproduced 不能静默留在
+            # candidate —— 机械重放无法满足 ProofObject 的 controls 要求，因此显式
+            # 记录 proof gap，指向 verify_* / verify_finding 补证路径。
+            try:
+                from qsight.core.proof_gate import proof_sufficient, record_proof_gap
+
+                _vs = str(row.get("verify_state") or "candidate")
+                if not (_vs == "verified" and proof_sufficient(
+                        row.get("proof_level"), row.get("evidence_quotes"))):
+                    await record_proof_gap(
+                        store, task_id, finding_id,
+                        source="retester.mechanical.reproduced",
+                        detail=f"机械重放仍可复现（HTTP {fp['status']}, {fp['len']}B），"
+                               "但只证明响应一致，缺少正/负对照、oracle、proof_level、"
+                               f"逐字 quotes；finding 保持 {_vs}。请用 verify_http/"
+                               "verify_ssrf/verify_finding 补全结构化证据。",
+                        intent_id=0)
+            except Exception:                                  # noqa: BLE001
+                pass
         with contextlib.suppress(Exception):
             await store.add_activity(
                 str(row.get("task_id") or ""), 0, 0, "system",

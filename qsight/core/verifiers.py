@@ -1,7 +1,9 @@
 """类别化验证 oracle（docs/266）——独立验证，不把状态码差异直接当影响。
 
-工具只返回结构化 verdict/evidence；写回 finding 仍由 worker 调 verify_finding/report_finding，
-避免验证器自说自话改库。
+工具返回结构化 verdict/evidence；验证成功（reproduced）时经统一桥
+（proof_gate.promote_finding_from_verification）附带 exchange 证据引用、走 proof gate、
+store.verify_finding + ProofObject 升级 linked finding；不满足则记录 proof gap。
+（docs/359 P0-2：验证成功不能停留在 candidate。）
 """
 
 from __future__ import annotations
@@ -24,39 +26,160 @@ def _jsonish(s: str) -> Any:
     return None
 
 
-async def _write_verify(ctx: Any, finding_id: int, note: str) -> dict[str, Any] | None:
-    """可选的结构化写回：验证器传 finding_id 时，直接完成独立复核（需不同意图）。"""
-    fid = int(finding_id or 0)
-    if not fid:
-        return None
-    try:
-        # 统一门禁：verify_* 的自动写回也不能绕过 verify_finding 的反事实要求。
-        # 只有显式包含正/负对照和 oracle 的 note 才允许 verified；否则降为 suspect，
-        # 让 worker 重新走 verify_finding(positive, negative, oracle, proof_level, quotes)。
-        _n = str(note or "")
-        _controls = all(k in _n for k in ("正对照", "负对照", "oracle", "proof_level", "evidence_quotes"))
-        _result = "verified" if _controls else "suspect"
-        r = await ctx.store.verify_finding(
-            ctx.task_id, fid, intent_id=int(getattr(ctx, "intent_id", 0) or 0),
-            result=_result, note=(_n + (
-                "" if _controls else
-                "\n[自动复核门禁] 缺少正对照/负对照/oracle/proof_level/evidence_quotes，"
-                "降为 suspect；请用 verify_finding 补全反事实证据。"))[:1000])
-        # gate 必须反映 store 实际落库的状态：自动验证器没有提交结构化
-        # proof_level/evidence_quotes 时，即使 note 里写了关键词也会被
-        # store 的证明门禁降为 suspect。
-        _state = str(r.get("verify_state") or "suspect")
-        if _state != "verified" and fid and hasattr(ctx.store, "add_activity"):
-            from qsight.core.proof_gate import record_proof_gap
+def _headers_text(headers: Any) -> str:
+    if isinstance(headers, dict):
+        return "\n".join(f"{k}: {v}" for k, v in headers.items())[:8000]
+    return str(headers or "")[:8000]
 
-            await record_proof_gap(
-                ctx.store, ctx.task_id, fid, source="verifier.writeback",
-                detail="验证器自动写回缺少结构化正/负对照、oracle、proof_level、"
-                       "evidence_quotes，proof gate 未放行。")
-        return {"finding_id": fid, "verify_state": _state,
-                "gate": "verified" if _state == "verified" else "suspect"}
-    except Exception as exc:                                  # noqa: BLE001
-        return {"finding_id": fid, "error": str(exc)[:220]}
+
+def _exchange_payload(*, method: str, url: str, status: int,
+                      req_body: str = "", resp_body: str = "",
+                      req_headers: Any = None, resp_headers: Any = None) -> dict[str, Any]:
+    return {"method": str(method or "GET").upper(), "url": str(url or ""),
+            "status": int(status or 0), "req_body": str(req_body or "")[:4000],
+            "resp_body": str(resp_body or "")[:8000],
+            "req_headers": _headers_text(req_headers),
+            "resp_headers": _headers_text(resp_headers)}
+
+
+async def _record_exchange(ctx: Any, payload: dict[str, Any]) -> int:
+    """Persist one verification request/response as an exchange evidence ref."""
+    try:
+        return int(await ctx.store.add_exchange(
+            task_id=ctx.task_id, intent_id=int(getattr(ctx, "intent_id", 0) or 0),
+            method=payload.get("method") or "GET", url=payload.get("url") or "",
+            status=int(payload.get("status") or 0),
+            req_body=str(payload.get("req_body") or ""),
+            resp_body=str(payload.get("resp_body") or ""),
+            req_headers=str(payload.get("req_headers") or ""),
+            resp_headers=str(payload.get("resp_headers") or "")))
+    except Exception:                                          # noqa: BLE001
+        return 0
+
+
+async def _resolve_linked_finding_general(
+    ctx: Any, *, urls: list[str] | tuple[str, ...] = (),
+    tokens: list[str] | tuple[str, ...] = (),
+) -> tuple[int, list[int]]:
+    """Find the candidate finding a successful verify_* result belongs to.
+
+    Matching is deliberately conservative: endpoint path (or full URL)/keyword
+    hints must appear in the finding's title/evidence/report/target/endpoint.
+    Multiple different-root-cause matches are not guessed; callers must pass
+    ``finding_id`` explicitly.
+    """
+    from urllib.parse import urlsplit
+
+    from qsight.db.rows import _finding_identity, _finding_identity_match
+
+    norm_urls: list[str] = []
+    paths: list[str] = []
+    for raw in urls or []:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        norm_urls.append(value.lower())
+        try:
+            path = (urlsplit(value).path or "").strip().lower()
+        except Exception:                                      # noqa: BLE001
+            path = ""
+        if len(path) >= 2 and path != "/" and path not in paths:
+            paths.append(path)
+    toks = [str(t or "").strip().lower() for t in (tokens or [])
+            if len(str(t or "").strip()) >= 4]
+    rows = await ctx.store._fetchall(
+        "SELECT id, intent_id, title, evidence, COALESCE(report,'') report, verify_state,"
+        " COALESCE(vulnclass,'') vulnclass, COALESCE(root_cause,'') root_cause,"
+        " COALESCE(parameter,'') parameter, COALESCE(endpoint,'') endpoint,"
+        " COALESCE(target,'') target, COALESCE(affected_endpoints,'[]') affected_endpoints"
+        " FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'"
+        " AND COALESCE(verify_state,'') NOT IN ('verified','discarded','not_reproduced')"
+        " ORDER BY id DESC LIMIT 200", (ctx.task_id,))
+    cands: list[int] = []
+    rows_by_id: dict[int, Any] = {}
+    for r in rows or []:
+        blob = "\n".join(str(r[k] or "") for k in (
+            "title", "evidence", "report", "target", "endpoint",
+            "affected_endpoints")).lower()
+        hit = any(u in blob for u in norm_urls)
+        if not hit:
+            hit = any(p in blob for p in paths)
+        if not hit:
+            hit = any(t in blob for t in toks)
+        if not hit:
+            continue
+        cid = int(r["id"])
+        cands.append(cid)
+        rows_by_id[cid] = r
+    my_intent = int(getattr(ctx, "intent_id", 0) or 0)
+    cands.sort(key=lambda cid: int(rows_by_id[cid]["intent_id"] or 0) == my_intent)
+    if len(cands) == 1:
+        return cands[0], cands
+    if len(cands) > 1:
+        idents = {
+            cid: _finding_identity(
+                str(rows_by_id[cid]["title"] or ""), str(rows_by_id[cid]["evidence"] or ""),
+                target=str(rows_by_id[cid]["target"] or ""),
+                endpoint=str(rows_by_id[cid]["endpoint"] or ""),
+                parameter=str(rows_by_id[cid]["parameter"] or ""),
+                vulnclass=str(rows_by_id[cid]["vulnclass"] or ""),
+                root_cause=str(rows_by_id[cid]["root_cause"] or ""))
+            for cid in cands}
+        first = idents[cands[0]]
+        if all(_finding_identity_match(first, idents[cid]) for cid in cands[1:]):
+            return cands[0], cands
+    return 0, cands
+
+
+async def _bridge_verify_success(
+    ctx: Any, finding_id: int, *, source: str, url: str = "",
+    hint_urls: list[str] | None = None,
+    exchange_payloads: list[dict[str, Any]] | None = None,
+    success_detail: str = "", positive: str = "", negative: str = "",
+    oracle: str = "", evidence_quotes: str = "", proof_level: int = 3,
+    proof_basis: str = "executed-live", note: str = "",
+    minimal_request: str = "", scope_asset: str = "",
+    retests: list[str] | None = None, extra: dict[str, Any] | None = None,
+    auto_match: bool = True, tokens: list[str] | None = None,
+) -> dict[str, Any]:
+    """Common writeback for every category verifier (docs/359 P0-2).
+
+    Records the verify requests as exchanges, resolves the linked finding when
+    the caller did not pass one, then delegates the proof gate + ProofObject +
+    disposition reopen to ``promote_finding_from_verification``.
+    """
+    from qsight.core.proof_gate import promote_finding_from_verification
+
+    payloads = [p for p in (exchange_payloads or []) if isinstance(p, dict)]
+    exchange_ids: list[int] = []
+    for payload in payloads:
+        eid = await _record_exchange(ctx, payload)
+        if eid:
+            exchange_ids.append(eid)
+    fid = int(finding_id or 0)
+    candidates: list[int] = []
+    if not fid and auto_match:
+        match_urls = list(hint_urls or ([] if not url else [url]))
+        fid, candidates = await _resolve_linked_finding_general(
+            ctx, urls=match_urls, tokens=list(tokens or []))
+    detail = success_detail or note
+    if not fid and auto_match:
+        detail = (f"{source} 验证成功（{success_detail[:200]}），但没有 linked finding"
+                  f"（未传 finding_id，按证据匹配到 {candidates if candidates else '0 条候选'}）；"
+                  "请先 report_finding 或显式传 finding_id。")
+    wb = await promote_finding_from_verification(
+        ctx.store, ctx.task_id, fid, source=source,
+        intent_id=int(getattr(ctx, "intent_id", 0) or 0),
+        worker=str(getattr(ctx, "worker", "") or source),
+        note=note or f"{source} 独立复现：{success_detail[:300]}",
+        success_detail=success_detail, positive=positive, negative=negative,
+        oracle=oracle, evidence_quotes=evidence_quotes, proof_level=proof_level,
+        proof_basis=proof_basis, exchange_ids=exchange_ids,
+        minimal_request=minimal_request, scope_asset=scope_asset or url,
+        retests=list(retests or []), extra=extra or {})
+    if candidates and not wb.get("candidate_ids"):
+        wb["candidate_ids"] = candidates
+    return wb
 
 
 def _sqli_probe_request(url: str, body_template: str, cond: str, *, encoded: bool = False) -> tuple[str, str]:
@@ -241,7 +364,8 @@ async def _promote_sqli_finding(
             (new_ev, ctx.task_id, fid))
         finding["evidence"] = new_ev
     # 可审计的验证记录（即使 finding 回写随后被 critic 拒绝，证据仍在）
-    act_body = "\n".join((extract_line, baseline_t, baseline_f,
+    act_body = "\n".join((f"finding #{fid} gate=verified", extract_line,
+                          baseline_t, baseline_f,
                           " ".join(exchange_refs)))[:1800]
     act_id = 0
     try:
@@ -356,16 +480,70 @@ async def _promote_sqli_finding(
 class VerifySSRFArgs(BaseModel):
     token: str = Field(description="oast_new 返回的回连令牌")
     min_hits: int = Field(default=1, description="判定复现所需最少命中数")
+    finding_id: int = Field(default=0, description="可选：验证通过时回写该 finding（需另一条意图独立复核）")
 
 
-async def verify_ssrf(ctx: Any, token: str = "", min_hits: int = 1) -> str:
+async def verify_ssrf(ctx: Any, token: str = "", min_hits: int = 1,
+                      finding_id: int = 0) -> str:
     hits = oast.hits_of(token)
-    ok = len(hits) >= max(1, int(min_hits or 1))
-    return json.dumps({"kind": "ssrf/oast", "verdict": "reproduced" if ok else "unknown",
+    need = max(1, int(min_hits or 1))
+    ok = len(hits) >= need
+    if not ok:
+        return json.dumps({"kind": "ssrf/oast", "verdict": "unknown",
+                           "token": token, "hits": len(hits), "sample": hits[:5],
+                           "writeback": None, "exchange_refs": [],
+                           "note": "没有观察到回连：确认目标可达性/回连地址/协议，或改用带内 oracle"},
+                          ensure_ascii=False)[:6000]
+    # docs/359 P0-2：回连成功也必须落到 exchange 证据 + finding 升级桥。
+    sample_hits = [h for h in hits[:8] if isinstance(h, dict)]
+    payloads: list[dict[str, Any]] = []
+    quotes: list[str] = []
+    for h in sample_hits:
+        method = str(h.get("method") or "GET").upper()
+        path = str(h.get("path") or "")
+        ua = str(h.get("ua") or "")
+        body = str(h.get("body") or "")
+        record = (f"OAST hit token={token} method={method} path={path}"
+                  f" ua={ua} body={body}")[:2000]
+        payloads.append(_exchange_payload(
+            method=method, url=(path or f"oast://{token}"), status=0,
+            req_body=body, resp_body=record))
+        if len(path.strip()) >= 4:
+            quotes.append(path.strip()[:200])
+        if len(body.strip()) >= 4:
+            quotes.append(body.strip()[:200])
+    if not quotes:
+        quotes.append(f"OAST hit token={token}")
+    quotes = list(dict.fromkeys(quotes))[:6]
+    detail = (f"verify_ssrf 收到 {len(hits)} 次回连（阈值 {need}）："
+              + "; ".join(f"{h.get('method') or 'GET'} {h.get('path') or ''}"
+                          + (f" body={str(h.get('body') or '')[:80]!r}"
+                             if h.get("body") else "")
+                          for h in sample_hits[:3]))[:300]
+    positive = (f"OAST 令牌 {token} 命中 {len(hits)} 次（阈值 {need}）；样本："
+                + "; ".join(f"{h.get('method') or 'GET'} {str(h.get('path') or '')[:120]}"
+                            for h in sample_hits[:3]))[:600]
+    negative = (f"同一令牌无回连（命中<{need}）时 verdict=unknown 且不写回；"
+                f"令牌为一次性随机值，仅出现在注入载荷中，普通扫描/背景流量不会携带。")
+    oracle = ("带外回连 oracle：随机 OAST 令牌仅由漏洞载荷发出，目标服务端主动请求该"
+              "回调地址才会产生 hit；不是状态码或关键词差异。")
+    wb = await _bridge_verify_success(
+        ctx, finding_id, source="verify_ssrf", url="",
+        exchange_payloads=payloads, success_detail=detail,
+        positive=positive, negative=negative, oracle=oracle,
+        evidence_quotes="\n".join(quotes), proof_level=3,
+        note=f"verify_ssrf 独立复现：{detail[:300]}",
+        minimal_request=f"OAST callback token={token}; hits={len(hits)}",
+        scope_asset=f"oast:{token}", retests=[f"verify_ssrf: hits={len(hits)}"],
+        extra={"token": token, "hits": len(hits), "min_hits": need},
+        tokens=[token])
+    return json.dumps({"kind": "ssrf/oast", "verdict": "reproduced",
                        "token": token, "hits": len(hits), "sample": hits[:5],
-                       "note": "有回连=可复现；升级影响仍需读数据/flag 证据" if ok
-                       else "没有观察到回连：确认目标可达性/回连地址/协议，或改用带内 oracle"},
-                      ensure_ascii=False)[:6000]
+                       "writeback": wb,
+                       "exchange_refs": wb.get("exchange_refs") or [],
+                       "note": "有回连=可复现；已附 exchange 证据并通过 proof gate 尝试升级 "
+                               "linked finding（writeback.gate 为 verified/gap）"},
+                      ensure_ascii=False)[:8000]
 
 
 class VerifyHTTPArgs(BaseModel):
@@ -380,18 +558,24 @@ class VerifyHTTPArgs(BaseModel):
     expect_json: str = Field(default="", description="期望 JSON 键值（JSON 字符串/dict 子集）")
     repeat: int = Field(default=1, description="重复次数（1..5）")
     timeout_s: float = Field(default=25.0, description="超时秒")
+    finding_id: int = Field(default=0, description="可选：验证通过时回写该 finding（需另一条意图独立复核）")
 
 
 async def verify_http(ctx: Any, url: str = "", method: str = "GET",
                       headers: dict[str, str] | None = None, body: str = "",
                       json_body: str = "", expect_status: int = 0, expect_contains: str = "",
                       expect_not_contains: str = "", expect_json: str = "",
-                      repeat: int = 1, timeout_s: float = 25.0) -> str:
+                      repeat: int = 1, timeout_s: float = 25.0,
+                      finding_id: int = 0) -> str:
     jb = _jsonish(json_body) if json_body else None
     ej = _jsonish(expect_json) if expect_json else None
     reps = max(1, min(5, int(repeat or 1)))
+    has_expect = bool(expect_status or expect_contains or expect_not_contains or expect_json)
+    has_content_expect = bool(expect_contains or expect_not_contains or expect_json)
     results: list[dict[str, Any]] = []
-    ok_all = True
+    texts: list[str] = []
+    response_meta: list[tuple[int, int, str, dict[str, Any]]] = []
+    ok_all = has_expect
     for _ in range(reps):
         r = await _http_full(ctx, method, url, headers=headers or {}, body=body,
                              json_body=jb, timeout=float(timeout_s or 25))
@@ -402,23 +586,111 @@ async def verify_http(ctx: Any, url: str = "", method: str = "GET",
         text = str(r.get("text") or "")
         obj = _jsonish(text)
         notes: list[str] = []
+        if not has_expect:
+            notes.append("未提供任何期望判据（expect_status/expect_contains/"
+                         "expect_not_contains/expect_json）；单看 HTTP 成功不构成复现")
         if int(expect_status or 0) and int(r.get("status") or 0) != int(expect_status):
             notes.append(f"status={r.get('status')} != {expect_status}")
         if expect_contains and expect_contains not in text:
             notes.append("缺少期望文本")
         if expect_not_contains and expect_not_contains in text:
             notes.append("出现了不应出现的文本")
-        if isinstance(ej, dict) and isinstance(obj, dict):
-            for k, v in ej.items():
-                if obj.get(k) != v:
-                    notes.append(f"json.{k} != {v!r}")
+        if isinstance(ej, dict):
+            if not isinstance(obj, dict):
+                notes.append("响应不是 JSON 对象，无法校验 expect_json")
+            else:
+                for k, v in ej.items():
+                    if obj.get(k) != v:
+                        notes.append(f"json.{k} != {v!r}")
         ok = not notes
         ok_all = ok_all and ok
         results.append({"ok": ok, "status": r.get("status"), "len": len(text),
                         "notes": notes, "body": text[:300]})
+        if ok:
+            texts.append(text)
+            response_meta.append((int(r.get("status") or 0), len(text), text,
+                                  dict(r.get("headers") or {})))
+    writeback: dict[str, Any] | None = None
+    exchange_refs: list[str] = []
+    if ok_all and response_meta:
+        import hashlib
+
+        status0, len0, text0, _ = response_meta[0]
+        sha0 = hashlib.sha1(text0.encode("utf-8", "replace")).hexdigest()
+        parts: list[str] = []
+        if expect_status:
+            parts.append(f"status={expect_status}")
+        if expect_contains:
+            parts.append(f"contains={expect_contains[:80]!r}")
+        if expect_not_contains:
+            parts.append(f"not_contains={expect_not_contains[:80]!r}")
+        if expect_json:
+            parts.append(f"json={expect_json[:100]}")
+        criteria = "；".join(parts) or "无"
+        # Quotes must be verbatim response text (evidence_quotes / ProofObject).
+        quotes: list[str] = []
+        if expect_contains:
+            for line in str(expect_contains).splitlines():
+                if len(line.strip()) >= 4:
+                    quotes.append(line.strip()[:240])
+        for text in texts:
+            for line in str(text).splitlines():
+                line = line.strip()
+                if len(line) >= 4 and (expect_contains and expect_contains in line
+                                       or len(quotes) < 2):
+                    if line[:240] not in quotes:
+                        quotes.append(line[:240])
+                if len(quotes) >= 5:
+                    break
+            if len(quotes) >= 5:
+                break
+        if not quotes and len(text0.strip()) >= 4:
+            quotes.append(text0.strip()[:240])
+        quotes = quotes[:6]
+        detail = (f"verify_http 重复 {reps} 次命中期望判据（{criteria}）："
+                  f"HTTP {status0} len={len0} sha1={sha0[:16]} body={text0[:180]!r}")
+        positive = (f"重复 {reps} 次请求全部命中期望判据（{criteria}）；"
+                    f"观测 HTTP {status0} len={len0} sha1={sha0[:16]}；"
+                    f"响应片段 {text0[:200]!r}")[:900]
+        if expect_not_contains:
+            negative = (f"负向判据：响应中未出现 {expect_not_contains[:100]!r}"
+                        "（若出现则 verdict=unknown、不写回）。")
+        else:
+            negative = (f"对照判据：任一期望不满足（非 {expect_status or '期望'} 状态/"
+                        "缺少期望文本/JSON 不符）时 verdict=unknown 且不写回；"
+                        "本次重放未出现负向命中。")
+        oracle = (f"黑盒内容 oracle：同一请求重复 {reps} 次得到稳定响应指纹"
+                  f"（HTTP {status0}, len={len0}, sha1={sha0[:16]}），且满足内容判据"
+                  f"（{criteria}）；HTTP 状态码本身不构成证明。")
+        # A status-only match is not proof_level>=3; the bridge records a gap.
+        proof_level = 3 if has_content_expect else 2
+        payloads = [
+            _exchange_payload(
+                method=method, url=url, status=status, req_body=(json_body or body),
+                resp_body=text, req_headers=headers or {},
+                resp_headers=resp_headers)
+            for status, _ln, text, resp_headers in response_meta
+        ]
+        writeback = await _bridge_verify_success(
+            ctx, finding_id, source="verify_http", url=url,
+            exchange_payloads=payloads, success_detail=detail,
+            positive=positive, negative=negative, oracle=oracle,
+            evidence_quotes="\n".join(quotes), proof_level=proof_level,
+            note=f"verify_http 独立复现：{detail[:300]}",
+            minimal_request=f"{str(method or 'GET').upper()} {url} "
+                            f"body={(json_body or body)[:500]}",
+            scope_asset=url, retests=[f"verify_http: repeats={reps}, criteria={criteria}"],
+            extra={"url": url, "method": str(method or 'GET').upper(),
+                   "criteria": parts, "repeat": reps})
+        exchange_refs = list(writeback.get("exchange_refs") or [])
     return json.dumps({"kind": "http", "verdict": "reproduced" if ok_all else "unknown",
-                       "url": url, "repeats": reps, "results": results},
-                      ensure_ascii=False)[:8000]
+                       "url": url, "repeats": reps, "results": results,
+                       "writeback": writeback, "exchange_refs": exchange_refs,
+                       "note": ("命中期望判据，已附 exchange 证据并尝试经 proof gate 升级 "
+                                "linked finding；writeback.gate 为 verified 或 gap"
+                                if ok_all else
+                                "未命中/缺少期望判据；没有 reproduced 结论")},
+                      ensure_ascii=False)[:12000]
 
 
 class VerifyBusinessArgs(BaseModel):
@@ -426,11 +698,12 @@ class VerifyBusinessArgs(BaseModel):
     steps_json: str = Field(default="[]", description="business_flow 的步骤 JSON（含 expect）")
     headers: dict[str, str] = Field(default_factory=dict, description="共享请求头/会话")
     timeout_s: float = Field(default=30.0, description="单步超时秒")
+    finding_id: int = Field(default=0, description="可选：验证通过时回写该 finding（需另一条意图独立复核）")
 
 
 async def verify_business(ctx: Any, base_url: str = "", steps_json: str = "[]",
                           headers: dict[str, str] | None = None,
-                          timeout_s: float = 30.0) -> str:
+                          timeout_s: float = 30.0, finding_id: int = 0) -> str:
     """用 business_flow 的不变量/期望判据做独立业务验证（薄包装，返回结构化 verdict）。"""
     from qsight.core.capability_tools import business_flow
 
@@ -441,12 +714,96 @@ async def verify_business(ctx: Any, base_url: str = "", steps_json: str = "[]",
     except Exception:                                         # noqa: BLE001
         return json.dumps({"kind": "business", "verdict": "unknown", "error": raw[:400]},
                           ensure_ascii=False)
+    try:
+        steps_def = json.loads(steps_json or "[]")
+    except Exception:                                         # noqa: BLE001
+        steps_def = []
+    if not isinstance(steps_def, list):
+        steps_def = []
+    expects = [st.get("expect") for st in steps_def
+               if isinstance(st, dict) and isinstance(st.get("expect"), dict)
+               and st.get("expect")]
+    has_expect = bool(expects)
+    has_content_expect = any(
+        any(k in e for k in ("contains", "not_contains", "json"))
+        for e in expects if isinstance(e, dict))
+    ok = bool(d.get("ok")) and has_expect
+    steps_out = [x for x in (d.get("steps") or []) if isinstance(x, dict)]
+    payloads: list[dict[str, Any]] = []
+    quotes: list[str] = []
+    try:
+        from urllib.parse import urljoin
+    except Exception:                                         # noqa: BLE001
+        urljoin = None  # type: ignore[assignment]
+    for idx, x in enumerate(steps_out):
+        n = int(x.get("n") or idx + 1)
+        st = steps_def[n - 1] if 0 <= n - 1 < len(steps_def) and isinstance(
+            steps_def[n - 1], dict) else {}
+        method = str(st.get("method") or "GET").upper()
+        u = str(x.get("url") or st.get("url") or "")
+        if not u:
+            path = str(st.get("path") or "/")
+            if base_url and urljoin:
+                u = urljoin(str(base_url).rstrip("/") + "/", path.lstrip("/"))
+            else:
+                u = path
+        req_body = (json.dumps(st.get("json"), ensure_ascii=False)
+                    if isinstance(st, dict) and "json" in st
+                    else str(st.get("body") or "") if isinstance(st, dict) else "")
+        body = str(x.get("body") or "")
+        status = int(x.get("status") or 0)
+        record = body if len(body.strip()) >= 4 else (
+            f"HTTP {status} len={int(x.get('len') or 0)} ok={bool(x.get('ok'))} "
+            f"note={str(x.get('note') or '')}")
+        payloads.append(_exchange_payload(
+            method=method, url=u, status=status, req_body=req_body,
+            resp_body=record, req_headers=headers or {}))
+        if len(record.strip()) >= 4 and record.strip()[:240] not in quotes:
+            quotes.append(record.strip()[:240])
+    writeback: dict[str, Any] | None = None
+    exchange_refs: list[str] = []
+    if ok:
+        expects_summary = "; ".join(
+            f"step{i + 1}:{json.dumps(e, ensure_ascii=False)[:120]}"
+            for i, e in enumerate(expects))[:500]
+        steps_summary = "; ".join(
+            f"#{x.get('n')} {x.get('label') or ''} status={x.get('status')} ok={x.get('ok')}"
+            for x in steps_out[:8])[:500]
+        detail = (f"verify_business {int(d.get('finished') or 0)}/{int(d.get('total') or 0)} 步"
+                  f"全部满足 expect；{steps_summary}")
+        positive = (f"业务序列 {len(steps_out)} 步全部通过 expect 判据：{expects_summary}；"
+                    f"观测：{steps_summary}")[:900]
+        negative = (f"任一 expect 判据不满足时 business_flow.ok=false、verdict=unknown 且不写回；"
+                    f"本次 {len(expects)} 条 expect 均未失败。")[:900]
+        oracle = ("业务不变量 oracle：按顺序重放真实业务步骤，并要求各步 expect"
+                  "（状态码/响应内容/JSON 字段）成立；单步 200 不足以通过，"
+                  "依赖业务状态/数据不变量作为判据。")
+        step_urls = [str(x.get("url") or "") for x in steps_out if x.get("url")]
+        writeback = await _bridge_verify_success(
+            ctx, finding_id, source="verify_business",
+            url=(step_urls[-1] if step_urls else base_url),
+            hint_urls=(step_urls or ([base_url] if base_url else [])),
+            exchange_payloads=payloads, success_detail=detail,
+            positive=positive, negative=negative, oracle=oracle,
+            evidence_quotes="\n".join(quotes[:6]),
+            proof_level=(3 if has_content_expect else 2),
+            note=f"verify_business 独立复现：{detail[:300]}",
+            minimal_request=f"business_flow base_url={base_url} steps={steps_json[:600]}",
+            scope_asset=(base_url or (step_urls[0] if step_urls else "")),
+            retests=[f"verify_business: {len(steps_out)} steps ok"],
+            extra={"finished": d.get("finished"), "total": d.get("total"),
+                   "has_content_expect": has_content_expect})
+        exchange_refs = list(writeback.get("exchange_refs") or [])
     return json.dumps({"kind": "business",
-                       "verdict": "reproduced" if d.get("ok") else "unknown",
+                       "verdict": "reproduced" if ok else "unknown",
                        "finished": d.get("finished"), "total": d.get("total"),
                        "steps": [{k: x.get(k) for k in ("n", "label", "ok", "status", "note", "url")}
-                                 for x in (d.get("steps") or [])[:12]]},
-                      ensure_ascii=False)[:8000]
+                                 for x in (d.get("steps") or [])[:12]],
+                       "writeback": writeback, "exchange_refs": exchange_refs,
+                       "note": ("全部 expect 判据通过；已尝试经 proof gate 升级 linked finding"
+                                if ok else
+                                "未提供 expect 判据或步骤未全部通过；不构成 reproduced")},
+                      ensure_ascii=False)[:12000]
 
 
 class VerifyTimingArgs(BaseModel):
@@ -458,15 +815,33 @@ class VerifyTimingArgs(BaseModel):
     count: int = Field(default=3, description="每侧重复次数（1..5）")
     min_delta_ms: int = Field(default=500, description="判定时延差阈值（ms）")
     timeout_s: float = Field(default=30.0, description="单请求超时秒")
+    finding_id: int = Field(default=0, description="可选：验证通过时回写该 finding（需另一条意图独立复核）")
 
 
 async def verify_timing(ctx: Any, url: str = "", method: str = "POST",
                         headers: dict[str, str] | None = None, baseline_body: str = "",
                         payload_body: str = "", count: int = 3, min_delta_ms: int = 500,
-                        timeout_s: float = 30.0) -> str:
+                        timeout_s: float = 30.0, finding_id: int = 0) -> str:
     n = max(1, min(5, int(count or 3)))
     base: list[float] = []
     pay: list[float] = []
+    payloads: list[dict[str, Any]] = []
+    quotes: list[str] = []
+
+    def _collect(r: dict[str, Any], req_body: str) -> None:
+        if not r.get("ok"):
+            return
+        status = int(r.get("status") or 0)
+        ms = float(r.get("ms") or 0)
+        body = str(r.get("body") or "")
+        record = body if len(body.strip()) >= 4 else (
+            f"HTTP {status} len={int(r.get('len') or 0)} ms={ms:.0f} (timing sample)")
+        payloads.append(_exchange_payload(
+            method=method, url=url, status=status, req_body=req_body,
+            resp_body=record, req_headers=headers or {}))
+        if len(record.strip()) >= 4 and record.strip()[:240] not in quotes:
+            quotes.append(record.strip()[:240])
+
     for _ in range(n):
         rb = await _http_one(ctx, method, url, headers=headers or {}, body=baseline_body,
                              timeout=float(timeout_s or 30))
@@ -474,17 +849,48 @@ async def verify_timing(ctx: Any, url: str = "", method: str = "POST",
                              timeout=float(timeout_s or 30))
         if rb.get("ok"):
             base.append(float(rb.get("ms") or 0))
+            _collect(rb, baseline_body)
         if rp.get("ok"):
             pay.append(float(rp.get("ms") or 0))
+            _collect(rp, payload_body)
     mb = statistics.median(base) if base else 0.0
     mp = statistics.median(pay) if pay else 0.0
     ok = bool(base and pay and (mp - mb) >= float(min_delta_ms or 500))
+    writeback: dict[str, Any] | None = None
+    exchange_refs: list[str] = []
+    if ok:
+        delta = mp - mb
+        detail = (f"verify_timing：payload 中位 {mp:.1f}ms vs 基线 {mb:.1f}ms，"
+                  f"delta={delta:.1f}ms ≥ 阈值 {int(min_delta_ms or 500)}ms（n={n}）")
+        positive = (f"payload 侧 {n} 次中位耗时 {mp:.1f}ms（样本 {pay}）；"
+                    f"基线中位 {mb:.1f}ms；差值 {delta:.1f}ms")[:900]
+        negative = (f"基线请求（同 URL/方法/头，仅 body 为 {baseline_body[:120]!r}）"
+                    f" {n} 次中位 {mb:.1f}ms；未携带延迟条件的样本未出现该延迟")[:900]
+        oracle = ("时间盲 oracle：同一端点在重复请求下，只有携带延迟条件的 payload body "
+                  f"稳定比基线慢 ≥{int(min_delta_ms or 500)}ms（中位数），不是单次抖动/"
+                  "状态码/长度差异。")
+        writeback = await _bridge_verify_success(
+            ctx, finding_id, source="verify_timing", url=url,
+            exchange_payloads=payloads, success_detail=detail,
+            positive=positive, negative=negative, oracle=oracle,
+            evidence_quotes="\n".join(quotes[:6]), proof_level=3,
+            note=f"verify_timing 独立复现：{detail[:300]}",
+            minimal_request=f"{str(method or 'POST').upper()} {url} "
+                            f"baseline_body={baseline_body[:300]} "
+                            f"payload_body={payload_body[:300]}",
+            scope_asset=url,
+            retests=[f"verify_timing: count={n}, delta_ms={delta:.1f}"],
+            extra={"baseline_median_ms": round(mb, 1),
+                   "payload_median_ms": round(mp, 1), "delta_ms": round(delta, 1)})
+        exchange_refs = list(writeback.get("exchange_refs") or [])
     return json.dumps({"kind": "timing", "verdict": "reproduced" if ok else "unknown",
                        "baseline_median_ms": round(mb, 1), "payload_median_ms": round(mp, 1),
                        "delta_ms": round(mp - mb, 1), "samples_baseline": base,
-                       "samples_payload": pay,
-                       "note": "时间盲需要稳定可重复；单次差异不算结论"},
-                      ensure_ascii=False)[:6000]
+                       "samples_payload": pay, "writeback": writeback,
+                       "exchange_refs": exchange_refs,
+                       "note": "时间盲需要稳定可重复；单次差异不算结论；"
+                               "reproduced 已尝试经 proof gate 升级 linked finding"},
+                      ensure_ascii=False)[:10000]
 
 
 class VerifySqliArgs(BaseModel):
@@ -658,20 +1064,61 @@ async def verify_evm(ctx: Any, url: str = "", method: str = "eth_call",
     if not r.get("ok"):
         return json.dumps({"kind": "evm", "verdict": "unknown", "error": r.get("error")},
                           ensure_ascii=False)
-    obj = _jsonish(str(r.get("text") or "")) or {}
+    text = str(r.get("text") or "")
+    obj = _jsonish(text) or {}
     result = obj.get("result")
     sres = json.dumps(result, ensure_ascii=False) if not isinstance(result, str) else result
-    ok = (not expect_result or sres == expect_result) and (
+    has_expect = bool(expect_result or expect_contains)
+    ok = bool(has_expect) and (not expect_result or sres == expect_result) and (
         not expect_contains or expect_contains in sres)
     writeback = None
+    exchange_refs: list[str] = []
     if ok:
-        writeback = await _write_verify(
-            ctx, finding_id, f"verify_evm {method} result={str(sres)[:200]}")
+        quotes: list[str] = []
+        if expect_result and len(expect_result.strip()) >= 4:
+            quotes.append(expect_result.strip()[:240])
+        if expect_contains and len(expect_contains.strip()) >= 4:
+            quotes.append(expect_contains.strip()[:240])
+        for line in text.splitlines():
+            line = line.strip()
+            if len(line) >= 4 and line[:240] not in quotes:
+                quotes.append(line[:240])
+            if len(quotes) >= 5:
+                break
+        if not quotes and len(sres.strip()) >= 4:
+            quotes.append(sres.strip()[:240])
+        detail = (f"verify_evm {method} result={str(sres)[:200]!r} 命中期望"
+                  + (f" expect_result={expect_result[:100]!r}" if expect_result else "")
+                  + (f" expect_contains={expect_contains[:100]!r}" if expect_contains else ""))
+        positive = (f"JSON-RPC {method} 返回 result={str(sres)[:300]!r}，"
+                    f"满足 expect_result/expect_contains 判据")[:900]
+        negative = ("期望 result 不相等/不包含时 verdict=unknown 且不写回；"
+                    "本次返回精确命中期望值。")[:900]
+        oracle = ("链上状态 oracle：JSON-RPC 返回的 result 由合约/链上状态决定，"
+                  f"精确等于/包含期望值 {str(expect_result or expect_contains)[:120]!r}；"
+                  "不是 HTTP 200 或泛化文本。")
+        payload = _exchange_payload(
+            method="POST", url=url, status=int(r.get("status") or 0),
+            req_body=json.dumps(body, ensure_ascii=False), resp_body=text,
+            req_headers={"Content-Type": "application/json"},
+            resp_headers=dict(r.get("headers") or {}))
+        writeback = await _bridge_verify_success(
+            ctx, finding_id, source="verify_evm", url=url,
+            exchange_payloads=[payload], success_detail=detail,
+            positive=positive, negative=negative, oracle=oracle,
+            evidence_quotes="\n".join(quotes[:6]), proof_level=3,
+            note=f"verify_evm 独立复现：{detail[:300]}",
+            minimal_request=f"POST {url} json={json.dumps(body, ensure_ascii=False)[:600]}",
+            scope_asset=url, retests=[f"verify_evm: {method} result matched"],
+            extra={"method": method, "result": str(sres)[:300]})
+        exchange_refs = list(writeback.get("exchange_refs") or [])
     return json.dumps({"kind": "evm", "verdict": "reproduced" if ok else "unknown",
                        "status": r.get("status"), "result": result,
-                       "writeback": writeback,
-                       "note": "验证链上状态/交易结果；失败请看 revert/status"},
-                      ensure_ascii=False)[:6000]
+                       "writeback": writeback, "exchange_refs": exchange_refs,
+                       "note": ("验证链上状态/交易结果命中期望；已尝试经 proof gate 升级 "
+                                "linked finding" if ok else
+                                "未提供 expect_result/expect_contains 或未命中；失败请看 revert/status")},
+                      ensure_ascii=False)[:10000]
 
 
 __all__ = ["VerifySSRFArgs", "verify_ssrf", "VerifyHTTPArgs", "verify_http",

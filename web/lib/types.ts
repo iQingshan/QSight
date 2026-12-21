@@ -42,6 +42,10 @@ export interface Finding {
   verify_state?: string;
   verify_note?: string;
   verified_by?: number;
+  /** 处置状态：open / fixed / accepted（独立于 verify_state；fixed 仅限 proof-backed verified） */
+  disposition?: string;
+  impact_state?: string;
+  affected_endpoints?: string[];
 }
 
 export interface Asset {

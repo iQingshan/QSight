@@ -2310,6 +2310,7 @@ async def evidence_search(ctx: Any, pattern: str = "", scope: str = "all",
     if "findings" in scopes:
         rows = await ctx.store._fetchall(
             "SELECT id, title, evidence FROM findings WHERE task_id=?"
+            " AND COALESCE(status,'') <> 'merged'"
             " ORDER BY id DESC LIMIT 200", (ctx.task_id,))
         for r in rows:
             _scan(str(r["evidence"] or ""), "finding", f"#{r['id']} {str(r['title'])[:60]}",
@@ -3215,19 +3216,24 @@ SPECS.extend([
 from qsight.core import verifiers as _verifiers_tools
 SPECS.extend([
     Spec("verify_ssrf",
-         "类 SSRF/XXE 验证：检查 OAST 令牌是否收到回连，返回 reproduced/unknown 与命中样本。",
+         "类 SSRF/XXE 验证：检查 OAST 令牌是否收到回连，返回 reproduced/unknown 与命中样本；"
+         "传 finding_id（或唯一匹配）时记录回连 exchange 证据并经 proof gate / ProofObject 升级 finding。",
          _verifiers_tools.VerifySSRFArgs, _verifiers_tools.verify_ssrf, True,
          ("回连", "ssrf", "xxe", "带外", "oob", "验证", "复现", "impact")),
     Spec("verify_http",
-         "通用 HTTP 影响验证：重复请求并校验 status/contains/json 期望，返回结构化 verdict/证据。",
+         "通用 HTTP 影响验证：重复请求并校验 status/contains/json 期望，返回结构化 verdict/证据；"
+         "传 finding_id（或按 URL 唯一匹配）时保存 exchange refs/quotes，经 proof gate / ProofObject "
+         "升级 finding（仅 status=200 不足以 verified）。",
          _verifiers_tools.VerifyHTTPArgs, _verifiers_tools.verify_http, True,
          ("验证", "复现", "影响", "复核", "status", "contains", "json", "oracle")),
     Spec("verify_business",
-         "业务不变量验证：按 business_flow 的 expect 判据跑业务序列，返回结构化 verdict。",
+         "业务不变量验证：按 business_flow 的 expect 判据跑业务序列，返回结构化 verdict；"
+         "传 finding_id 时经统一 bridge 升级 finding。",
          _verifiers_tools.VerifyBusinessArgs, _verifiers_tools.verify_business, True,
          ("业务", "不变量", "验证", "复现", "下单", "订单", "库存", "余额", "并发")),
     Spec("verify_timing",
-         "时间盲/时延 oracle：对比基线 body 与 payload body 的多次响应中位耗时。",
+         "时间盲/时延 oracle：对比基线 body 与 payload body 的多次响应中位耗时；"
+         "传 finding_id 时经统一 bridge 升级 finding。",
          _verifiers_tools.VerifyTimingArgs, _verifiers_tools.verify_timing, True,
          ("时间盲", "时延", "sleep", "盲注", "oracle", "验证", "复现")),
     Spec("verify_sqli",

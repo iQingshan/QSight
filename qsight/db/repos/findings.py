@@ -525,9 +525,12 @@ class FindingsRepo(StoreBase):
         显式迁移映射（只用于历史数据 / 直接写 status 的旧路径）：
         * legacy ``status`` → ``disposition``：fixed→fixed；accepted/risk_accepted→accepted；
           其余（open/unknown/空）→open；merged 行保留 status=merged。
-        * ``disposition=fixed`` 且 ``verify_state`` 不是 verified（candidate/unverified/
-          suspect/未设置）→ ``verify_state=not_reproduced``、``impact_state=suspected``；
-          即 fixed 不再与 candidate/unverified 共存。已验证且 proof 充分的 fixed 保留。
+        * **fixed 只允许 proof-backed verified**。``disposition=fixed`` 但
+          ``verify_state`` 不是 verified、或 verified 但 proof 不充分
+          （proof_level<3 / evidence_quotes 空）→ ``verify_state=not_reproduced``
+          （discarded 保留）、``impact_state=suspected``、``disposition=open``、
+          ``status=open``。即旧 ``fixed + candidate/unverified`` 同时回落为
+          ``not_reproduced + open``，不能被当成已修复。
         * 非 merged 行的 legacy ``status`` 与 disposition 同步（open/fixed/accepted）。
 
         幂等；返回被改写的行数。
@@ -537,58 +540,73 @@ class FindingsRepo(StoreBase):
         ts = now()
         changed = 0
         async with self._write_lock:
-            # 1) 补空 disposition（按 legacy status 映射）
             cur = await self.db.execute(
-                "UPDATE findings SET disposition=CASE lower(COALESCE(status,''))"
-                " WHEN 'fixed' THEN 'fixed' WHEN 'accepted' THEN 'accepted'"
-                " WHEN 'risk_accepted' THEN 'accepted' ELSE 'open' END"
-                " WHERE COALESCE(disposition,'')=''" + scope, extra)
-            changed += max(0, int(cur.rowcount or 0))
-            # 2) 旧代码直接写 status=fixed/accepted → 映射到 disposition
-            cur = await self.db.execute(
-                "UPDATE findings SET disposition='fixed'"
-                " WHERE lower(COALESCE(status,''))='fixed'"
-                " AND COALESCE(disposition,'')<>'fixed' AND COALESCE(status,'')<>'merged'"
-                + scope, extra)
-            changed += max(0, int(cur.rowcount or 0))
-            cur = await self.db.execute(
-                "UPDATE findings SET disposition='accepted'"
-                " WHERE lower(COALESCE(status,'')) IN ('accepted','risk_accepted')"
-                " AND COALESCE(disposition,'')<>'accepted'"
-                " AND COALESCE(status,'')<>'merged'" + scope, extra)
-            changed += max(0, int(cur.rowcount or 0))
-            # 3) 显式迁移：fixed 与 candidate/unverified/suspect 不共存
-            cur = await self.db.execute(
-                "SELECT id, verify_state, COALESCE(verify_note,'') verify_note FROM findings"
-                " WHERE disposition='fixed' AND COALESCE(status,'')<>'merged'"
-                " AND lower(COALESCE(verify_state,'')) NOT IN ('verified','not_reproduced')"
-                + scope, extra)
-            rows = await cur.fetchall()
-            for r in rows or []:
-                old_state = str(r["verify_state"] or "unverified")
-                _suf = (f"\n[状态迁移] legacy fixed + verify_state={old_state} → "
-                        "verify_state=not_reproduced（fixed 不得与 candidate/unverified 共存）")
-                note = (str(r["verify_note"] or "")[:max(0, 1000 - len(_suf))] + _suf)[:1000]
+                "SELECT id, status, disposition, verify_state, impact_state,"
+                " proof_level, evidence_quotes, COALESCE(verify_note,'') verify_note"
+                " FROM findings WHERE 1=1" + scope + " ORDER BY id", extra)
+            rows = [dict(r) for r in (await cur.fetchall() or [])]
+
+            def _note_with(existing: Any, suffix: str) -> str:
+                note = str(existing or "")
+                if suffix in note:
+                    return note
+                return (note[:max(0, 1000 - len(suffix))] + suffix)[:1000]
+
+            for r in rows:
+                orig_status = str(r.get("status") or "")
+                orig_disp = str(r.get("disposition") or "")
+                orig_verify = str(r.get("verify_state") or "")
+                orig_impact = str(r.get("impact_state") or "")
+                orig_note = str(r.get("verify_note") or "")
+                status = orig_status.strip().lower()
+                verify = orig_verify.strip().lower() or "unverified"
+                impact = orig_impact.strip().lower() or "suspected"
+                merged = status == "merged"
+                # 1) disposition 缺失/非法 → 按 legacy status 映射；正常行沿用 disposition。
+                disp = orig_disp.strip().lower()
+                if disp not in ("open", "fixed", "accepted"):
+                    disp = ("fixed" if status == "fixed" else
+                            "accepted" if status in ("accepted", "risk_accepted") else "open")
+                if not merged:
+                    # 2) 旧代码直接写 status=fixed/accepted → 映射到 disposition。
+                    if status == "fixed" and disp != "fixed":
+                        disp = "fixed"
+                    elif status in ("accepted", "risk_accepted") and disp != "accepted":
+                        disp = "accepted"
+
+                new_disp, new_verify, new_impact = disp, verify, impact
+                new_status = "merged" if merged else disp
+                new_note = orig_note
+                proof_ok = (verify == "verified"
+                            and proof_sufficient(r.get("proof_level"),
+                                                 r.get("evidence_quotes")))
+                if disp == "fixed" and not proof_ok:
+                    # 3) fixed 只允许 proof-backed verified：其余一律回落 open。
+                    new_disp = "open"
+                    if not merged:
+                        new_status = "open"
+                        if verify in ("candidate", "unverified", "suspect", "verified", ""):
+                            new_verify = "not_reproduced"
+                        if impact in ("impact-proven", "vulnerable"):
+                            new_impact = "suspected"
+                    suffix = (
+                        f"\n[状态迁移] legacy fixed + verify_state={verify or 'unverified'} → "
+                        f"verify_state={new_verify}, disposition=open"
+                        "（fixed 只允许 proof-backed verified）")
+                    new_note = _note_with(orig_note, suffix)
+                elif not merged:
+                    # 4) 正常行 status 必须与 disposition 同步。
+                    new_status = disp
+                if (new_status == status and new_disp == disp
+                        and new_verify == verify and new_impact == impact
+                        and new_note == orig_note):
+                    continue
                 await self.db.execute(
-                    "UPDATE findings SET verify_state='not_reproduced',"
-                    " impact_state='suspected', verify_note=?, updated_at=? WHERE id=?",
-                    (note, ts, int(r["id"])))
+                    "UPDATE findings SET status=?, disposition=?, verify_state=?,"
+                    " impact_state=?, verify_note=?, updated_at=? WHERE id=?",
+                    (new_status, new_disp, new_verify, new_impact, new_note,
+                     ts, int(r["id"])))
                 changed += 1
-            # 4) fixed + verified 但 proof 不足 → 先降为 suspect（proof gate），
-            #    再按迁移映射成 not_reproduced；这里兜底一次。
-            cur = await self.db.execute(
-                "UPDATE findings SET verify_state='not_reproduced',"
-                " impact_state='suspected', updated_at=?"
-                " WHERE disposition='fixed' AND COALESCE(verify_state,'')='verified' AND "
-                + INSUFFICIENT_PROOF_SQL + scope, (ts, *extra))
-            changed += max(0, int(cur.rowcount or 0))
-            # 5) 非 merged 行的 status 与 disposition 同步
-            cur = await self.db.execute(
-                "UPDATE findings SET status=disposition, updated_at=?"
-                " WHERE COALESCE(status,'')<>'merged'"
-                " AND disposition IN ('open','fixed','accepted')"
-                " AND lower(COALESCE(status,''))<>disposition" + scope, (ts, *extra))
-            changed += max(0, int(cur.rowcount or 0))
             await self.db.commit()
         return changed
     async def reconcile_proof_consistency(self, task_id: str = "") -> int:
@@ -805,35 +823,40 @@ class FindingsRepo(StoreBase):
                 "fixed" if old_status == "fixed" else
                 "accepted" if old_status in ("accepted", "risk_accepted") else "open")
 
-        # proof / verify state: keep canonical verification; only adopt a duplicate's
-        # verification when it is actually proof-backed (never lower a verified row).
+        # proof / verify state: docs/359 P0-2 合并必须保留"最强验证"，不能让后面的
+        # 弱重复行把 canonical 的已验证/已复核结论冲掉。按
+        # verified(proof-backed) > verified > suspect > not_reproduced > discarded
+        # > candidate/unverified 选最强来源；相同等级优先 canonical。severity 只升不降。
         merged_quotes = _finding_merge_quotes(
             [r.get("evidence_quotes") for r in rows])
         merged_counter = _finding_merge_quotes(
             [r.get("counterevidence") for r in rows], limit=2000)
         max_level = max([0] + [max(0, min(4, int(r.get("proof_level") or 0))) for r in rows])
 
-        def _proof_backed(r: dict) -> bool:
-            return (str(r.get("verify_state") or "").strip().lower() == "verified"
-                    and proof_sufficient(r.get("proof_level"), r.get("evidence_quotes")))
+        def _verify_rank(r: dict) -> int:
+            st = str(r.get("verify_state") or "").strip().lower()
+            if st == "verified":
+                return 6 if proof_sufficient(
+                    r.get("proof_level"), r.get("evidence_quotes")) else 5
+            return {"suspect": 4, "not_reproduced": 3, "discarded": 2,
+                    "candidate": 1, "unverified": 1}.get(st, 0)
 
-        if _proof_backed(canonical):
-            source = canonical
-        else:
-            verified_dups = [r for r in dups if _proof_backed(r)]
-            source = max(verified_dups, key=lambda r: (
-                int(r.get("proof_level") or 0), len(str(r.get("evidence_quotes") or ""))),
-                default=None)
-        if source is not None:
-            verify_state = "verified"
-            verified_by = int(source.get("verified_by") or 0)
-            verify_note = str(source.get("verify_note") or "")
-        else:
-            verify_state = str(canonical.get("verify_state") or "").strip().lower()
-            if verify_state == "verified":
+        _canon_id = int(canonical_id)
+        source = max(rows, key=lambda r: (
+            _verify_rank(r),
+            max(0, min(4, int(r.get("proof_level") or 0))),
+            _finding_rank(str(r.get("impact_state") or ""), _IMPACT_ORDER),
+            len(str(r.get("evidence_quotes") or "").strip()),
+            1 if int(r.get("id") or 0) == _canon_id else 0,
+        ))
+        verify_state = str(source.get("verify_state") or "").strip().lower()
+        if verify_state == "verified":
+            if _verify_rank(source) < 6:
                 verify_state = "suspect"       # legacy verified without proof -> gate it
-            verified_by = int(canonical.get("verified_by") or 0)
-            verify_note = str(canonical.get("verify_note") or "")
+        elif not verify_state:
+            verify_state = "unverified"
+        verified_by = int(source.get("verified_by") or 0)
+        verify_note = str(source.get("verify_note") or "")
         if (verify_state == "verified"
                 and effective_verify_state(verify_state, max_level, merged_quotes) != "verified"):
             verify_state = "suspect"
@@ -1173,5 +1196,28 @@ class FindingsRepo(StoreBase):
                 # docs/359 P0-2：对外返回受影响端点列表（DB 里是 JSON 字符串）。
                 item["affected_endpoints"] = _finding_json_list(
                     item.get("affected_endpoints"))
+            # docs/359 P1-3：读路径也做同一套归一，避免旧行在报告/UI 里继续显示
+            # "fixed + candidate/unverified"；写路径由 normalize_finding_dispositions 落库。
+            status_raw = str(item.get("status") or "").strip().lower()
+            disp = str(item.get("disposition") or "").strip().lower()
+            if disp not in ("open", "fixed", "accepted"):
+                disp = ("fixed" if status_raw == "fixed" else
+                        "accepted" if status_raw in ("accepted", "risk_accepted") else "open")
+            verify_raw = str(item.get("verify_state") or "").strip().lower()
+            if disp == "fixed" and not (
+                    verify_raw == "verified"
+                    and proof_sufficient(item.get("proof_level"),
+                                         item.get("evidence_quotes"))):
+                disp = "open"
+                # 与 normalize_finding_dispositions 的写路径一致：旧 fixed+candidate/
+                # unverified/suspect 在读取时也视为 not_reproduced，而不是"已修复但未验证"。
+                if verify_raw in ("candidate", "unverified", "suspect", "verified", ""):
+                    item["verify_state"] = "not_reproduced"
+                if str(item.get("impact_state") or "").strip().lower() in (
+                        "impact-proven", "vulnerable"):
+                    item["impact_state"] = "suspected"
+            item["disposition"] = disp
+            if status_raw != "merged":
+                item["status"] = disp
             out.append(item)
         return out

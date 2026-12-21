@@ -403,3 +403,89 @@ CREATE TABLE IF NOT EXISTS engagement_events (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_engagement_events_task ON engagement_events(task_id, id);
+
+
+-- docs/359 storage fix：证据事件流 / 投影 / 头部从 settings 大 JSON 拆到独立表。
+-- 事件行只追加不原地改写；旧事件轮转到 *_archive（审计链保持完整）；热表有界。
+CREATE TABLE IF NOT EXISTS evidence_events (
+    task_id    TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    id         TEXT NOT NULL DEFAULT '',
+    kind       TEXT NOT NULL,
+    ts         TEXT NOT NULL DEFAULT '',
+    actor      TEXT NOT NULL DEFAULT 'system',
+    ref        TEXT NOT NULL DEFAULT '',
+    payload    TEXT NOT NULL DEFAULT '{}',
+    dedupe_key TEXT NOT NULL DEFAULT '',
+    prev_hash  TEXT NOT NULL DEFAULT '',
+    hash       TEXT NOT NULL DEFAULT '',
+    body       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (task_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_events_task_seq ON evidence_events(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_evidence_events_task_kind_seq ON evidence_events(task_id, kind, seq);
+CREATE INDEX IF NOT EXISTS idx_evidence_events_task_dedupe ON evidence_events(task_id, dedupe_key);
+
+CREATE TABLE IF NOT EXISTS evidence_event_archive (
+    task_id        TEXT NOT NULL,
+    seq            INTEGER NOT NULL,
+    id             TEXT NOT NULL DEFAULT '',
+    kind           TEXT NOT NULL,
+    ts             TEXT NOT NULL DEFAULT '',
+    actor          TEXT NOT NULL DEFAULT 'system',
+    ref            TEXT NOT NULL DEFAULT '',
+    payload        TEXT NOT NULL DEFAULT '{}',
+    dedupe_key     TEXT NOT NULL DEFAULT '',
+    prev_hash      TEXT NOT NULL DEFAULT '',
+    hash           TEXT NOT NULL DEFAULT '',
+    body           TEXT NOT NULL DEFAULT '',
+    archived_at    TEXT NOT NULL DEFAULT '',
+    archive_reason TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (task_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_event_archive_task_seq
+    ON evidence_event_archive(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_evidence_event_archive_task_kind_seq
+    ON evidence_event_archive(task_id, kind, seq);
+CREATE INDEX IF NOT EXISTS idx_evidence_event_archive_task_dedupe
+    ON evidence_event_archive(task_id, dedupe_key);
+
+CREATE TABLE IF NOT EXISTS evidence_event_heads (
+    task_id                 TEXT PRIMARY KEY,
+    schema                  INTEGER NOT NULL DEFAULT 1,
+    seq                     INTEGER NOT NULL DEFAULT 0,
+    event_count             INTEGER NOT NULL DEFAULT 0,
+    first_seq               INTEGER NOT NULL DEFAULT 0,
+    last_seq                INTEGER NOT NULL DEFAULT 0,
+    updated_at              TEXT NOT NULL DEFAULT '',
+    head_hash               TEXT NOT NULL DEFAULT '',
+    archived_count          INTEGER NOT NULL DEFAULT 0,
+    archived_through_seq    INTEGER NOT NULL DEFAULT 0,
+    storage                 TEXT NOT NULL DEFAULT 'sqlite',
+    migrated_from_settings  INTEGER NOT NULL DEFAULT 0,
+    migrated_at             TEXT NOT NULL DEFAULT '',
+    compacted_at            TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS evidence_event_projections (
+    task_id      TEXT NOT NULL,
+    view         TEXT NOT NULL,
+    source_seq   INTEGER NOT NULL DEFAULT 0,
+    generated_at TEXT NOT NULL DEFAULT '',
+    payload      TEXT NOT NULL DEFAULT '{}',
+    updated_at   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (task_id, view)
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_event_projections_view
+    ON evidence_event_projections(view, task_id);
+
+CREATE TABLE IF NOT EXISTS evidence_event_planner_buffers (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    source_seq   INTEGER NOT NULL DEFAULT 0,
+    generated_at TEXT NOT NULL DEFAULT '',
+    payload      TEXT NOT NULL DEFAULT '{}',
+    created_at   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_event_planner_buffers_task
+    ON evidence_event_planner_buffers(task_id, id DESC);

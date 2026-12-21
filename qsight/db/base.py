@@ -555,6 +555,18 @@ class StoreBase:
         await self.db.execute(
             "INSERT OR IGNORE INTO schema_migrations(name,applied_at) VALUES(?,?)",
             ("011_findings_proof_consistency", now()))
+        # docs/359 storage fix：证据事件流/投影从 settings 大 JSON 拆到独立 SQLite 表。
+        # 启动时把老库里仍内联在 settings 的事件导入（保留原 hash 链），并把旧值
+        # 改写为轻量 head/投影元数据；幂等。表 DDL 已由 schema.sql 建好。
+        with contextlib.suppress(Exception):
+            from qsight.core import evidence_event_store as _evs
+            from qsight.core import evidence_events as _eev
+
+            await _evs.ensure_schema(self)
+            await _eev.migrate_from_settings(self)
+        await self.db.execute(
+            "INSERT OR IGNORE INTO schema_migrations(name,applied_at) VALUES(?,?)",
+            ("012_evidence_events_sqlite", now()))
         await self.db.commit()
     async def close(self) -> None:
         for conn in self._reads:

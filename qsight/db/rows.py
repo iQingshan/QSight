@@ -503,6 +503,99 @@ _FINDING_ROOT_FILLER = (
 )
 _FINDING_EXPOSURE_SYNONYMS = ("暴露", "泄露", "泄漏", "泄露", "返回", "回显")
 
+# docs/359 P0-2：历史 finding 的 vulnclass 是不同回合/不同工具写进来的，
+# 同一根因经常被写成不同字面（如 sensitive_field_exposure / unauthorized_file_read /
+# unauthorized_access / file_upload）。对账时用"漏洞族"归一才能把旧重复行合并；
+# 同时保留原始 vulnclass 给报告/兼容读取方。
+_FINDING_FAMILY_CROSS_ENDPOINT = frozenset({
+    "file_exposure", "sensitive_field_exposure", "exposure", "info_disclosure",
+})
+_FINDING_FAMILY_SAME_ENDPOINT = frozenset({
+    "sql_injection", "command_injection", "xss", "ssrf", "path_traversal",
+    "file_upload", "access_control", "weak_credential", "deserialization",
+    "sensitive_field_exposure", "exposure", "info_disclosure", "file_exposure",
+    "file_deletion", "thirdparty_key_leak", "open_redirect", "csrf",
+})
+
+
+def _finding_class_family(vulnclass: str = "", title: str = "",
+                          root_cause: str = "") -> str:
+    """把不同时期的 vulnclass / 标题 / 根因短语归到稳定的"漏洞族"。
+
+    只用于判断"是否同一类根因"，不改写任何原始 vulnclass。判定以标题+根因
+    为主、vulnclass 兜底：历史行可能把文件清单泄露写成 file_upload 或
+    sensitive_field_exposure，反过来把敏感字段返回写成 exposure，必须靠
+    文本语义纠正，否则永远无法合并。
+    """
+    vc = str(vulnclass or "").strip().lower()
+    head = re.split(r"[/,;|]+", vc)[0].strip() if vc else ""
+    text = f"{title or ''}\n{root_cause or ''}".lower()
+    low = f"{vc}\n{text}"
+    # 破坏性动作优先于"文件"泛词：文件删除不是文件读取。
+    if (any(k in text for k in ("删除", "delete", "file deletion", "destructive"))
+            or head in ("file_delete", "file_deletion", "destructive_action")):
+        if any(k in low for k in ("文件", "file", "路径", "path", "目录")):
+            return "file_deletion"
+    if (("sql" in low and ("注入" in low or "injection" in low))
+            or re.search(r"\bsqli?\b", low)):
+        return "sql_injection"
+    if any(k in low for k in (
+            "命令执行", "命令注入", "远程代码执行", "代码执行", "command injection",
+            "remote code execution", "任意命令", "模板注入", "ssti")) or re.search(r"\brce\b", low):
+        return "command_injection"
+    if "ssrf" in low or "服务端请求伪造" in low:
+        return "ssrf"
+    if "xss" in low or "跨站脚本" in low:
+        return "xss"
+    # 文件清单/文件读取/静态前缀：同族可以跨端点合并（#7/#14/#18/#19/#20）。
+    file_words = (
+        "文件系统", "文件清单", "文件读取", "文件管理", "文件内容", "敏感文件",
+        "目录清单", "目录枚举", "静态前缀", "文件枚举", "文件目录", "任意文件读",
+        "未授权读取", "file_read", "file read",
+        "file listing", "file system", "directory listing", "arbitrary file",
+        "file exposure", "file_exposure",
+    )
+    field_words = (
+        "敏感字段", "敏感属性", "password字段", "password 字段", "字段返回",
+        "字段泄露", "字段暴露", "返回 password", "返回password", "password 泄露",
+        "password 暴露", "password泄露", "password暴露", "密码字段", "返回密码",
+        "密码明文", "明文密码", "password 明文", "password hash", "密码哈希",
+        "sensitive field", "sensitive_field", "敏感信息暴露",
+    )
+    if (any(k in low for k in file_words)
+            or head in ("unauthorized_file_read", "file_read", "file_exposure",
+                        "file_disclosure", "lfi")):
+        # "敏感字段返回"里若没有文件/清单/路径线索，不能因为泛词"敏感"误归文件族。
+        if not (any(k in text for k in field_words) and not any(
+                k in text for k in ("文件", "目录", "路径", "清单", "files"))):
+            return "file_exposure"
+    if any(k in low for k in field_words) or head == "sensitive_field_exposure":
+        return "sensitive_field_exposure"
+    if head in ("thirdparty_key_leak",) or "thirdparty_key_leak" in vc:
+        return "thirdparty_key_leak"
+    if any(k in low for k in ("弱口令", "弱密码", "默认口令", "默认密码", "弱凭据",
+                              "default password", "weak password", "weak credential",
+                              "default credential")) or head == "weak_credential":
+        return "weak_credential"
+    if any(k in low for k in ("反序列化", "deserialization", "deserial")) or head == "deserialization":
+        return "deserialization"
+    if any(k in low for k in ("文件上传", "file upload")) or head == "file_upload":
+        return "file_upload"
+    if "csrf" in low or "跨站请求伪造" in low:
+        return "csrf"
+    if "open redirect" in low or "开放重定向" in low:
+        return "open_redirect"
+    if any(k in low for k in ("路径穿越", "目录遍历", "任意文件下载", "path traversal")) or head == "path_traversal":
+        return "path_traversal"
+    if any(k in low for k in ("越权", "idor", "权限绕过", "访问控制", "授权缺失",
+                              "authz", "unauthorized access")) or head in (
+            "access_control", "unauthorized_access", "idor"):
+        return "access_control"
+    if any(k in low for k in ("信息泄露", "敏感信息", "泄露", "exposure", "leak",
+                              "info_disclosure")) or head in ("exposure", "info_disclosure"):
+        return "exposure"
+    return head or "other"
+
 
 def _finding_endpoint_paths(text: str) -> list[str]:
     """证据/标题里出现过的端点路径（去 query、去重、保留出现顺序）。"""
@@ -658,6 +751,7 @@ def _finding_identity(title: str, evidence: str = "", *, target: str = "",
         "params": params,
         "vulnclass": vc,
         "vulnclass_derived": kind,
+        "family": _finding_class_family(vc, title_s, rc),
         "root_cause": rc,
         "explicit_root_cause": bool(str(root_cause or "").strip()),
         "dedupe_key": "|".join((host, ep, ",".join(params), vc, rc)),
@@ -673,26 +767,44 @@ def _finding_identity_match(a: dict[str, Any], b: dict[str, Any]) -> bool:
     if ah and bh and ah != bh:
         return False
     av, bv = str(a.get("vulnclass") or ""), str(b.get("vulnclass") or "")
-    if av and bv and av != bv:
+    ra, rb = str(a.get("root_cause") or ""), str(b.get("root_cause") or "")
+    af = str(a.get("family") or "") or _finding_class_family(av, "", ra)
+    bf = str(b.get("family") or "") or _finding_class_family(bv, "", rb)
+    same_class = bool(av and bv and av == bv)
+    same_family = bool(af and bf and af == bf)
+    # 原始 vulnclass 不同但属同一漏洞族时继续做结构核对；不同族绝不合并。
+    if av and bv and not same_class and not same_family:
+        return False
+    if not same_class and not same_family:
         return False
     aps, bps = set(a.get("params") or []), set(b.get("params") or [])
     if aps and bps and not (aps & bps):
         return False
-    if not (av and bv and av == bv):
-        return False
+    ae, be = str(a.get("endpoint") or ""), str(b.get("endpoint") or "")
     if not _finding_same_root_cause_phrase(a, b):
         # 同一端点 + 同一 vulnclass + 参数不冲突（已在上方校验）视为同一根因；
         # 即使两个标题措辞不同（如 “SQL注入” vs “登录接口布尔盲注”）。
-        ae, be = str(a.get("endpoint") or ""), str(b.get("endpoint") or "")
-        return bool(av in _FINDING_SAME_ENDPOINT_KINDS and ae and be and ae == be)
+        if same_class and av in _FINDING_SAME_ENDPOINT_KINDS and ae and be and ae == be:
+            return True
+        if same_family and af in _FINDING_FAMILY_SAME_ENDPOINT and ae and be and ae == be:
+            return True
+        # 文件清单/敏感字段返回类天然跨端点同根因（#7/#14/#18/#19/#20）：
+        # 受影响端点集合有交集即可，不要求主端点字面相同。
+        if same_family and af in _FINDING_FAMILY_CROSS_ENDPOINT:
+            aeps = set(a.get("endpoints") or []) | ({ae} if ae else set())
+            beps = set(b.get("endpoints") or []) | ({be} if be else set())
+            if aeps & beps:
+                return True
+        return False
     # 显式 root_cause：同根因即可跨端点合并（端点进 affected list）。
     if a.get("explicit_root_cause") and b.get("explicit_root_cause"):
         return True
     # 暴露类（敏感字段返回等）天然跨端点同根因；其余类型要求端点一致，
     # 避免把两个互不相关的同名注入端点错误合并。
-    if av in _FINDING_CROSS_ENDPOINT_KINDS:
+    if same_class and av in _FINDING_CROSS_ENDPOINT_KINDS:
         return True
-    ae, be = str(a.get("endpoint") or ""), str(b.get("endpoint") or "")
+    if same_family and af in _FINDING_FAMILY_CROSS_ENDPOINT:
+        return True
     return bool(ae and be and ae == be)
 
 

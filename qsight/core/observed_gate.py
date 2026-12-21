@@ -122,7 +122,7 @@ async def verified_finding_ids(store: Any, task_id: str, ids: list[int]) -> set[
     marks = ",".join("?" for _ in ids)
     rows = await store._fetchall(
         "SELECT id FROM findings WHERE task_id=? AND verify_state='verified'"
-        f" AND id IN ({marks})", (task_id, *ids))
+        f" AND COALESCE(status,'')<>'merged' AND id IN ({marks})", (task_id, *ids))
     return {int(r["id"]) for r in (rows or [])}
 
 

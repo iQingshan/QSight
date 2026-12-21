@@ -139,7 +139,9 @@ async def generate_task_report(store: Any, model: Any, task_id: str, *,
         all_proofs.extend(proofs)
         proof_text = _proof_prompt_block(proofs)
         blocks.append(
-            f"### 漏洞 #{f['id']}：{f['title']}（{f['severity']}，状态 {f['status']}）\n"
+            f"### 漏洞 #{f['id']}：{f['title']}（{f['severity']}，"
+            f"处置 {f.get('disposition') or f.get('status') or 'open'}，"
+            f"验证 {f.get('verify_state') or 'unverified'}）\n"
             f"证据：\n{str(f.get('evidence'))[:3000]}\n\n真实流量：\n{_traffic_block(flows)}"
             + (f"\n\n可直接重放的命令（用目标环境自己的会话替换占位符）：\n```bash\n{repro}\n```"
                if repro else "")
@@ -219,7 +221,9 @@ async def generate_finding_report(store: Any, model: Any, finding_id: int) -> di
     body = (
         f"任务目标：{str(task.get('goal') or '')[:400]}\n"
         f"范围：{', '.join(task.get('scope') or []) if isinstance(task.get('scope'), list) else str(task.get('scope') or '')}\n\n"
-        f"漏洞 #{finding_id}：{rec.get('title')}\n等级：{rec.get('severity')}\n状态：{rec.get('status')}\n\n"
+        f"漏洞 #{finding_id}：{rec.get('title')}\n等级：{rec.get('severity')}\n"
+        f"处置：{rec.get('disposition') or rec.get('status') or 'open'}\n"
+        f"验证状态：{rec.get('verify_state') or 'unverified'}\n\n"
         f"证据（上报原文）：\n{str(rec.get('evidence') or '')[:6000]}\n\n"
         f"真实流量：\n{_traffic_block(flows)}\n"
         + (f"\n可直接重放的命令：\n```bash\n{rec.get('repro')}\n```" if rec.get("repro") else "")

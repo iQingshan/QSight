@@ -1,4 +1,4 @@
-"""Generic information-value priority for candidate actions (docs/357 P1).
+"""Generic information-value priority for candidate actions (docs/357 P1 / docs/359).
 
 ``docs/357`` proposes a best-first ranking for candidate intents instead of
 immediately introducing A*/MCTS::
@@ -44,12 +44,46 @@ overrides ``evidence_gain``, ``goal_contribution``, ``cost``, ``risk``.
 Explicit components win over derived ones (still clamped to ``[0, 1]``);
 ``cost=0`` / ``risk=0`` are honoured.
 
+docs/359 P1-1 gap candidates
+----------------------------
+The original implementation only turned open/running intents and open
+hypotheses into candidates.  The observed task had 87 cancelled + 19 blocked
+intents and 8 unresolved findings, so ``collect_candidates`` returned **0**
+even though there were obvious next steps.  ``collect_gap_candidates`` fills
+that hole generically: when an intent queue is empty, gap candidates are
+derived from durable evidence instead:
+
+* ``candidate_finding`` – candidate / suspect / unverified findings and
+  ``status=fixed`` findings whose verification is still open;
+* ``verified_impact`` – verified findings whose impact is still ``suspected``;
+* ``incomplete_chain`` – open/running chains with remaining steps (or blocked
+  chains, reported as an alternative);
+* ``negative_alternative`` – uncovered hypotheses of a negative-evidence
+  direction, invalidated negative evidence, and blocked intents that must not
+  be redispatched as-is;
+* ``matrix_outlier`` – coverage-matrix outliers (request concentration on one
+  endpoint, abnormal 5xx rate, hot endpoint missing most dimensions);
+* ``report_gap`` – verified findings with an empty ``report`` and final-report
+  pending / error / not-generated gaps.
+
+Each gap candidate carries ``gap_kind``, ``gap_reason``, ``reason_codes`` and
+``action_hint``; ``_score`` adds a calibrated floor per gap kind and puts the
+reason first in ``reasons`` so the ranking stays explainable.  Gap candidates
+are included by default (``include_gaps=True``) and never suppress open
+intents/hypotheses; active work (an open intent for the same finding/chain or
+a report intent) suppresses the duplicate gap.
+
 Public API
 ----------
 ``collect_signals(store, task_id)``
     Read the five signal groups from the store (never raises).
 ``collect_candidates(store, task_id, signals=None)``
-    Turn open/running intents and open hypotheses into candidate mappings.
+    Turn open/running intents, open hypotheses and (by default) gap candidates
+    derived from unresolved findings / chains / negative evidence / matrix /
+    report state into candidate mappings.
+``collect_gap_candidates(store, task_id, signals=None)``
+    Gap candidates only (unresolved findings, impact follow-ups, chains,
+    negative/blocked alternatives, matrix outliers, report gaps).
 ``score_candidate(candidate, signals=None, *, weights=None)``
     Return one explainable score dict.
 ``priority(candidate, signals=None, *, weights=None)``
@@ -62,6 +96,8 @@ Public API
     Aliases for the common intent-only / explicit-from-store call.
 ``snapshot(store, task_id, *, limit=10)``
     Rank and persist the bounded result to ``task.info_value.<task_id>``.
+``render_report(source)`` / CLI ``python -m qsight.core.info_value --task ...``
+    Human-readable ranked report with gap kinds, reasons and next actions.
 ``render_hint(scored, *, limit=3, max_chars=420)`` / ``render_planner_hint``
     Compact, bounded planner text block; empty when there is nothing to rank.
 
@@ -76,10 +112,16 @@ import datetime as _dt
 import hashlib
 import json
 import math
+import argparse
+import asyncio
+import os
 import re
+import sqlite3
+import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from qsight.core import state_keys as _sk
@@ -93,6 +135,12 @@ __all__ = [
     "OPEN_HYPOTHESIS_STATES",
     "collect_signals",
     "collect_candidates",
+    "collect_gap_candidates",
+    "gap_candidates_from_signals",
+    "gap_summary",
+    "GAP_KINDS",
+    "GAP_KIND_LABELS",
+    "MAX_GAP_CANDIDATES",
     "summarize_signals",
     "score_candidate",
     "priority",
@@ -101,9 +149,12 @@ __all__ = [
     "rank_intents",
     "rank_from_store",
     "snapshot",
+    "rank_document",
+    "render_report",
     "render_hint",
     "render_planner_hint",
     "explain",
+    "main",
 ]
 
 SCHEMA_VERSION = 1
@@ -150,6 +201,79 @@ MAX_HYPOTHESES = 80
 MAX_INTENTS = 200
 MAX_TOOL_RUNS = 200
 MAX_GOALS = 30
+
+#: docs/359 P1-1 gap-candidate kinds (source of unresolved work when the
+#: intent queue is empty).  ``candidate_finding`` covers candidate / suspect /
+#: unverified findings (including ``status=fixed`` without verification).
+GAP_KINDS: tuple[str, ...] = (
+    "candidate_finding",
+    "verified_impact",
+    "incomplete_chain",
+    "negative_alternative",
+    "matrix_outlier",
+    "report_gap",
+)
+
+GAP_KIND_LABELS: dict[str, str] = {
+    "candidate_finding": "候选/疑似 finding 验证缺口",
+    "verified_impact": "verified finding 影响证明跟进",
+    "incomplete_chain": "未完成链条",
+    "negative_alternative": "负证据/blocked 替代方向",
+    "matrix_outlier": "覆盖矩阵离群点",
+    "report_gap": "报告缺口",
+}
+
+#: Per-kind floors applied on top of the derived score components (so a gap
+#: candidate cannot fall below the value of closing a known evidence gap, even
+#: when its words are already covered by active facts).  ``cost_cap`` only
+#: limits the derived default cost; explicit component overrides still win.
+_GAP_FLOORS: dict[str, dict[str, float]] = {
+    "candidate_finding": {"evidence_gain": 0.36, "goal_contribution": 0.42, "cost_cap": 0.30},
+    "verified_impact": {"evidence_gain": 0.38, "goal_contribution": 0.50, "cost_cap": 0.30},
+    "incomplete_chain": {"evidence_gain": 0.34, "goal_contribution": 0.44, "cost_cap": 0.30},
+    "negative_alternative": {"evidence_gain": 0.28, "goal_contribution": 0.30, "cost_cap": 0.30},
+    "matrix_outlier": {"evidence_gain": 0.30, "goal_contribution": 0.25, "cost_cap": 0.24},
+    "report_gap": {"evidence_gain": 0.18, "goal_contribution": 0.34, "cost_cap": 0.22},
+}
+
+#: Per-kind / total candidate caps (keeps the snapshot bounded on 100+ findings).
+_GAP_KIND_CAPS: dict[str, int] = {
+    "candidate_finding": 8,
+    "verified_impact": 5,
+    "incomplete_chain": 4,
+    "negative_alternative": 9,
+    "matrix_outlier": 4,
+    "report_gap": 4,
+}
+MAX_GAP_CANDIDATES = 33
+
+_ACTIVE_INTENT_STATES: frozenset[str] = frozenset({
+    "open", "running", "claimed", "pending", "new",
+})
+_IMPACT_PROVEN: frozenset[str] = frozenset({
+    "impact-proven", "impact_proven", "impactproven", "proven",
+})
+_FINDING_SKIP_STATUS: frozenset[str] = frozenset({
+    "closed", "resolved", "discarded", "false_positive", "false-positive", "duplicate",
+    "merged",
+})
+_FINDING_SKIP_VERIFY: frozenset[str] = frozenset({
+    "not_reproduced", "not-reproduced", "false_positive", "false-positive",
+    "discarded", "duplicate",
+})
+#: Gate blocks that are NOT an alternative direction: out-of-scope targets and
+#: dead/closed paths should not be resurfaced as "try another dimension".
+_BLOCKED_ALTERNATIVE_SKIP_KINDS: frozenset[str] = frozenset({"rule6_scope", "rule4_closed"})
+_BLOCKED_ALTERNATIVE_SKIP_RE = re.compile(
+    r"(不在授权范围|越界|已判死|已封闭|已关闭|不在 scope|out of scope)", re.I)
+_REPORT_INTENT_RE = re.compile(
+    r"(最终报告|结论报告|汇总.{0,8}报告|生成.{0,6}报告|写.{0,6}报告|"
+    r"报告.{0,6}(生成|收口|汇总)|final[\s_-]*report)", re.I)
+_FINDING_SEV_ORDER: dict[str, int] = {
+    "critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "informational": 4,
+}
+_MATRIX_CORE_DIMS: tuple[str, ...] = ("params", "identity", "method", "inject", "file",
+                                      "business")
 
 #: Tokenisation.
 _WORD_RE = re.compile(r"[a-z0-9][a-z0-9_.:/-]*", re.I)
@@ -451,12 +575,30 @@ def _prepare(signals: Mapping[str, Any] | None) -> _Ctx:
         status = str(item.get("status") or "").lower()
         impact = str(item.get("impact_state") or "").lower()
         if status in ("closed", "discarded", "false_positive", "false-positive", "duplicate",
-                      "fixed", "resolved") or impact == "impact-proven":
+                      "fixed", "resolved", "merged") or impact == "impact-proven":
             continue
         text = " ".join(str(item.get(k) or "") for k in ("title", "evidence", "summary")).strip()
         sev = str(item.get("severity") or "medium").lower()
         ctx.open_findings.append(_FindingDoc(
             id=item.get("id"), text=text, tokens=_tokens(text),
+            weight=_SEVERITY_WEIGHT.get(sev, 0.5), intent_id=item.get("intent_id") or 0))
+    # docs/359 P1-3: ``status=fixed`` with an unverified finding is a disposition
+    # conflict, not a resolved finding — keep it visible for gap candidates.
+    _seen_fids = {str(f.id) for f in ctx.open_findings if f.id is not None}
+    for raw in _seq(fsec.get("items")):
+        item = _mapping(raw)
+        fid = item.get("id")
+        if fid is None or str(fid) in _seen_fids:
+            continue
+        status = str(item.get("status") or "").lower()
+        impact = str(item.get("impact_state") or "").lower()
+        verify = str(item.get("verify_state") or "").lower()
+        if status != "fixed" or verify == "verified" or impact == "impact-proven":
+            continue
+        text = " ".join(str(item.get(k) or "") for k in ("title", "evidence", "summary")).strip()
+        sev = str(item.get("severity") or "medium").lower()
+        ctx.open_findings.append(_FindingDoc(
+            id=fid, text=text, tokens=_tokens(text),
             weight=_SEVERITY_WEIGHT.get(sev, 0.5), intent_id=item.get("intent_id") or 0))
 
     # ---- goals ----
@@ -612,6 +754,12 @@ def _score(cand: Mapping[str, Any], ctx: _Ctx, weights: Mapping[str, float]) -> 
     key = _norm_key(_first_str(cand, ("action", "summary", "text", "title")) or text)
     eligible, ineligible_reason = _eligible(cand, state)
     reasons: list[str] = []
+    gap_kind = _first_str(cand, ("gap_kind", "gap_type")).strip().lower()
+    if gap_kind not in GAP_KIND_LABELS:
+        gap_kind = ""
+    gap_reason = " ".join(str(cand.get("gap_reason") or "").split())[:420]
+    gap_codes = [str(x) for x in _seq(cand.get("reason_codes")) if str(x).strip()][:8]
+    sev = str(cand.get("severity") or "").strip().lower()
 
     explicit_ev = _unit_opt(cand, ("evidence_gain", "information_gain", "info_gain"))
     explicit_gc = _unit_opt(cand, ("goal_contribution", "goal_value", "goal_gain"))
@@ -796,6 +944,25 @@ def _score(cand: Mapping[str, Any], ctx: _Ctx, weights: Mapping[str, float]) -> 
             reasons.append("oracle 不稳定 → risk +0.15")
         risk = _clamp(risk)
 
+    # ------------------------------------------------------------------ #
+    # docs/359 P1-1: gap-candidate floors + explanation
+    # ------------------------------------------------------------------ #
+    if gap_kind:
+        floor = _GAP_FLOORS.get(gap_kind) or {}
+        sev_w = _SEVERITY_WEIGHT.get(sev, 0.65) if sev else 0.65
+        scale = 0.80 + 0.20 * sev_w          # critical 1.00 … medium 0.91
+        if explicit_ev is None:
+            eg = max(eg, float(floor.get("evidence_gain") or 0.0) * scale)
+        if explicit_gc is None:
+            gc = max(gc, float(floor.get("goal_contribution") or 0.0) * scale)
+        if explicit_cost is None:
+            cost = min(cost, float(floor.get("cost_cap") or 0.35))
+        eg, gc, cost = _clamp(eg), _clamp(gc), _clamp(cost)
+        if gap_reason:
+            reasons.insert(0, f"{GAP_KIND_LABELS.get(gap_kind, '缺口')}：{gap_reason}")
+        for code in gap_codes[:4]:
+            reasons.append(f"reason_code={code}")
+
     contributions = {
         "evidence_gain": round(weights["evidence_gain"] * eg, 4),
         "goal_contribution": round(weights["goal_contribution"] * gc, 4),
@@ -821,6 +988,14 @@ def _score(cand: Mapping[str, Any], ctx: _Ctx, weights: Mapping[str, float]) -> 
         "contributions": contributions,
         "formula": "evidence_gain + goal_contribution - cost - risk",
         "reasons": reasons,
+        "gap_kind": gap_kind,
+        "gap_reason": gap_reason,
+        "reason_codes": gap_codes,
+        "action_hint": str(cand.get("action_hint") or "")[:420],
+        "finding_id": cand.get("finding_id") or "",
+        "chain_id": cand.get("chain_id") or "",
+        "severity": sev,
+        "endpoint": str(cand.get("endpoint") or "")[:160],
         "source": {
             "id": cid,
             "kind": kind_l,
@@ -829,6 +1004,9 @@ def _score(cand: Mapping[str, Any], ctx: _Ctx, weights: Mapping[str, float]) -> 
             "hypothesis_id": hid or "",
             "technique": tech or "",
             "goal_id": cand.get("goal_id") or "",
+            "gap_kind": gap_kind,
+            "finding_id": cand.get("finding_id") or "",
+            "chain_id": cand.get("chain_id") or "",
         },
     }
 
@@ -907,6 +1085,12 @@ def _empty_signals(tid: str) -> dict[str, Any]:
                     "failures_by_technique": {}, "completed_keys": [], "blocked_keys": [],
                     "tool_stats": {}, "recent_tool_runs": []},
         "goals": {"open": []},
+        "chains": {"items": [], "counts": {"open": 0, "running": 0, "blocked": 0,
+                                           "done": 0, "total": 0}},
+        "negative": {"groups": [], "active": 0, "invalidated": 0, "current_version": ""},
+        "matrix": {"paths": [], "total_requests": 0, "path_count": 0, "dim_coverage": {}},
+        "report": {"present": False, "pending": False, "ready": False, "report_id": 0,
+                   "generated_at": "", "last_error": "", "fallback": False},
         "calibration": {"technique_yield": {}, "prior": 0.25},
         "errors": [],
     }
@@ -948,16 +1132,18 @@ async def _scan_facts(store: Any, tid: str, signals: dict[str, Any], errors: lis
 async def _scan_findings(store: Any, tid: str, signals: dict[str, Any], errors: list[str]) -> None:
     try:
         rows = await store._fetchall(
-            "SELECT * FROM findings WHERE task_id=? ORDER BY id DESC LIMIT ?",
+            "SELECT * FROM findings WHERE task_id=?"
+            " AND COALESCE(status,'') <> 'merged' ORDER BY id DESC LIMIT ?",
             (tid, MAX_FINDINGS)) or []
         open_items: list[dict[str, Any]] = []
         resolved: list[dict[str, Any]] = []
+        all_items: list[dict[str, Any]] = []
         for row in rows:
             f = dict(row)
             status = str(f.get("status") or "").strip().lower()
             impact = str(f.get("impact_state") or "").strip().lower()
             closed = (status in ("closed", "discarded", "false_positive", "false-positive",
-                                 "duplicate", "fixed", "resolved")
+                                 "duplicate", "fixed", "resolved", "merged")
                       or impact == "impact-proven")
             item = {
                 "id": f.get("id"),
@@ -968,10 +1154,19 @@ async def _scan_findings(store: Any, tid: str, signals: dict[str, Any], errors: 
                 "impact_state": impact,
                 "verify_state": str(f.get("verify_state") or "").strip().lower(),
                 "evidence": str(f.get("evidence") or "")[:800],
+                "report": str(f.get("report") or "")[:600],
+                "has_report": bool(str(f.get("report") or "").strip()),
+                "proof_level": int(_num(f.get("proof_level")) or 0),
+                "endpoint": str(f.get("endpoint") or "").strip()[:200],
+                "parameter": str(f.get("parameter") or "").strip()[:120],
+                "vulnclass": str(f.get("vulnclass") or "").strip()[:80],
+                "disposition": str(f.get("disposition") or "").strip().lower(),
+                "root_cause": str(f.get("root_cause") or "").strip()[:200],
             }
+            all_items.append(item)
             (resolved if closed else open_items).append(item)
         signals["findings"] = {
-            "open": open_items, "resolved": resolved,
+            "open": open_items, "resolved": resolved, "items": all_items,
             "counts": {"open": len(open_items), "resolved": len(resolved), "total": len(rows)},
         }
     except Exception as exc:                                     # noqa: BLE001
@@ -1093,6 +1288,15 @@ async def _scan_actions(store: Any, tid: str, signals: dict[str, Any], errors: l
                 "technique": str(payload.get("technique") or "").strip(),
                 "goal_id": payload.get("goal_id") or 0,
                 "hypothesis_id": str(payload.get("hypothesis_id") or "").strip(),
+                "finding_id": int(_num(payload.get("finding_id")) or 0),
+                "chain_id": int(_num(payload.get("chain_id")) or 0),
+                "chain_step": int(_num(payload.get("chain_step")) or 0),
+                "dedupe_key": str(payload.get("dedupe_key") or ""),
+                "evidence_gap": str(payload.get("evidence_gap") or ""),
+                "blocked_kind": str(payload.get("blocked_kind") or ""),
+                "blocked_reason": str(payload.get("blocked_reason") or ""),
+                "gate_cancelled": str(payload.get("gate_cancelled") or ""),
+                "paused_by": str(payload.get("paused_by") or ""),
                 "worker": str(d.get("worker") or ""),
                 "created_at": str(d.get("created_at") or ""),
                 "updated_at": str(d.get("updated_at") or ""),
@@ -1211,6 +1415,162 @@ async def _scan_goals(store: Any, tid: str, signals: dict[str, Any], errors: lis
         errors.append(f"goals:{type(exc).__name__}")
 
 
+async def _scan_chains(store: Any, tid: str, signals: dict[str, Any], errors: list[str]) -> None:
+    """Chains (exploration_nodes kind='chain') with cursor/next-step progress."""
+    try:
+        rows = await store._fetchall(
+            "SELECT id, state, summary, payload, created_at FROM exploration_nodes"
+            " WHERE task_id=? AND kind='chain' ORDER BY id DESC LIMIT ?", (tid, 60)) or []
+        items: list[dict[str, Any]] = []
+        counts: Counter[str] = Counter()
+        for row in rows:
+            d = dict(row)
+            payload = _mapping(d.get("payload"))
+            steps = [s for s in _seq(payload.get("steps")) if isinstance(s, Mapping)]
+            cur = int(_num(payload.get("cursor")) or 0)
+            state = str(d.get("state") or "open").strip().lower()
+            nxt: dict[str, Any] = {}
+            if 0 <= cur < len(steps):
+                step = steps[cur]
+                nxt = {"do": str(step.get("do") or step.get("action") or "")[:300],
+                       "kind": str(step.get("kind") or "")}
+            items.append({
+                "id": d.get("id"),
+                "state": state,
+                "summary": str(d.get("summary") or ""),
+                "finding_id": int(_num(payload.get("finding_id")) or 0),
+                "goal_id": int(_num(payload.get("goal_id")) or 0),
+                "cursor": cur,
+                "steps_total": len(steps),
+                "remaining": max(0, len(steps) - cur),
+                "next_step": nxt,
+                "blocked_on": str(payload.get("blocked_on") or "")[:300],
+                "priority": float(_num(payload.get("priority")) or 0.0),
+                "premises": len(_seq(payload.get("premises"))),
+                "constraints": len(_seq(payload.get("constraints"))),
+                "rewinds": sum(int(_num(s.get("rewinds")) or 0) for s in steps),
+                "created_at": str(d.get("created_at") or ""),
+            })
+            counts[state] += 1
+        signals["chains"] = {"items": items, "counts": {**dict(counts), "total": len(items)}}
+    except Exception as exc:                                     # noqa: BLE001
+        errors.append(f"chains:{type(exc).__name__}")
+
+
+async def _scan_negative(store: Any, tid: str, signals: dict[str, Any], errors: list[str]) -> None:
+    """Negative-evidence directions: closure level + uncovered hypotheses."""
+    try:
+        from qsight.core import negative_evidence as _ne
+
+        doc = await _ne.summary(store, tid) or {}
+        groups: list[dict[str, Any]] = []
+        for g in _seq(doc.get("groups"))[:30]:
+            if not isinstance(g, Mapping):
+                continue
+            try:
+                unc = [str(x) for x in _ne.uncovered_hypotheses(g)][:8]
+            except Exception:                                    # noqa: BLE001
+                unc = []
+            cov = g.get("coverage") if isinstance(g.get("coverage"), Mapping) else {}
+            groups.append({
+                "direction": str(g.get("direction") or "")[:200],
+                "direction_key": str(g.get("direction_key") or "")[:200],
+                "closure": str(g.get("closure") or "narrow").strip().lower(),
+                "endpoints": [str(x) for x in _seq(g.get("endpoints"))][:6],
+                "dimensions": [str(x) for x in _seq(g.get("dimensions"))][:10],
+                "attempts": int(_num(g.get("attempts")) or 0),
+                "repetitions": int(_num(g.get("repetitions")) or 0),
+                "confidence": float(_num(g.get("confidence")) or 0.0),
+                "count": int(_num(g.get("count")) or 0),
+                "conclusion": str(g.get("conclusion") or "")[:200],
+                "hypotheses": [str(x) for x in _seq(g.get("hypotheses"))][:6],
+                "uncovered": unc,
+                "coverage_ratio": float(_num(cov.get("ratio")) or 0.0),
+            })
+        signals["negative"] = {
+            "groups": groups,
+            "active": int(_num(doc.get("active")) or 0),
+            "invalidated": int(_num(doc.get("invalidated")) or 0),
+            "current_version": str(doc.get("current_version") or ""),
+        }
+    except Exception as exc:                                     # noqa: BLE001
+        errors.append(f"negative:{type(exc).__name__}")
+
+
+async def _scan_matrix(store: Any, tid: str, signals: dict[str, Any], errors: list[str]) -> None:
+    """Coverage-matrix outliers: request concentration, 5xx rate, hot-but-untested."""
+    try:
+        rows = await store._fetchall(
+            "SELECT path, COUNT(*) n,"
+            " SUM(CASE WHEN status BETWEEN 200 AND 399 THEN 1 ELSE 0 END) ok,"
+            " SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END) err5,"
+            " SUM(CASE WHEN status IN (401,403) THEN 1 ELSE 0 END) denied,"
+            " COUNT(DISTINCT method) methods"
+            " FROM exchanges WHERE task_id=? AND COALESCE(path,'')!=''"
+            " GROUP BY path ORDER BY n DESC LIMIT 60", (tid,)) or []
+        mat: dict[str, Any] = {}
+        # Only pay for the dimension matrix when there are enough requests for an
+        # outlier to be meaningful (snapshot runs on every tick / record_evidence).
+        if sum(int(_num(dict(r).get("n")) or 0) for r in rows) >= 8:
+            with contextlib.suppress(Exception):
+                from qsight.core import coverage as _cov
+
+                mat = await _cov.matrix(store, tid) or {}
+        total = 0
+        paths: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            n = int(_num(d.get("n")) or 0)
+            total += n
+            p = str(d.get("path") or "")
+            dims = mat.get(p) if isinstance(mat.get(p), Mapping) else {}
+            covered = [dm for dm in _MATRIX_CORE_DIMS if dims.get(dm)]
+            paths.append({
+                "path": p,
+                "n": n,
+                "ok": int(_num(d.get("ok")) or 0),
+                "err5": int(_num(d.get("err5")) or 0),
+                "denied": int(_num(d.get("denied")) or 0),
+                "methods": int(_num(d.get("methods")) or 0),
+                "dims": covered,
+                "missing_dims": [dm for dm in _MATRIX_CORE_DIMS if dm not in covered],
+            })
+        for p in paths:
+            p["share"] = round(p["n"] / max(1, total), 3)
+            p["err_rate"] = round(p["err5"] / max(1, p["n"]), 3)
+        signals["matrix"] = {
+            "paths": paths,
+            "total_requests": total,
+            "path_count": len(paths),
+            "dim_coverage": {dm: sum(1 for x in paths if dm in x["dims"])
+                             for dm in _MATRIX_CORE_DIMS},
+        }
+    except Exception as exc:                                     # noqa: BLE001
+        errors.append(f"matrix:{type(exc).__name__}")
+
+
+async def _scan_report(store: Any, tid: str, signals: dict[str, Any], errors: list[str]) -> None:
+    """Final-report setting (``task.report.<tid>``) → gap readiness."""
+    try:
+        raw = await store.get_setting(f"task.report.{tid}", None)
+        doc = _mapping(raw)
+        rep = {
+            "present": bool(doc.get("report_id") or doc.get("generated_at")
+                            or doc.get("report_link") or doc.get("report_path")
+                            or doc.get("updated_at")),
+            "pending": bool(doc.get("report_pending")),
+            "report_id": int(_num(doc.get("report_id")) or 0),
+            "generated_at": str(doc.get("generated_at") or ""),
+            "last_error": str(doc.get("last_error") or "")[:300],
+            "fallback": bool(doc.get("fallback")),
+        }
+        rep["ready"] = bool(rep["present"] and not rep["pending"]
+                            and (rep["report_id"] or rep["generated_at"]))
+        signals["report"] = rep
+    except Exception as exc:                                     # noqa: BLE001
+        errors.append(f"report:{type(exc).__name__}")
+
+
 def summarize_signals(signals: Mapping[str, Any] | None) -> dict[str, Any]:
     """Small JSON-safe digest of collected signals (for snapshots / logs)."""
     sig = signals if isinstance(signals, Mapping) else {}
@@ -1220,6 +1580,10 @@ def summarize_signals(signals: Mapping[str, Any] | None) -> dict[str, Any]:
     oracle = sig.get("oracle") if isinstance(sig.get("oracle"), Mapping) else {}
     actions = sig.get("actions") if isinstance(sig.get("actions"), Mapping) else {}
     goals = sig.get("goals") if isinstance(sig.get("goals"), Mapping) else {}
+    chains = sig.get("chains") if isinstance(sig.get("chains"), Mapping) else {}
+    negative = sig.get("negative") if isinstance(sig.get("negative"), Mapping) else {}
+    matrix = sig.get("matrix") if isinstance(sig.get("matrix"), Mapping) else {}
+    report = sig.get("report") if isinstance(sig.get("report"), Mapping) else {}
     return {
         "facts": dict(facts.get("counts") or {}),
         "findings": dict(findings.get("counts") or {}),
@@ -1232,6 +1596,16 @@ def summarize_signals(signals: Mapping[str, Any] | None) -> dict[str, Any]:
         "tools": sorted((actions.get("tool_stats") or {}).keys())[:12]
         if isinstance(actions.get("tool_stats"), Mapping) else [],
         "goals_open": len(_seq(goals.get("open"))),
+        "chains": dict(chains.get("counts") or {}),
+        "negative": {"active": negative.get("active") or 0,
+                     "invalidated": negative.get("invalidated") or 0,
+                     "groups": len(_seq(negative.get("groups")))},
+        "matrix": {"paths": matrix.get("path_count") or 0,
+                   "requests": matrix.get("total_requests") or 0,
+                   "dim_coverage": dict(matrix.get("dim_coverage") or {})},
+        "report": {"present": bool(report.get("present")),
+                   "pending": bool(report.get("pending")),
+                   "ready": bool(report.get("ready"))},
         "errors": list(sig.get("errors") or []),
     }
 
@@ -1255,6 +1629,10 @@ async def collect_signals(store: Any, task_id: Any) -> dict[str, Any]:
     await _scan_actions(store, tid, signals, errors)
     _derive_action_stats(signals)
     await _scan_goals(store, tid, signals, errors)
+    await _scan_chains(store, tid, signals, errors)
+    await _scan_negative(store, tid, signals, errors)
+    await _scan_matrix(store, tid, signals, errors)
+    await _scan_report(store, tid, signals, errors)
     signals["summary"] = summarize_signals(signals)
     return signals
 
@@ -1294,10 +1672,475 @@ def _hypothesis_candidate(h: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _mentions_finding(text: Any, fid: int) -> bool:
+    if not fid:
+        return False
+    t = str(text or "")
+    return bool(re.search(rf"(?:#\s*{fid}\b|finding\s*#?\s*{fid}\b)", t, re.I))
+
+
+def _active_intents(sig: Mapping[str, Any]) -> list[dict[str, Any]]:
+    actions = sig.get("actions") if isinstance(sig.get("actions"), Mapping) else {}
+    return [dict(it) for it in _seq(actions.get("intents"))
+            if isinstance(it, Mapping)
+            and str(it.get("state") or "").strip().lower() in _ACTIVE_INTENT_STATES]
+
+
+def _mk_gap(gid: str, gap_kind: str, *, summary: str, gap_reason: str,
+            reason_codes: Sequence[Any], action_hint: str = "", evidence_gap: str = "",
+            finding_id: int = 0, chain_id: int = 0, severity: str = "",
+            technique: str = "", endpoint: str = "", **extra: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": gid,
+        "kind": "gap",
+        "gap_kind": gap_kind,
+        "state": "open",
+        "summary": str(summary)[:400],
+        "gap_reason": str(gap_reason)[:420],
+        "reason_codes": [str(x) for x in _seq(reason_codes) if str(x).strip()][:8],
+        "action_hint": str(action_hint)[:320],
+        "evidence_gap": str(evidence_gap)[:140],
+        "severity": str(severity or "").strip().lower(),
+        "technique": str(technique or ""),
+        "endpoint": str(endpoint or ""),
+        "source_id": gid,
+    }
+    if finding_id:
+        out["finding_id"] = int(finding_id)
+    if chain_id:
+        out["chain_id"] = int(chain_id)
+    out.update(extra)
+    return out
+
+
+def _finding_items(sig: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw = sig.get("findings")
+    if isinstance(raw, list):
+        return [dict(x) for x in raw if isinstance(x, Mapping)]
+    fsec = raw if isinstance(raw, Mapping) else {}
+    items = [dict(x) for x in _seq(fsec.get("items")) if isinstance(x, Mapping)]
+    if not items:
+        items = ([dict(x) for x in _seq(fsec.get("open")) if isinstance(x, Mapping)]
+                 + [dict(x) for x in _seq(fsec.get("resolved")) if isinstance(x, Mapping)])
+    return items
+
+
+def closed_hash(value: Any) -> str:
+    """Stable short hash used to keep negative-evidence gap ids bounded."""
+    return hashlib.sha1(str(value or "").encode("utf-8", "ignore")).hexdigest()[:8]
+
+
+def gap_candidates_from_signals(signals: Mapping[str, Any] | None, *,
+                                max_candidates: int = MAX_GAP_CANDIDATES) -> list[dict[str, Any]]:
+    """Derive gap candidates from durable signals (pure; never mutates inputs).
+
+    Sources: candidate/suspect findings, verified-impact follow-ups, incomplete
+    chains, negative/blocked alternatives, matrix outliers and report gaps.
+    Active work (open intent for the same finding/chain/report) suppresses the
+    corresponding gap so the ranking does not duplicate in-flight work.
+    """
+    sig = signals if isinstance(signals, Mapping) else {}
+    out: list[dict[str, Any]] = []
+    counts: Counter[str] = Counter()
+
+    def _add(cand: dict[str, Any]) -> bool:
+        gk = str(cand.get("gap_kind") or "")
+        if len(out) >= max(1, int(max_candidates)):
+            return False
+        if counts[gk] >= _GAP_KIND_CAPS.get(gk, 4):
+            return False
+        counts[gk] += 1
+        out.append(cand)
+        return True
+
+    actions = sig.get("actions") if isinstance(sig.get("actions"), Mapping) else {}
+    intents = [dict(it) for it in _seq(actions.get("intents")) if isinstance(it, Mapping)]
+    active = _active_intents(sig)
+    active_finding_ids = {int(_num(it.get("finding_id")) or 0) for it in active
+                          if int(_num(it.get("finding_id")) or 0)}
+    active_chain_ids = {int(_num(it.get("chain_id")) or 0) for it in active
+                        if int(_num(it.get("chain_id")) or 0)}
+    active_report = any(_REPORT_INTENT_RE.search(str(it.get("summary") or ""))
+                        for it in active)
+
+    chains = sig.get("chains") if isinstance(sig.get("chains"), Mapping) else {}
+    chain_items = [dict(x) for x in _seq(chains.get("items")) if isinstance(x, Mapping)]
+    findings = _finding_items(sig)
+    findings_by_id: dict[int, dict[str, Any]] = {}
+    for f in findings:
+        fid = int(_num(f.get("id")) or 0)
+        if fid:
+            findings_by_id[fid] = f
+    incomplete_chain_fids: set[int] = set()
+    neg_blocked_chains = 0
+    for ch in chain_items:
+        state = str(ch.get("state") or "").strip().lower()
+        cid = int(_num(ch.get("id")) or 0)
+        if state in ("open", "running") and int(_num(ch.get("remaining")) or 0) > 0:
+            if cid and cid not in active_chain_ids:
+                fid = int(_num(ch.get("finding_id")) or 0)
+                if fid:
+                    incomplete_chain_fids.add(fid)
+
+    def _working_finding(fid: int) -> bool:
+        if fid in active_finding_ids:
+            return True
+        return any(_mentions_finding(it.get("summary"), fid) for it in active)
+
+    # ---- 1) candidate / suspect / unverified findings -------------------- #
+    ordered = sorted(findings, key=lambda f: (
+        _FINDING_SEV_ORDER.get(str(f.get("severity") or "medium").lower(), 5),
+        int(_num(f.get("id")) or 0)))
+    for f in ordered:
+        fid = int(_num(f.get("id")) or 0)
+        if not fid:
+            continue
+        status = str(f.get("status") or "open").strip().lower() or "open"
+        verify = str(f.get("verify_state") or "candidate").strip().lower() or "candidate"
+        impact = str(f.get("impact_state") or "suspected").strip().lower() or "suspected"
+        sev = str(f.get("severity") or "medium").strip().lower() or "medium"
+        if status in _FINDING_SKIP_STATUS or verify in _FINDING_SKIP_VERIFY:
+            continue
+        title = str(f.get("title") or f"finding #{fid}")[:80]
+        endpoint = str(f.get("endpoint") or "")[:160]
+        technique = str(f.get("vulnclass") or "")[:60]
+        if verify != "verified":
+            # A chain only covers *impact* once the finding is verified; it does
+            # NOT replace independent verification of a candidate/suspect finding.
+            if _working_finding(fid):
+                continue
+            codes = ["unresolved_finding", f"verify_{verify}", f"severity_{sev}"]
+            reason = (f"finding #{fid} verify_state={verify}, impact_state={impact}, "
+                      f"status={status}；验证结论/证据未闭环")
+            if status == "fixed" or str(f.get("disposition") or "").lower() == "fixed":
+                codes.insert(0, "disposition_fixed_but_unverified")
+                reason += "（status=fixed 不能代替验证，需独立复测）"
+            _add(_mk_gap(
+                f"gap:candidate_finding:{fid}", "candidate_finding",
+                summary=(f"验证 finding #{fid}（{sev}/{verify}）：{title} — 独立复核后升级 "
+                         "verified 或写回 not_reproduced（证据不足写 gap）"),
+                gap_reason=reason, reason_codes=codes,
+                action_hint="verify_finding / verify_sqli / verify_http … 独立复核并写回结论",
+                evidence_gap=f"verify:finding:{fid}", finding_id=fid, severity=sev,
+                technique=technique, endpoint=endpoint))
+            continue
+        # verified: impact follow-up
+        if impact not in _IMPACT_PROVEN:
+            if fid not in incomplete_chain_fids and not _working_finding(fid):
+                _add(_mk_gap(
+                    f"gap:verified_impact:{fid}", "verified_impact",
+                    summary=(f"推进 verified finding #{fid} 影响证明（{sev}）：{title} — "
+                             "把影响做成可复现证据/取到目标物"),
+                    gap_reason=(f"finding #{fid} verify_state=verified 但 "
+                                f"impact_state={impact}；漏洞已验证，影响/后果链尚未证明"),
+                    reason_codes=["verified_without_impact", f"severity_{sev}"],
+                    action_hint="run_oracle / 利用链下一步 / report_finding(impact_state=impact-proven)",
+                    evidence_gap=f"impact:finding:{fid}", finding_id=fid, severity=sev,
+                    technique=technique, endpoint=endpoint))
+        # verified: report gap
+        if not f.get("has_report"):
+            if not (active_report and any(_mentions_finding(it.get("summary"), fid)
+                                          for it in active)):
+                codes = ["verified_finding_missing_report", "report_missing",
+                         f"severity_{sev}"]
+                if f.get("proof_level") and int(_num(f.get("proof_level")) or 0) < 3:
+                    codes.append("verified_low_proof_level")
+                _add(_mk_gap(
+                    f"gap:report_gap:{fid}", "report_gap",
+                    summary=(f"补报告：verified finding #{fid}（{sev}）report 为空 — "
+                             "把请求/响应/复现步骤写入 report_finding"),
+                    gap_reason=(f"finding #{fid} verify_state=verified 但 report 为空；"
+                                "verified 结论尚未进入最终报告"),
+                    reason_codes=codes,
+                    action_hint="report_finding / report_append：写清请求+响应+复现+影响",
+                    evidence_gap=f"report:finding:{fid}", finding_id=fid, severity=sev,
+                    technique=technique, endpoint=endpoint))
+
+    # ---- 2) incomplete chains ------------------------------------------- #
+    for ch in chain_items:
+        cid = int(_num(ch.get("id")) or 0)
+        if not cid:
+            continue
+        state = str(ch.get("state") or "").strip().lower()
+        cursor = int(_num(ch.get("cursor")) or 0)
+        total_steps = int(_num(ch.get("steps_total")) or 0)
+        remaining = int(_num(ch.get("remaining")) or 0)
+        next_step = ch.get("next_step") if isinstance(ch.get("next_step"), Mapping) else {}
+        next_do = str(next_step.get("do") or "").strip()
+        fid = int(_num(ch.get("finding_id")) or 0)
+        link = findings_by_id.get(fid) or {}
+        sev = str(link.get("severity") or "medium").strip().lower()
+        endpoint = str(link.get("endpoint") or "")[:160]
+        if state in ("open", "running") and remaining > 0:
+            if cid in active_chain_ids:
+                continue
+            _add(_mk_gap(
+                f"gap:incomplete_chain:{cid}:{cursor}", "incomplete_chain",
+                summary=(f"推进未完成链 chain#{cid}（{cursor}/{total_steps} 步）："
+                         f"{next_do[:70] or str(ch.get('summary') or '')[:70]}"),
+                gap_reason=(f"chain #{cid} state={state}, cursor={cursor}/{total_steps}；"
+                            f"下一步「{next_do[:70] or '未定义'}」尚未完成"),
+                reason_codes=["incomplete_chain", f"chain_{state}"],
+                action_hint=f"调度/继续 chain#{cid} 下一步：{next_do[:80] or '按链步骤推进'}",
+                evidence_gap=f"chain:{cid}:{cursor}", finding_id=fid, chain_id=cid,
+                severity=sev, technique="chain", endpoint=endpoint))
+        elif state == "blocked" and neg_blocked_chains < 2:
+            blocked_on = str(ch.get("blocked_on") or "blocked").strip()
+            if _add(_mk_gap(
+                f"gap:blocked_chain:{cid}", "negative_alternative",
+                summary=(f"blocked 链替代：chain#{cid} 卡在「{blocked_on[:60]}」— "
+                         "解除卡点或换链；不要原样重派"),
+                gap_reason=(f"chain #{cid} state=blocked, blocked_on={blocked_on[:120]}；"
+                            f"未完成链 {cursor}/{total_steps}，同键不得原样重派"),
+                reason_codes=["blocked_chain", "negative_alternative"],
+                action_hint="解除 blocked_on 的卡点（补前提/换参数/换身份）或换一条链",
+                evidence_gap=f"chain:{cid}:blocked", finding_id=fid, chain_id=cid,
+                severity=sev, technique="chain", endpoint=endpoint)):
+                neg_blocked_chains += 1
+
+    # ---- 3) negative evidence alternatives ------------------------------ #
+    neg = sig.get("negative") if isinstance(sig.get("negative"), Mapping) else {}
+    groups = [dict(g) for g in _seq(neg.get("groups")) if isinstance(g, Mapping)]
+    groups.sort(key=lambda g: (-len(_seq(g.get("uncovered"))),
+                               -int(_num(g.get("count")) or 0),
+                               str(g.get("direction_key") or "")))
+    neg_groups_added = 0
+    for g in groups:
+        if neg_groups_added >= 3:
+            break
+        uncovered = [str(x) for x in _seq(g.get("uncovered")) if str(x).strip()]
+        if not uncovered:
+            continue
+        closure = str(g.get("closure") or "narrow").strip().lower()
+        label = (str(g.get("direction") or "").strip()
+                 or str(g.get("direction_key") or "").strip()
+                 or (str((_seq(g.get("endpoints")) or [""])[0])))
+        eps = [str(x) for x in _seq(g.get("endpoints")) if str(x).strip()]
+        dims = [str(x) for x in _seq(g.get("dimensions")) if str(x).strip()]
+        dkey = str(g.get("direction_key") or label or "direction")
+        if _add(_mk_gap(
+            f"gap:negative:{dkey[:80]}:{closed_hash(uncovered[0])}", "negative_alternative",
+            summary=(f"补测负证据方向「{label[:50]}」未覆盖假设（{closure}）："
+                     f"{uncovered[0][:60]}"),
+            gap_reason=(f"负证据方向「{label[:70]}」closure={closure}，已测维度 "
+                        f"{','.join(dims) or '—'}；未覆盖：{'; '.join(uncovered[:3])}"
+                        "（同方向换未覆盖维度不算重复）"),
+            reason_codes=["negative_uncovered", f"closure_{closure}"],
+            action_hint=f"同方向换未覆盖维度/假设继续验证：{uncovered[0][:80]}",
+            evidence_gap=f"negative:{dkey}:{uncovered[0][:40]}",
+            severity="medium", endpoint=eps[0] if eps else "")):
+            neg_groups_added += 1
+    invalidated = int(_num(neg.get("invalidated")) or 0)
+    if invalidated > 0:
+        cur = str(neg.get("current_version") or "")
+        _add(_mk_gap(
+            "gap:negative:invalidated", "negative_alternative",
+            summary=(f"重测已失效负证据（{invalidated} 条）：目标版本变更后旧 closed "
+                     "不再有效"),
+            gap_reason=(f"negative_evidence 有 {invalidated} 条 invalidated"
+                        + (f"（当前版本 {cur}）" if cur else "")
+                        + "；旧结论不得再当 closed，需在新版本重测"),
+            reason_codes=["negative_invalidated"],
+            action_hint="按当前目标版本重测旧方向；旧 closed 不得阻止候选",
+            evidence_gap="negative:invalidated", severity="medium"))
+    blocked_intents = [it for it in intents
+                       if str(it.get("state") or "").strip().lower() == "blocked"]
+    blocked_intents.sort(key=lambda it: -int(_num(it.get("id")) or 0))
+    neg_blocked_added = 0
+    for it in blocked_intents:
+        if neg_blocked_added >= 3:
+            break
+        iid = int(_num(it.get("id")) or 0)
+        if not iid:
+            continue
+        bsum = str(it.get("summary") or "").strip()
+        if not bsum:
+            continue
+        why = (str(it.get("blocked_reason") or "").strip()
+               or str(it.get("blocked_kind") or "").strip()
+               or str(it.get("gate_cancelled") or "").strip()
+               or str(it.get("paused_by") or "").strip() or "blocked")
+        kind = str(it.get("blocked_kind") or "blocked").strip()
+        if kind in _BLOCKED_ALTERNATIVE_SKIP_KINDS or _BLOCKED_ALTERNATIVE_SKIP_RE.search(why):
+            continue
+        if _add(_mk_gap(
+            f"gap:blocked_intent:{iid}", "negative_alternative",
+            summary=(f"blocked 方向替代（#{iid}，换族/换维度）：{bsum[:60]} — "
+                     f"原因为 {why[:40]}；不得重派同键"),
+            gap_reason=(f"intent #{iid} blocked（{kind}）：{why[:110]}；同键不得重派，"
+                        "只换族/换维度/换端点"),
+            reason_codes=["blocked_alternative", f"blocked_{kind}"],
+            action_hint="换一个未试端点/参数/方法/技术，或把结论写成 fact 收口",
+            evidence_gap=f"alt:intent:{iid}", severity="low",
+            endpoint=str(it.get("endpoint") or "")[:160])):
+            neg_blocked_added += 1
+
+    # ---- 4) matrix outliers --------------------------------------------- #
+    mx = sig.get("matrix") if isinstance(sig.get("matrix"), Mapping) else {}
+    paths = [dict(p) for p in _seq(mx.get("paths")) if isinstance(p, Mapping)]
+    total_req = int(_num(mx.get("total_requests")) or 0)
+    if paths and total_req >= 8:
+        top = paths[0]
+        top_path = str(top.get("path") or "")
+        top_n = int(_num(top.get("n")) or 0)
+        top_share = float(_num(top.get("share")) or (top_n / max(1, total_req)))
+        if top_share >= 0.4 and top_n >= 5 and (len(paths) >= 2 or total_req >= 20):
+            _add(_mk_gap(
+                f"gap:matrix:focus:{top_path}", "matrix_outlier",
+                summary=(f"覆盖矩阵离群：`{top_path}` 占请求 {top_share:.0%}"
+                         f"（{top_n}/{total_req}）— 注意力过度集中，转向未测入口/未试维度"),
+                gap_reason=(f"矩阵离群(请求集中)：{top_path} 占 {top_share:.0%}"
+                            f"（{top_n}/{total_req}）；已测入口 {len(paths)} 个，"
+                            "同端点重复不增加覆盖"),
+                reason_codes=["matrix_outlier", "request_concentration"],
+                action_hint="换一个未测/低测入口，或对热门入口补未试维度（identity/params/inject…）",
+                evidence_gap=f"matrix:focus:{top_path}", severity="medium",
+                endpoint=top_path, outlier_type="request_concentration",
+                outlier_value=top_share))
+        errs = [p for p in paths if int(_num(p.get("n")) or 0) >= 2
+                and int(_num(p.get("err5")) or 0) >= 1
+                and (float(_num(p.get("err_rate")) or 0.0) >= 0.5
+                     or (int(_num(p.get("err5")) or 0) >= 2
+                         and float(_num(p.get("err_rate")) or 0.0) >= 0.2))]
+        errs.sort(key=lambda p: (-int(_num(p.get("err5")) or 0),
+                                 -float(_num(p.get("err_rate")) or 0.0)))
+        for p in errs[:2]:
+            pp = str(p.get("path") or "")
+            n = int(_num(p.get("n")) or 0)
+            err5 = int(_num(p.get("err5")) or 0)
+            rate = float(_num(p.get("err_rate")) or (err5 / max(1, n)))
+            _add(_mk_gap(
+                f"gap:matrix:error:{pp}", "matrix_outlier",
+                summary=(f"覆盖矩阵离群：`{pp}` 5xx 占 {err5}/{n}（{rate:.0%}）— "
+                         "复核异常响应是否泄露错误/可注入信号"),
+                gap_reason=(f"矩阵离群(5xx异常)：{pp} 5xx {err5}/{n}，与其它入口基线不同；"
+                            "异常响应可能含错误回显/崩溃面"),
+                reason_codes=["matrix_outlier", "error_rate"],
+                action_hint="复核该入口的 5xx 响应原文/参数/方法差异（基线对照）",
+                evidence_gap=f"matrix:err:{pp}", severity="medium",
+                endpoint=pp, outlier_type="error_rate", outlier_value=err5))
+        hot = [p for p in paths if int(_num(p.get("n")) or 0) >= 6
+               and len(_seq(p.get("missing_dims"))) >= 4
+               and str(p.get("path") or "") != top_path]
+        hot.sort(key=lambda p: (-int(_num(p.get("n")) or 0), str(p.get("path") or "")))
+        for p in hot[:2]:
+            pp = str(p.get("path") or "")
+            n = int(_num(p.get("n")) or 0)
+            missing = [str(x) for x in _seq(p.get("missing_dims"))]
+            dims = [str(x) for x in _seq(p.get("dims"))]
+            _add(_mk_gap(
+                f"gap:matrix:untested:{pp}", "matrix_outlier",
+                summary=(f"覆盖矩阵离群：热点入口 `{pp}` 请求 {n} 次但缺 "
+                         f"{'/'.join(missing)} 维度 — 补维度对照而不是重复基线"),
+                gap_reason=(f"矩阵离群(热点欠测维度)：{pp} 请求 {n} 次，已覆盖 "
+                            f"{','.join(dims) or 'baseline'}，缺 {','.join(missing)}"),
+                reason_codes=["matrix_outlier", "hot_endpoint_under_tested"],
+                action_hint=f"对 `{pp}` 补 {'/'.join(missing[:4])} 维度对照，每条带判据",
+                evidence_gap=f"matrix:missing:{pp}", severity="medium",
+                endpoint=pp, outlier_type="hot_endpoint_under_tested"))
+
+    # ---- 5) final report gaps ------------------------------------------- #
+    rep = sig.get("report") if isinstance(sig.get("report"), Mapping) else {}
+    verified_findings = [f for f in findings
+                         if str(f.get("verify_state") or "").lower() == "verified"]
+    has_report_gap = any(c.get("gap_kind") == "report_gap" for c in out)
+    if not rep.get("ready") and (verified_findings or rep.get("pending") or rep.get("last_error")):
+        if not active_report:
+            if rep.get("pending"):
+                summary = "完成最终报告：report_pending（已有 verified finding，报告生成未完成）"
+                reason = "task.report 处于 report_pending；verified 结论尚未落成最终报告"
+                codes = ["report_pending", "report_not_ready"]
+            elif rep.get("last_error"):
+                summary = f"修复最终报告生成错误：{str(rep.get('last_error'))[:80]}"
+                reason = f"task.report.last_error={str(rep.get('last_error'))[:160]}"
+                codes = ["report_error", "report_not_ready"]
+            else:
+                summary = (f"生成最终报告：已有 {len(verified_findings)} 条 verified finding，"
+                           "task.report 尚未生成")
+                reason = ("task.report 未生成/未就绪"
+                          + ("；已有逐 finding report 缺口" if has_report_gap else ""))
+                codes = ["report_not_generated", "report_not_ready"]
+            _add(_mk_gap(
+                "gap:report_gap:final", "report_gap", summary=summary,
+                gap_reason=reason, reason_codes=codes,
+                action_hint="生成/刷新最终报告（含 verified finding 的请求+响应+影响+修复）",
+                evidence_gap="report:final", severity="high"))
+
+    out.sort(key=lambda c: (
+        _FINDING_SEV_ORDER.get(str(c.get("severity") or "").lower(), 6),
+        GAP_KINDS.index(c["gap_kind"]) if c.get("gap_kind") in GAP_KINDS else 99,
+        str(c.get("id") or "")))
+    return out
+
+
+def gap_summary(signals: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Small JSON-safe digest of the gap sources backing the candidates."""
+    sig = signals if isinstance(signals, Mapping) else {}
+    findings = _finding_items(sig)
+    unresolved = verified_impact = verified_no_report = 0
+    for f in findings:
+        status = str(f.get("status") or "open").lower()
+        verify = str(f.get("verify_state") or "candidate").lower() or "candidate"
+        impact = str(f.get("impact_state") or "suspected").lower() or "suspected"
+        if status in _FINDING_SKIP_STATUS or verify in _FINDING_SKIP_VERIFY:
+            continue
+        if verify != "verified":
+            unresolved += 1
+        else:
+            if impact not in _IMPACT_PROVEN:
+                verified_impact += 1
+            if not f.get("has_report"):
+                verified_no_report += 1
+    chains = sig.get("chains") if isinstance(sig.get("chains"), Mapping) else {}
+    chain_items = [c for c in _seq(chains.get("items")) if isinstance(c, Mapping)]
+    negative = sig.get("negative") if isinstance(sig.get("negative"), Mapping) else {}
+    groups = [g for g in _seq(negative.get("groups")) if isinstance(g, Mapping)]
+    mx = sig.get("matrix") if isinstance(sig.get("matrix"), Mapping) else {}
+    paths = [p for p in _seq(mx.get("paths")) if isinstance(p, Mapping)]
+    report = sig.get("report") if isinstance(sig.get("report"), Mapping) else {}
+    intents = _seq((sig.get("actions") or {}).get("intents"))
+    return {
+        "unresolved_findings": unresolved,
+        "verified_without_impact": verified_impact,
+        "verified_without_report": verified_no_report,
+        "incomplete_chains": sum(1 for c in chain_items
+                                 if str(c.get("state") or "").lower() in ("open", "running")
+                                 and int(_num(c.get("remaining")) or 0) > 0),
+        "blocked_chains": sum(1 for c in chain_items
+                              if str(c.get("state") or "").lower() == "blocked"),
+        "negative_groups_with_uncovered": sum(1 for g in groups if _seq(g.get("uncovered"))),
+        "negative_invalidated": int(_num(negative.get("invalidated")) or 0),
+        "blocked_intents": sum(1 for it in intents
+                               if isinstance(it, Mapping)
+                               and str(it.get("state") or "").lower() == "blocked"),
+        "matrix_paths": len(paths),
+        "matrix_requests": int(_num(mx.get("total_requests")) or 0),
+        "report_ready": bool(report.get("ready")),
+        "report_pending": bool(report.get("pending")),
+    }
+
+
+async def collect_gap_candidates(store: Any, task_id: Any,
+                                 signals: Mapping[str, Any] | None = None, *,
+                                 max_candidates: int = MAX_GAP_CANDIDATES) -> list[dict[str, Any]]:
+    """Gap candidates only (see :func:`gap_candidates_from_signals`)."""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return []
+    sig = signals if isinstance(signals, Mapping) else await collect_signals(store, tid)
+    return gap_candidates_from_signals(sig, max_candidates=max_candidates)
+
+
 async def collect_candidates(store: Any, task_id: Any, signals: Mapping[str, Any] | None = None, *,
                              include_hypotheses: bool = True,
-                             include_blocked: bool = False) -> list[dict[str, Any]]:
-    """Build candidate mappings from open/running intents (+ open hypotheses)."""
+                             include_blocked: bool = False,
+                             include_gaps: bool = True) -> list[dict[str, Any]]:
+    """Build candidates from open/running intents, open hypotheses and gap sources.
+
+    ``include_gaps=True`` (default) appends :func:`gap_candidates_from_signals`
+    so an all-cancelled/all-blocked intent queue no longer yields 0 candidates
+    while unresolved findings/chains/report gaps exist (docs/359 P1-1).
+    """
     tid = str(task_id or "").strip()
     if not tid:
         return []
@@ -1323,6 +2166,8 @@ async def collect_candidates(store: Any, task_id: Any, signals: Mapping[str, Any
             if state not in OPEN_HYPOTHESIS_STATES:
                 continue
             out.append(_hypothesis_candidate(h))
+    if include_gaps:
+        out.extend(gap_candidates_from_signals(sig))
     return out
 
 
@@ -1332,6 +2177,7 @@ async def rank(store: Any, task_id: Any, candidates: Iterable[Mapping[str, Any]]
                include_ineligible: bool = False,
                include_hypotheses: bool = True,
                include_blocked: bool = False,
+               include_gaps: bool = True,
                signals: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Rank candidates from the store (or explicit ``candidates``) best-first."""
     tid = str(task_id or "").strip()
@@ -1341,7 +2187,8 @@ async def rank(store: Any, task_id: Any, candidates: Iterable[Mapping[str, Any]]
     if candidates is None:
         candidates = await collect_candidates(store, tid, sig,
                                               include_hypotheses=include_hypotheses,
-                                              include_blocked=include_blocked)
+                                              include_blocked=include_blocked,
+                                              include_gaps=include_gaps)
     return rank_candidates(candidates, signals=sig, weights=weights, limit=limit,
                            include_ineligible=include_ineligible)
 
@@ -1350,34 +2197,62 @@ async def rank_intents(store: Any, task_id: Any, candidates: Iterable[Mapping[st
                        limit: int | None = 10, **kwargs: Any) -> list[dict[str, Any]]:
     """Rank intent candidates only (hypotheses are not mixed in)."""
     kwargs.pop("include_hypotheses", None)
-    return await rank(store, task_id, candidates, limit=limit, include_hypotheses=False, **kwargs)
+    kwargs.pop("include_gaps", None)
+    return await rank(store, task_id, candidates, limit=limit, include_hypotheses=False,
+                      include_gaps=False, **kwargs)
 
 
 async def rank_from_store(store: Any, task_id: Any, *, limit: int | None = 10,
                           include_hypotheses: bool = True,
+                          include_gaps: bool = True,
                           weights: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Gather signals + candidates from the store and rank them."""
     return await rank(store, task_id, None, limit=limit,
-                      include_hypotheses=include_hypotheses, weights=weights)
+                      include_hypotheses=include_hypotheses, include_gaps=include_gaps,
+                      weights=weights)
 
 
-async def snapshot(store: Any, task_id: Any, *, limit: int = 10,
-                   weights: Mapping[str, Any] | None = None,
-                   include_hypotheses: bool = True) -> dict[str, Any]:
-    """Rank current candidates and persist a bounded snapshot to ``task.info_value.<tid>``."""
+async def rank_document(store: Any, task_id: Any, *, limit: int = 10,
+                        weights: Mapping[str, Any] | None = None,
+                        include_hypotheses: bool = True,
+                        include_gaps: bool = True,
+                        signals: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Build the explainable ranking document (used by snapshot / CLI)."""
     tid = str(task_id or "").strip()
-    signals = await collect_signals(store, tid)
-    scored = await rank(store, tid, None, limit=limit, weights=weights,
-                        include_hypotheses=include_hypotheses, signals=signals)
-    doc = {
+    sig = signals if isinstance(signals, Mapping) else await collect_signals(store, tid)
+    # Rank the full candidate set so gap_counts/summary describe every generated
+    # gap, then apply the caller's limit to the stored/displayed candidates.
+    all_scored = await rank(store, tid, None, limit=None, weights=weights,
+                            include_hypotheses=include_hypotheses,
+                            include_gaps=include_gaps, signals=sig)
+    gap_counts = Counter(str(c.get("gap_kind") or "intent_or_hypothesis")
+                         for c in all_scored)
+    scored = all_scored
+    if limit is not None:
+        with contextlib.suppress(Exception):
+            scored = all_scored[: max(0, int(limit))]
+    return {
         "schema": SCHEMA_VERSION,
         "task_id": tid,
         "generated_at": _now_iso(),
         "formula": "evidence_gain + goal_contribution - cost - risk",
         "weights": _weights(weights),
         "candidates": scored,
-        "signals": summarize_signals(signals),
+        "gap_counts": dict(gap_counts.most_common()),
+        "gap_summary": gap_summary(sig),
+        "signals": summarize_signals(sig),
     }
+
+
+async def snapshot(store: Any, task_id: Any, *, limit: int = 10,
+                   weights: Mapping[str, Any] | None = None,
+                   include_hypotheses: bool = True,
+                   include_gaps: bool = True) -> dict[str, Any]:
+    """Rank current candidates and persist a bounded snapshot to ``task.info_value.<tid>``."""
+    tid = str(task_id or "").strip()
+    doc = await rank_document(store, tid, limit=limit, weights=weights,
+                              include_hypotheses=include_hypotheses,
+                              include_gaps=include_gaps)
     with contextlib.suppress(Exception):
         await store.set_setting(_sk.task_key("info_value", tid), doc)
     return doc
@@ -1405,8 +2280,13 @@ def explain(scored: Mapping[str, Any]) -> str:
     )
 
 
-def render_hint(scored: Any, *, limit: int = 3, max_chars: int = 420) -> str:
-    """Render ranked candidates as a compact, bounded planner block."""
+def render_hint(scored: Any, *, limit: int = 3, max_chars: int = 420,
+                show_reasons: bool = True) -> str:
+    """Render ranked candidates as a compact, bounded planner block.
+
+    Gap candidates get their gap kind + one-line reason inline (docs/359: the
+    ranking must be explainable, not just numeric).
+    """
     cap = int(max_chars or 0)
     if cap <= 0:
         return ""
@@ -1424,9 +2304,16 @@ def render_hint(scored: Any, *, limit: int = 3, max_chars: int = 420) -> str:
         n = 3
     lines = ["## 信息价值排序（priority = evidence_gain + goal_contribution - cost - risk）"]
     for pos, row in enumerate(rows[:n], 1):
-        text = _clip(row.get("text") or row.get("summary") or row.get("id"), 84)
-        lines.append(
-            f"- {pos}. {text} ｜ {explain(row)}")
+        gk = str(row.get("gap_kind") or "")
+        label = GAP_KIND_LABELS.get(gk, "")
+        prefix = f"[{label}] " if label else ""
+        text = _clip(row.get("text") or row.get("summary") or row.get("id"),
+                     72 if label else 84)
+        line = f"- {pos}. {prefix}{text} ｜ {explain(row)}"
+        reason = _clip(row.get("gap_reason") or "", 46) if (show_reasons and label) else ""
+        if reason:
+            line += f" ｜ 原因:{reason}"
+        lines.append(line)
     text = "\n".join(lines)
     if len(text) > cap:
         text = text[: max(0, cap - 1)].rstrip() + "…"
@@ -1436,11 +2323,207 @@ def render_hint(scored: Any, *, limit: int = 3, max_chars: int = 420) -> str:
 async def render_planner_hint(store: Any, task_id: Any, *, limit: int = 3,
                               max_chars: int = 420,
                               include_hypotheses: bool = True,
+                              include_gaps: bool = True,
+                              show_reasons: bool = True,
                               weights: Mapping[str, Any] | None = None) -> str:
     """Async helper for planner context: rank current candidates and render a block."""
     try:
         scored = await rank(store, task_id, None, limit=max(1, int(limit or 3)),
-                            include_hypotheses=include_hypotheses, weights=weights)
+                            include_hypotheses=include_hypotheses,
+                            include_gaps=include_gaps, weights=weights)
     except Exception:                                            # noqa: BLE001
         return ""
-    return render_hint(scored, limit=limit, max_chars=max_chars)
+    return render_hint(scored, limit=limit, max_chars=max_chars, show_reasons=show_reasons)
+
+
+def render_report(source: Any, *, task_id: str = "", limit: int = 10,
+                  max_chars: int = 12000) -> str:
+    """Human/CLI report: gap-source summary + ranked candidates with reasons."""
+    if not source:
+        return ""
+    items: list[Any]
+    gs: Mapping[str, Any] = {}
+    tid = str(task_id or "")
+    if isinstance(source, Mapping):
+        items = list(_seq(source.get("candidates")))
+        tid = str(source.get("task_id") or tid or "?")
+        if isinstance(source.get("gap_summary"), Mapping):
+            gs = source["gap_summary"]
+    else:
+        items = list(_seq(source))
+        tid = tid or "?"
+    rows = [dict(x) for x in items if isinstance(x, Mapping)]
+    lines = [f"# 信息价值排序 · {tid}"]
+    gap_rows = [r for r in rows if str(r.get("gap_kind") or "")]
+    lines.append(f"- 候选 {len(rows)}（其中缺口候选 {len(gap_rows)}）；"
+                 "priority = evidence_gain + goal_contribution - cost - risk")
+    if gs:
+        lines.append(
+            "- 缺口来源：unresolved_finding "
+            f"{gs.get('unresolved_findings', 0)} ｜ verified 缺影响 "
+            f"{gs.get('verified_without_impact', 0)} ｜ verified 缺报告 "
+            f"{gs.get('verified_without_report', 0)} ｜ 未完成链 "
+            f"{gs.get('incomplete_chains', 0)}（blocked {gs.get('blocked_chains', 0)}）"
+            f" ｜ 负证据未覆盖组 {gs.get('negative_groups_with_uncovered', 0)}"
+            f"（失效 {gs.get('negative_invalidated', 0)}）｜ blocked intent "
+            f"{gs.get('blocked_intents', 0)} ｜ 矩阵路径 {gs.get('matrix_paths', 0)}"
+            f"/请求 {gs.get('matrix_requests', 0)} ｜ report_ready="
+            f"{bool(gs.get('report_ready'))}")
+    lines.append("")
+    lines.append("## 排序候选（含原因）")
+    if not rows:
+        lines.append("- （无候选）")
+    for pos, row in enumerate(rows[: max(1, int(limit or 10))], 1):
+        gk = str(row.get("gap_kind") or "")
+        label = GAP_KIND_LABELS.get(gk, "")
+        prefix = f"[{label}] " if label else ""
+        lines.append(f"{pos}. {prefix}{_clip(row.get('text') or row.get('summary') or row.get('id'), 140)}")
+        lines.append(f"   {explain(row)}")
+        reason = str(row.get("gap_reason") or "").strip()
+        if not reason:
+            for r in _seq(row.get("reasons"))[:2]:
+                if str(r).strip():
+                    reason = str(r).strip()
+                    break
+        if reason:
+            lines.append(f"   原因：{_clip(reason, 240)}")
+        hint = str(row.get("action_hint") or "").strip()
+        if hint:
+            lines.append(f"   下一步：{_clip(hint, 200)}")
+    text = "\n".join(lines) + "\n"
+    cap = int(max_chars or 0)
+    if cap and len(text) > cap:
+        text = text[: max(0, cap - 1)].rstrip() + "…"
+    return text
+
+
+# --------------------------------------------------------------------------- #
+# read-only CLI
+# --------------------------------------------------------------------------- #
+class _ReadOnlyStore:
+    """Tiny async store facade over a read-only SQLite connection."""
+
+    def __init__(self, path: "Path") -> None:
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        self.path = Path(path)
+        self.con = sqlite3.connect(uri, uri=True, timeout=10.0, check_same_thread=False)
+        self.con.row_factory = sqlite3.Row
+        self.con.execute("PRAGMA query_only=ON")
+
+    async def _fetchall(self, sql: str, args: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        cur = self.con.execute(sql, tuple(args))
+        try:
+            return [dict(r) for r in cur.fetchall()]
+        finally:
+            cur.close()
+
+    async def _fetchone(self, sql: str, args: Sequence[Any] = ()) -> dict[str, Any] | None:
+        cur = self.con.execute(sql, tuple(args))
+        try:
+            row = cur.fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            cur.close()
+
+    async def get_setting(self, key: str, default: Any = None) -> Any:
+        row = await self._fetchone("SELECT value FROM settings WHERE key=?", (key,))
+        if row is None:
+            return default
+        raw = row.get("value")
+        try:
+            got = json.loads(raw) if isinstance(raw, str) and raw.strip() else raw
+        except Exception:                                        # noqa: BLE001
+            got = raw
+        return got if got is not None else (raw if raw is not None else default)
+
+    async def get_task(self, task_id: str) -> dict[str, Any]:
+        return await self._fetchone("SELECT * FROM tasks WHERE id=?", (task_id,)) or {}
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.con.close()
+
+
+def _default_db() -> "Path":
+    env = os.environ.get("QSIGHT_DB") or os.environ.get("QS_INFO_VALUE_DB")
+    if env:
+        return Path(env)
+    p = Path("data/qsight.db")
+    if p.exists():
+        return p
+    with contextlib.suppress(Exception):
+        from qsight.config import get_settings
+
+        base = getattr(get_settings(), "data_dir", None)
+        if base:
+            return Path(base) / "qsight.db"
+    return p
+
+
+def _run_sync(factory: Any) -> Any:
+    """Run an async CLI job; safe both inside and outside a running event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(factory())
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(factory())).result()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m qsight.core.info_value",
+        description="docs/359 info-value report: gap candidates (findings/chains/negative/"
+                    "matrix/report) ranked with reasons")
+    parser.add_argument("--db", default=None, help="qsight.db path (default: QSIGHT_DB or data/qsight.db)")
+    parser.add_argument("--task", "--task-id", dest="task_id", required=True, help="task id")
+    parser.add_argument("--json", action="store_true", help="print the full JSON ranking document")
+    parser.add_argument("--out", default="", help="write output to a file (UTF-8)")
+    parser.add_argument("--limit", type=int, default=10, help="number of ranked candidates")
+    parser.add_argument("--max-chars", type=int, default=12000, help="text output cap")
+    parser.add_argument("--no-gaps", action="store_true",
+                        help="exclude gap candidates (legacy open-intent/hypothesis only)")
+    args = parser.parse_args(argv)
+    db_path = Path(args.db).expanduser() if args.db else _default_db()
+    if not db_path.is_file():
+        msg = f"DB 不存在：{db_path}"
+        print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False) if args.json else msg,
+              file=sys.stderr)
+        return 2
+    store = _ReadOnlyStore(db_path)
+    try:
+        async def _run() -> tuple[dict[str, Any], bool]:
+            task = await store.get_task(args.task_id)
+            sig = await collect_signals(store, args.task_id)
+            doc = await rank_document(store, args.task_id, limit=max(1, args.limit),
+                                      include_gaps=not args.no_gaps, signals=sig)
+            return doc, bool(task)
+
+        try:
+            doc, exists = _run_sync(_run)
+        except Exception as exc:                             # noqa: BLE001
+            msg = f"信息价值报告失败：{type(exc).__name__}: {exc}"
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False) if args.json else msg,
+                  file=sys.stderr)
+            return 1
+        if not exists:
+            msg = f"任务不存在：{args.task_id}（db={db_path}）"
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False) if args.json else msg,
+                  file=sys.stderr)
+            return 2
+        text = (json.dumps(doc, ensure_ascii=False, indent=2) if args.json
+                else render_report(doc, limit=args.limit, max_chars=args.max_chars))
+        if args.out:
+            out = Path(args.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+        print(text)
+        return 0
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

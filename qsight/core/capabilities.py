@@ -112,6 +112,7 @@ async def unclosed(store: Any, task_id: str, *, limit: int = 6) -> list[dict[str
         store,
         "SELECT id, title, severity, evidence, verify_state, created_at FROM findings"
         " WHERE task_id=? AND COALESCE(verify_state,'candidate')='candidate'"
+        " AND COALESCE(status,'') <> 'merged'"
         " ORDER BY id DESC LIMIT ?", (task_id, limit))
     out: list[dict[str, Any]] = []
     for r in rows:
@@ -216,6 +217,7 @@ async def panel(store: Any, task_id: str, *, limit: int = 6) -> tuple[list[dict]
     total = await _rows(
         store,
         "SELECT id, title, severity, verify_state FROM findings WHERE task_id=?"
+        " AND COALESCE(status,'') <> 'merged'"
         " ORDER BY id DESC LIMIT ?", (task_id, limit))
     done = [{"id": int(r["id"]), "title": str(r["title"] or "")[:70],
              "severity": str(r["severity"] or "")} for r in total
