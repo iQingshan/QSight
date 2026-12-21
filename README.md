@@ -430,6 +430,12 @@ qsight/
 
 ---
 
+## Prompt attribution
+Some role prompts under `prompts/runtime/` are adapted from the ARTEX default prompt set (AGPL-3.0), then modified for QSight's tools, runtime, scope model and evidence-first workflow. Each adapted prompt carries an attribution header. The upstream project is credited as a design and wording reference, not as a runtime dependency.
+
+
+---
+
 ## Status
 
 **0.4.0-beta.1** — architecture and core runtime are available; this is still a beta.
