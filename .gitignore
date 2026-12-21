@@ -15,4 +15,5 @@ web/dist/
 web/*.tsbuildinfo
 docs/
 PITFALLS.md
+tmp_review/
 
