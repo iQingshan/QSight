@@ -37,7 +37,7 @@ WRAP_TOOLS: frozenset[str] = frozenset({
     "traffic_search", "traffic_get", "fetch_output", "read_file", "write_file",
 })
 
-#: 收尾指令（与 ARTEX 的 settleWrapUpPrompt 同义）：把上下文里的结论落库，再总结。
+#: 收尾指令：把上下文里的结论落库，再总结。
 SETTLE_PROMPT = (
     "你这次运行的**预算已经用尽**，不会再有新的探测机会。现在只做一件事：把已经拿到的结论落库。\n\n"
     "不要再运行任何命令/探测。按顺序：\n"
@@ -54,11 +54,11 @@ SETTLE_PROMPT = (
 
 
 def _settle_prompt() -> str:
-    """收尾指令优先读可编辑文件（prompts/artex/worker__settleWrapUpPrompt.md）。"""
+    """收尾指令优先读可编辑文件（prompts/runtime/worker__settleWrapUpPrompt.md）。"""
     try:
         from pathlib import Path
 
-        path = (Path(__file__).resolve().parents[2] / "prompts" / "artex"
+        path = (Path(__file__).resolve().parents[2] / "prompts" / "runtime"
                 / "worker__settleWrapUpPrompt.md")
         text = path.read_text(encoding="utf-8").strip()
         return text or SETTLE_PROMPT

@@ -50,7 +50,7 @@ T_WORKER = ["http_request", "probe_many", "http_scan", "tcp_probe", "sqlmap_scan
             # 按用户口径暂不集成（Docker 统一环境后再谈）
             "ffuf_scan", "dalfox_scan", "subagent_run"]
 # 注：武器层（httpx_probe/subfinder_enum/ffuf_scan/dalfox_scan/nuclei_scan）**默认不挂载**。
-# 实测它会吃掉意图的步数预算（200 目标 × 2 协议 × 6s），且 ARTEX 也没有这套东西。
+# 实测它会吃掉意图的步数预算（200 目标 × 2 协议 × 6s），运行时不应默认开启。
 # 需要时把名字加回 T_WORKER 即可，代码保留在 core/tools_arsenal.py。
 #: 无论意图是什么都必留的工具：记录/提交/查询类。
 #: 少一个就会导致"干了活没留下证据"，比多带几个 schema 贵得多。
@@ -410,26 +410,26 @@ class AgentConfig:
         return set(self.tools) if self.tools else None
 
 
-def _artex_prompt(filename: str, fallback: str) -> str:
-    """加载上游 ARTEX 的默认提示词原文（prompts/artex/*.md）；缺失时用内置短版。"""
+def _runtime_prompt(filename: str, fallback: str) -> str:
+    """加载 QSight 运行时角色提示词（prompts/runtime/*.md）；缺失时用内置短版。"""
     try:
-        path = Path(__file__).resolve().parents[2] / "prompts" / "artex" / filename
+        path = Path(__file__).resolve().parents[2] / "prompts" / "runtime" / filename
         text = path.read_text(encoding="utf-8").strip()
         return text or fallback
     except Exception:
         return fallback
 
 
-def _artex_planner() -> str:
-    return _artex_prompt("planner__plannerDefaultTmpl.md", "")
+def _runtime_planner() -> str:
+    return _runtime_prompt("planner__plannerDefaultTmpl.md", "")
 
 
-def _artex_worker() -> str:
-    return _artex_prompt("worker__workerDefaultTmpl.md", "")
+def _runtime_worker() -> str:
+    return _runtime_prompt("worker__workerDefaultTmpl.md", "")
 
 
-def _artex_goals() -> str:
-    return _artex_prompt("goals__goalsDefaultTmpl.md", "")
+def _runtime_goals() -> str:
+    return _runtime_prompt("goals__goalsDefaultTmpl.md", "")
 
 
 def _role_prompt(role: str) -> str:
@@ -453,14 +453,14 @@ DEFAULTS: tuple[AgentConfig, ...] = (
     AgentConfig("worker", "执行者", "worker", "", T_WORKER, "", 20, 0.3),
     AgentConfig("chat", "对话助手", "chat", CHAT_PROMPT, T_CHAT, "", 12, 0.4),
     AgentConfig("researcher", "检索者", "researcher", RESEARCH_PROMPT, T_RESEARCH, "", 4, 0.1),
-    AgentConfig("reporter", "报告者", "reporter", _artex_prompt("catalog__ReporterDefaultPrompt.md", REPORT_PROMPT), T_REPORT, "", 8, 0.3),
-    AgentConfig("retester", "复测者", "retester", _artex_prompt("retester__RetesterDefaultPrompt.md", RETEST_PROMPT), T_RETEST, "", 12, 0.2),
+    AgentConfig("reporter", "报告者", "reporter", _runtime_prompt("catalog__ReporterDefaultPrompt.md", REPORT_PROMPT), T_REPORT, "", 8, 0.3),
+    AgentConfig("retester", "复测者", "retester", _runtime_prompt("retester__RetesterDefaultPrompt.md", RETEST_PROMPT), T_RETEST, "", 12, 0.2),
     AgentConfig("judge", "判定者", "judge", JUDGE_PROMPT, T_JUDGE, "", 4, 0.0),
-    AgentConfig("auto", "操作助手", "auto", _artex_prompt("catalog__autoDefaultTmpl.md", AUTO_PROMPT), T_AUTO, "", 10, 0.2),
+    AgentConfig("auto", "操作助手", "auto", _runtime_prompt("catalog__autoDefaultTmpl.md", AUTO_PROMPT), T_AUTO, "", 10, 0.2),
     AgentConfig("goals", "目标分解者", "goals", "", [], "", 4, 0.2),
-    AgentConfig("mainagent", "任务主控", "mainagent", _artex_prompt("mainagent__mainAgentDefaultTmpl.md", MAIN_PROMPT), T_CHAT, "", 12, 0.3),
-    AgentConfig("pentest", "独立渗透", "pentest", _artex_prompt("catalog__pentestDefaultTmpl.md", PENTEST_PROMPT), T_WORKER + T_PLANNER, "", 30, 0.3),
-    AgentConfig("asset_mapper", "资产梳理", "asset_mapper", _artex_prompt("catalog__assetMapperDefaultTmpl.md", ASSET_MAPPER_PROMPT),
+    AgentConfig("mainagent", "任务主控", "mainagent", _runtime_prompt("mainagent__mainAgentDefaultTmpl.md", MAIN_PROMPT), T_CHAT, "", 12, 0.3),
+    AgentConfig("pentest", "独立渗透", "pentest", _runtime_prompt("catalog__pentestDefaultTmpl.md", PENTEST_PROMPT), T_WORKER + T_PLANNER, "", 30, 0.3),
+    AgentConfig("asset_mapper", "资产梳理", "asset_mapper", _runtime_prompt("catalog__assetMapperDefaultTmpl.md", ASSET_MAPPER_PROMPT),
                 ["list_assets", "list_companies", "node_detail"], "", 8, 0.2),
     # docs/263：DSH presets 式专业角色（虚拟 worker profile；tools 附加；不减少核心）
     AgentConfig("chain_owner", "链拥有者", "chain_owner", _role_prompt("chain_owner"),
