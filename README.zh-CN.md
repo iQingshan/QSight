@@ -411,7 +411,6 @@ qsight/
 ├── skills/                 # 领域 skill cards
 ├── prompts/                # 可编辑提示模板
 ├── web/                    # Next.js 源码 + 静态 out/
-├── docs/                   # 架构、评测、复盘
 ├── dist/                   # Beta 发行包
 ├── start_windows.bat
 ├── start_linux.sh
@@ -425,15 +424,9 @@ qsight/
 
 ## 文档
 
-| 文档 | 重点 |
-|---|---|
-| [部署说明](DEPLOY.md) | 启动脚本、配置、Docker、运维 |
-| [架构收敛方案](docs/345-适配QSight架构的收敛方案.md) | 单一 director、状态、角色与工具收口 |
-| [能力深度分析](docs/348-五个架构与能力问题深度分析.md) | DSH、Cairn/ARTEX、提示词、工具、能力缺口 |
-| [长程任务运行时](docs/358-长程任务闭环架构启示.md) | inspectTask、持久化 TaskState、独立验收 |
-| [证据与信息模型](docs/357-对Cairn与ARTEX分析文章的评估.md) | observed vs inferred、适用性、事件、缺口 Intent |
-| [评测终局复盘](docs/350-63题评测终局深度分析.md) | 什么失败、改了什么、学到了什么 |
-| [根因复盘](docs/344-项目根本问题复盘与止损方案.md) | 为什么模块多不等于结果好 |
+- [部署说明](DEPLOY.md) — 启动脚本、配置、Docker 与运维。
+- 架构、安全模型、证据阶梯与运行时保证已总结在本 README 中。
+- 内部评测复盘与工作笔记不随公开仓库分发。
 
 ---
 

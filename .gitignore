@@ -1,4 +1,4 @@
-__pycache__/
+﻿__pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
@@ -13,3 +13,6 @@ data/
 web/node_modules/
 web/dist/
 web/*.tsbuildinfo
+docs/
+PITFALLS.md
+

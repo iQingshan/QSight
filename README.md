@@ -411,7 +411,6 @@ qsight/
 ├── skills/                 # domain skill cards
 ├── prompts/                # editable prompt templates
 ├── web/                    # Next.js source + static out/
-├── docs/                   # architecture notes and retrospectives
 ├── dist/                   # signed beta release archives
 ├── start_windows.bat
 ├── start_linux.sh
@@ -425,15 +424,9 @@ qsight/
 
 ## Documentation
 
-| Document | Focus |
-|---|---|
-| [Deployment](DEPLOY.md) | scripts, configuration, Docker, operations |
-| [Architecture convergence](docs/345-适配QSight架构的收敛方案.md) | single director, state, role and tool convergence |
-| [Capability deep dive](docs/348-五个架构与能力问题深度分析.md) | DSH, Cairn/ARTEX, prompts, tools, capability gaps |
-| [Long-horizon runtime](docs/358-长程任务闭环架构启示.md) | inspectTask, persistent TaskState, independent verification |
-| [Evidence & information model](docs/357-对Cairn与ARTEX分析文章的评估.md) | observed vs inferred, applicability, events, gap intents |
-| [Evaluation retrospective](docs/350-63题评测终局深度分析.md) | what failed, what changed, what was learned |
-| [Root-cause review](docs/344-项目根本问题复盘与止损方案.md) | why more modules did not equal better outcomes |
+- [Deployment guide](DEPLOY.md) — launch scripts, configuration, Docker and operations.
+- Architecture, security model, evidence ladder and runtime guarantees are summarized in this README.
+- Internal evaluation retrospectives and working notes are intentionally kept outside the public repository.
 
 ---
 
