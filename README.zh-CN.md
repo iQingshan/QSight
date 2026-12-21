@@ -21,21 +21,21 @@
 
 <br/>
 
-**Autonomous security assessment, built as a recoverable state machine.**
+**面向真实目标、以证据为核心的自主安全评估运行时。**
 
-[Quick Start](#quick-start) · [Architecture](#architecture) · [Capabilities](#capabilities) · [Security](#security-by-construction) · [Deploy](#deployment)
+[快速开始](#快速开始) · [架构](#架构) · [能力地图](#能力地图) · [安全模型](#安全模型) · [部署](#部署)
 
 </div>
 
 ---
 
-## The premise
+## 核心命题
 
-Most autonomous security agents are a model wrapped around a tool loop.
+大多数自主安全 Agent，本质上只是“模型套了一层工具循环”。
 
-**QSight is a runtime for turning incomplete security reasoning into verifiable outcomes.**
+**QSight 要做的，是把不完整的安全推理，持续推进为可验证的结果。**
 
-It treats an assessment as a long-running, partially observable system: goals survive context loss, hypotheses compete for attention, evidence expires, tools fail, targets restart, and every conclusion must be defensible.
+它把一次安全评估建模为一个长程、部分可观测的系统：目标要在上下文丢失后继续存在，假设要竞争注意力，证据会过期，工具会失败，目标会重启，而每一个结论都必须可辩护。
 
 ```text
 Goal  →  State  →  Gap  →  Intent  →  Evidence  →  Proof  →  Impact  →  Report
@@ -47,15 +47,15 @@ Goal  →  State  →  Gap  →  Intent  →  Evidence  →  Proof  →  Impact 
 
 ---
 
-## Why QSight
+## 为什么是 QSight
 
 <table>
 <tr>
 <td width="33%" valign="top">
 
-### Evidence, not assertion
+### 证据，而不是断言
 
-Every finding carries provenance. Execution, inference and proof are distinct states:
+每一条 finding 都携带来源。执行、推断、验证是不同的状态：
 
 ```text
 observed   ≠ inferred
@@ -64,14 +64,14 @@ verified   ≠ impact-proven
 candidate  ≠ confirmed
 ```
 
-Proof is replayed and rechecked, never self-declared by the executor.
+证据会被重放与复核，而不是由执行者自己宣布完成。
 
 </td>
 <td width="33%" valign="top">
 
-### A state machine, not a chat log
+### 状态机，而不是聊天日志
 
-The task is externalized into one canonical state:
+任务被外部化为一个唯一状态：
 
 ```text
 goal · acceptance · plan · attempts
@@ -79,14 +79,14 @@ feedback · replan count · anomalies
 deadline · report state
 ```
 
-Context is a per-step slice. The database is the source of truth. Any process can resume.
+上下文只是每一步的切片；数据库才是事实源。任何进程都可以恢复。
 
 </td>
 <td width="33%" valign="top">
 
-### Autonomy with a boundary
+### 自主，但有边界
 
-Long-running autonomy needs guarantees:
+长程自主需要的是系统保证：
 
 ```text
 scope fail-closed
@@ -97,7 +97,7 @@ single-flight inspect
 explicit terminal reasons
 ```
 
-Not more prompts.
+不是更多提示词。
 
 </td>
 </tr>
@@ -105,16 +105,16 @@ Not more prompts.
 
 ---
 
-## Architecture
+## 架构
 
 ```mermaid
 flowchart LR
-    subgraph EDGE["Operator surface"]
-        UI["Next.js 14 static UI"]
+    subgraph EDGE["操作面"]
+        UI["Next.js 14 静态 UI"]
         API["FastAPI · REST · SSE · MCP"]
     end
 
-    subgraph RUNTIME["Autonomous runtime"]
+    subgraph RUNTIME["自主运行时"]
         MGR["Manager · TaskRunner · LeaseGuard"]
         DIR["TaskDirector"]
         H["Hypothesis Engine"]
@@ -124,14 +124,14 @@ flowchart LR
         VOL["World State · Asset Graph"]
     end
 
-    subgraph EXEC["Execution"]
+    subgraph EXEC["执行层"]
         RR["Role Router"]
         WK["Worker · LangGraph"]
         TA["Tool Adapters"]
         SB["Sandbox · Scope · Egress"]
     end
 
-    subgraph OUTCOME["Verifiable outcome"]
+    subgraph OUTCOME["可验证产出"]
         COL["Collector"]
         REP["Report · Web KPI · Gaps"]
     end
@@ -145,9 +145,9 @@ flowchart LR
     MGR --> REP
 ```
 
-**One director. One active mainline. One typed NextAction.**
+**一个 Director，一条 active mainline，一个 typed NextAction。**
 
-The planner does not receive a pile of competing suggestions. Each tick produces a single contract:
+Planner 不再面对一堆互相竞争的建议。每一轮只产生一份契约：
 
 ```json
 {
@@ -163,68 +163,68 @@ The planner does not receive a pile of competing suggestions. Each tick produces
 }
 ```
 
-### Five synchronized layers
+### 五层同步状态
 
-| Layer | Question it answers | Implementation |
+| 层 | 回答的问题 | 实现 |
 |---|---|---|
-| **World** | What is true about the target right now? | `world_state`, `world_reasoner`, `shared_asset_graph` |
-| **Hypotheses** | What do we believe, how strongly, and why? | `hypothesis_engine`, evidence applicability |
-| **Mainline** | What is the single best path to the objective? | `exploit_builder`, `solver_controller` |
-| **Evidence** | What have we actually proven? | oracle lab, proof objects, verification gates |
-| **Outcome** | What can we deliver and what remains unknown? | `engagement_ledger`, reports, Web KPI |
+| **世界** | 目标当前真正是什么状态？ | `world_state`、`world_reasoner`、`shared_asset_graph` |
+| **假设** | 我们相信什么，有多强，依据是什么？ | `hypothesis_engine`、证据适用性 |
+| **主线** | 通往目标的唯一最优路径是什么？ | `exploit_builder`、`solver_controller` |
+| **证据** | 我们到底证明了什么？ | Oracle Lab、Proof Object、验证门禁 |
+| **产出** | 可以交付什么，还剩哪些未知？ | `engagement_ledger`、报告、Web KPI |
 
 ---
 
-## The evidence ladder
+## 证据阶梯
 
-QSight is designed around the distance between an observation and a defensible result.
+QSight 围绕“观测”到“可辩护结果”之间的距离设计。
 
-| Stage | Meaning | Upgrade criterion |
+| 阶段 | 含义 | 升级依据 |
 |---|---|---|
-| `observed` | A tool returned something | recorded with source, time, target, context |
-| `candidate` | Worth testing | reachable, hypothesis-linked, not a duplicate |
-| `verified` | Reproduced by an independent check | deterministic oracle / replay / proof object |
-| `impact-proven` | Real security consequence | protected data, privilege, control or state change |
-| `outcome` | Accepted platform/engagement result | accepted flag or independently accepted deliverable |
+| `observed` | 工具返回了某个结果 | 带来源、时间、目标、上下文记录 |
+| `candidate` | 值得验证 | 可达、绑定假设、不与已有重复 |
+| `verified` | 被独立检查复现 | 确定性 oracle / replay / proof object |
+| `impact-proven` | 产生真实安全后果 | 受保护数据、权限、控制或状态变化 |
+| `outcome` | 被平台/评估接受的结果 | accepted flag 或独立验收的交付物 |
 
-When proof prevents an upgrade, QSight does **not** inflate the result. It records a gap.
+当证明不足以升级时，QSight **不会**夸大结果，而是记录缺口。
 
 ---
 
-## Capabilities
+## 能力地图
 
 <table>
 <tr>
-<th align="left">Domain</th>
-<th align="left">What QSight does</th>
+<th align="left">领域</th>
+<th align="left">QSight 能做什么</th>
 </tr>
 <tr>
-<td><b>Web & API</b></td>
-<td>Authentication and session lifecycles · IDOR / BOLA / tenancy · SQLi & NoSQLi · command injection · SSTI · upload/LFI · SSRF/OAST · race and business state · GraphQL/WebSocket · browser capture → replay</td>
+<td><b>Web 与 API</b></td>
+<td>认证与会话生命周期 · IDOR / BOLA / 租户隔离 · SQLi / NoSQLi · 命令注入 · SSTI · 文件上传/LFI · SSRF/OAST · 竞态与业务状态 · GraphQL/WebSocket · 浏览器 capture → replay</td>
 </tr>
 <tr>
-<td><b>Source audit</b></td>
-<td>Function/call graph · interprocedural taint and dataflow · handler → sink → condition → sanitizer mapping · auth / tenant / owner checks · source_map artifacts and planner write-back</td>
+<td><b>源码审计</b></td>
+<td>函数/调用图 · 跨函数污点与数据流 · handler → sink → condition → sanitizer 映射 · 认证/租户/owner 检查 · source_map artifact 与 planner 回写</td>
 </tr>
 <tr>
-<td><b>AI applications</b></td>
-<td>Prompt injection · system-prompt leakage · RAG and tenant isolation · tool-calling / SSRF · unauthenticated model APIs · agent workflows · AI-web surface playbooks</td>
+<td><b>AI 应用</b></td>
+<td>Prompt Injection · 系统提示泄露 · RAG 与租户隔离 · tool-calling / SSRF · 未认证模型 API · Agent 工作流 · AI Web 攻击面 playbook</td>
 </tr>
 <tr>
-<td><b>Cloud & infrastructure</b></td>
-<td>Object storage / S3 · cloud credentials and metadata · service enumeration · network and protocol probing · Windows/Linux host workflows</td>
+<td><b>云与基础设施</b></td>
+<td>对象存储 / S3 · 云凭据与元数据 · 服务枚举 · 网络与协议探测 · Windows/Linux 主机工作流</td>
 </tr>
 <tr>
-<td><b>Firmware & protocols</b></td>
-<td>ELF / PE / firmware identification · string and symbol triage · binwalk/Ghidra/radare orchestration · raw TCP line-protocol bisection · crash / restart oracle</td>
+<td><b>固件与协议</b></td>
+<td>ELF / PE / 固件识别 · 字符串与符号分析 · binwalk/Ghidra/radare 编排 · 原始 TCP 行协议二分 · 崩溃/重启 oracle</td>
 </tr>
 <tr>
-<td><b>Runtime</b></td>
-<td>Hypothesis EV · mainline gating · oracle stability · time-bank scheduling · triage → deep → second pass · recovery / reconciliation · proof-first reporting</td>
+<td><b>运行时</b></td>
+<td>假设 EV · 主线门禁 · oracle 稳定性 · 时间银行调度 · triage → deep → second pass · 恢复与对账 · proof-first 报告</td>
 </tr>
 </table>
 
-### Tool routing is signal-driven
+### 工具路由由信号驱动
 
 ```mermaid
 flowchart LR
@@ -240,44 +240,44 @@ flowchart LR
     B & BE & TP & GW & RX & AI & FW & TCP -->|structured observation| O["Collector"]
 ```
 
-A preferred tool that is not bound degrades to a fallback; it is never hallucinated. Worker execution flows through adapters, not ad-hoc shell.
+首选的工具没有被绑定时会降级到 fallback，而不会被模型“想象”出来。Worker 通过 adapter 执行，而不是临时拼 shell。
 
 ---
 
-## Runtime guarantees
+## 运行时保证
 
 <table>
 <tr>
-<th align="left">Concern</th>
-<th align="left">Guarantee</th>
+<th align="left">关注点</th>
+<th align="left">保证</th>
 </tr>
 <tr>
 <td><b>Single writer / single flight</b></td>
-<td>TaskState has an owner lease and one logical transition per inspect. Timers, callbacks, keeper and API triggers all converge on the same transition path.</td>
+<td>TaskState 有 owner lease，每次 inspect 只做一个逻辑转移。定时器、回调、keeper 和 API 触发都收敛到同一条转移路径。</td>
 </tr>
 <tr>
-<td><b>Recoverability</b></td>
-<td>Task state, plan, progress, counters, report state and dispatch keys survive restarts. Lease recovery adopts live tasks; terminal tasks are never silently restarted.</td>
+<td><b>可恢复</b></td>
+<td>TaskState、计划、进度、计数、报告状态和 dispatch key 都能跨重启保留。lease 恢复会接管活任务，终态任务不会被静默重启。</td>
 </tr>
 <tr>
-<td><b>Replanning</b></td>
-<td>Successful steps are preserved. Replan is append-only. Retry feedback is carried into the next dispatch.</td>
+<td><b>重规划</b></td>
+<td>已成功步骤保留；replan 只追加；retry feedback 会随下一次 dispatch 传递。</td>
 </tr>
 <tr>
-<td><b>Budgeting</b></td>
-<td>Separate caps for steps, step attempts, consecutive replans, consecutive anomalies and task time. “Unlimited” is explicit, never an implicit missing check.</td>
+<td><b>预算</b></td>
+<td>步骤、单步尝试、连续重规划、连续异常、任务时长都有独立上限。“unlimited”是显式模式，不是漏掉了检查。</td>
 </tr>
 <tr>
-<td><b>Terminal semantics</b></td>
-<td>`yield`, `no-signal`, `infra failed`, `budget exhausted`, `capability gap` and `solved` are distinct outcomes.</td>
+<td><b>终态语义</b></td>
+<td><code>yield</code>、<code>no-signal</code>、<code>infra failed</code>、<code>budget exhausted</code>、<code>capability gap</code>、<code>solved</code> 是不同结果。</td>
 </tr>
 <tr>
-<td><b>Idempotency</b></td>
-<td>Dispatch keys bind task + step + attempt + intent hash. Concurrent claims collapse to one action.</td>
+<td><b>幂等</b></td>
+<td>dispatch key 绑定 task + step + attempt + intent hash；并发 claim 只产生一个动作。</td>
 </tr>
 </table>
 
-### Orchestration loop
+### 编排循环
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
@@ -288,29 +288,29 @@ A preferred tool that is not bound degrades to a fallback; it is never hallucina
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-A paused task is not a failed task. A yielded task is not a lost task. A failed tool is not an unavailable target. QSight persists *why*.
+暂停的任务不是失败；让位的任务不是丢失；工具失败不等于目标不可用。QSight 会持久化*为什么*。
 
 ---
 
-## Security by construction
+## 安全模型
 
-| Control | Design |
+| 控制 | 设计 |
 |---|---|
-| **Scope** | Empty scope fails closed. Private ranges and cloud metadata are denied unless explicitly authorized. |
-| **Egress** | HTTP scope is checked per hop and per redirect. Bash egress is gated through the task policy. |
-| **Approval** | High-impact actions and protected egress require explicit approval or operator takeover. |
-| **Sandbox** | Docker and local backends. Docker enforces read-only root, capability drop, PID/memory/CPU limits and a single writable workspace. |
-| **Secrets** | Credentials are referenced and redacted; `.env` is excluded from distributions; model keys never enter the sandbox environment. |
-| **Audit** | Activity, tool runs, approvals, evidence events and policy decisions are persisted and queryable. |
-| **Reporting** | Findings, proof, gaps and infrastructure failures are separate; reports can fall back to a deterministic template. |
+| **范围** | 空范围 fail-closed；私网和云 metadata 默认拒绝，除非明确授权。 |
+| **出网** | HTTP 按跳、按重定向检查 scope；Bash 出网经过任务策略门禁。 |
+| **审批** | 高影响动作与受保护出网需要显式审批或人工接管。 |
+| **沙箱** | Docker 与 local 后端；Docker 只读根、能力降权、PID/内存/CPU 限制、唯一可写工作区。 |
+| **密钥** | 凭据以引用和脱敏方式传递；`.env` 不进发行包；模型密钥不进入沙箱环境。 |
+| **审计** | activity、tool runs、approvals、证据事件与策略决策全部持久化可查。 |
+| **报告** | findings、proof、gaps、infra 失败分开；报告失败可退化到确定性模板。 |
 
-> QSight is designed for authorized testing. It is not an out-of-scope or unattended offensive tool.
+> QSight 面向授权测试，不是越权或无人值守的攻击工具。
 
 ---
 
-## Quick Start
+## 快速开始
 
-### One command
+### 一条命令
 
 **Windows**
 
@@ -324,13 +324,13 @@ start_windows.bat
 bash start_linux.sh
 ```
 
-The launcher creates `.venv`, installs the package, copies `.env.example` to `.env` when missing, and starts on:
+启动脚本会创建 `.venv`、安装依赖、在缺失时从 `.env.example` 复制 `.env`，然后启动：
 
 ```text
 http://127.0.0.1:8787
 ```
 
-Expose on a lab interface when intended:
+需要实验网访问时：
 
 ```bat
 set QS_HOST_BIND=0.0.0.0
@@ -341,14 +341,14 @@ start_windows.bat
 QS_HOST_BIND=0.0.0.0 bash start_linux.sh
 ```
 
-Verify:
+验证：
 
 ```bash
 curl http://127.0.0.1:8787/api/health
 # {"ok":true}
 ```
 
-### Model configuration
+### 模型配置
 
 ```env
 QS_LLM_PROVIDER=openai-compatible
@@ -356,7 +356,7 @@ QS_LLM_BASE_URL=https://your-gateway.example/v1
 QS_LLM_API_KEY=...
 QS_LLM_MODEL=...
 
-# Optional role-tier routing
+# 可选：按角色分层
 QS_STRONG_MODEL=...
 QS_WEAK_MODEL=...
 
@@ -364,13 +364,13 @@ QS_ADMIN_PASSWORD=...
 QS_JWT_SECRET=...
 ```
 
-No model? Use the built-in `mock` provider for an offline walkthrough.
+暂时没有模型时，可以使用内置 `mock` provider 做离线演示。
 
-### Frontend
+### 前端
 
-The production static build is bundled in `web/out/`; **Node.js is not required for deployment**.
+生产静态构建已内置于 `web/out/`，**部署不需要 Node.js**。
 
-Rebuild only when changing UI:
+只有修改 UI 时才需要：
 
 ```bash
 cd web
@@ -380,39 +380,39 @@ npm run build
 
 ---
 
-## Deployment
+## 部署
 
-| Mode | Command | Notes |
+| 方式 | 命令 | 说明 |
 |---|---|---|
-| Windows | `start_windows.bat` | `.venv` bootstrap + local data directory |
-| Linux | `bash start_linux.sh` | `.venv` bootstrap; use a reverse proxy for TLS/auth |
-| Docker | `docker compose up -d --build` | mounts `./data:/data`; configure `.env` |
-| Systemd / process manager | run `.venv/bin/python -m qsight` | default bind is loopback; expose only behind a proxy |
+| Windows | `start_windows.bat` | `.venv` 初始化 + 本地数据目录 |
+| Linux | `bash start_linux.sh` | `.venv` 初始化；对外使用反向代理做 TLS/认证 |
+| Docker | `docker compose up -d --build` | 挂载 `./data:/data`；通过 `.env` 配置 |
+| systemd / 进程管理 | `.venv/bin/python -m qsight` | 默认仅监听 loopback；只通过代理暴露 |
 
-The release intentionally excludes `.env`, tests, backups, temporary artifacts and `node_modules`.
+发行包有意排除了 `.env`、测试、备份、临时产物与 `node_modules`。
 
-More detail: [DEPLOY.md](DEPLOY.md).
+更多说明：[DEPLOY.md](DEPLOY.md)。
 
 ---
 
-## Repository map
+## 目录结构
 
 ```text
 qsight/
-├── qsight/                 # Python runtime
-│   ├── api/                # FastAPI surface
-│   ├── core/               # director, state, evidence, oracle, adapters
-│   ├── graphs/             # LangGraph task graph and workers
-│   ├── engine/             # lifecycle, leases, recovery
-│   ├── bench/              # evaluation runtime and reconciliation
-│   ├── sandbox/            # controlled execution backends
-│   ├── security/           # guards, policy, redaction
-│   └── reports/            # report generation
-├── skills/                 # domain skill cards
-├── prompts/                # editable prompt templates
-├── web/                    # Next.js source + static out/
-├── docs/                   # architecture notes and retrospectives
-├── dist/                   # signed beta release archives
+├── qsight/                 # Python 运行时
+│   ├── api/                # FastAPI 接口
+│   ├── core/               # director、状态、证据、oracle、adapter
+│   ├── graphs/             # LangGraph 任务图与 worker
+│   ├── engine/             # 生命周期、lease、恢复
+│   ├── bench/              # 评测运行与对账
+│   ├── sandbox/            # 受控执行后端
+│   ├── security/           # 守卫、策略、脱敏
+│   └── reports/            # 报告生成
+├── skills/                 # 领域 skill cards
+├── prompts/                # 可编辑提示模板
+├── web/                    # Next.js 源码 + 静态 out/
+├── docs/                   # 架构、评测、复盘
+├── dist/                   # Beta 发行包
 ├── start_windows.bat
 ├── start_linux.sh
 ├── DEPLOY.md
@@ -423,36 +423,36 @@ qsight/
 
 ---
 
-## Documentation
+## 文档
 
-| Document | Focus |
+| 文档 | 重点 |
 |---|---|
-| [Deployment](DEPLOY.md) | scripts, configuration, Docker, operations |
-| [Architecture convergence](docs/345-适配QSight架构的收敛方案.md) | single director, state, role and tool convergence |
-| [Capability deep dive](docs/348-五个架构与能力问题深度分析.md) | DSH, Cairn/ARTEX, prompts, tools, capability gaps |
-| [Long-horizon runtime](docs/358-长程任务闭环架构启示.md) | inspectTask, persistent TaskState, independent verification |
-| [Evidence & information model](docs/357-对Cairn与ARTEX分析文章的评估.md) | observed vs inferred, applicability, events, gap intents |
-| [Evaluation retrospective](docs/350-63题评测终局深度分析.md) | what failed, what changed, what was learned |
-| [Root-cause review](docs/344-项目根本问题复盘与止损方案.md) | why more modules did not equal better outcomes |
+| [部署说明](DEPLOY.md) | 启动脚本、配置、Docker、运维 |
+| [架构收敛方案](docs/345-适配QSight架构的收敛方案.md) | 单一 director、状态、角色与工具收口 |
+| [能力深度分析](docs/348-五个架构与能力问题深度分析.md) | DSH、Cairn/ARTEX、提示词、工具、能力缺口 |
+| [长程任务运行时](docs/358-长程任务闭环架构启示.md) | inspectTask、持久化 TaskState、独立验收 |
+| [证据与信息模型](docs/357-对Cairn与ARTEX分析文章的评估.md) | observed vs inferred、适用性、事件、缺口 Intent |
+| [评测终局复盘](docs/350-63题评测终局深度分析.md) | 什么失败、改了什么、学到了什么 |
+| [根因复盘](docs/344-项目根本问题复盘与止损方案.md) | 为什么模块多不等于结果好 |
 
 ---
 
-## Status
+## 状态
 
-**0.4.0-beta.1** — architecture and core runtime are available; this is still a beta.
+**0.4.0-beta.1** —— 架构与核心运行时已经可用，但仍是 Beta。
 
-- The long-horizon `TaskState` / `inspectTask` core and the independent step verifier are implemented; migration of every legacy watcher to the single inspect path is in progress.
-- Capability quality depends on the model gateway, target environment, scope configuration, sandbox backend and installed optional adapters.
-- OAST/SSRF callbacks require a reachable callback endpoint.
-- Local sandbox is for development; production use should enable Docker/VM isolation and authenticated reverse proxy.
+- 长程 `TaskState` / `inspectTask` 核心与独立 step verifier 已实现；旧 watcher 向统一 inspect 路径的迁移仍在进行；
+- 能力效果依赖模型网关、目标环境、scope 配置、沙箱后端与可选 adapter 安装情况；
+- OAST/SSRF 回调需要可达的 callback 地址；
+- local 沙箱适合开发；生产应启用 Docker/VM 隔离与带认证的反向代理。
 
-Roadmap and known boundaries are tracked in the docs and release notes.
+Roadmap 与已知边界在文档与发行说明中持续更新。
 
 ---
 
 <div align="center">
 
-**QSight** — make autonomy accountable.
+**QSight** —— 让自主性可被验证。
 
 `Observe → Orient → Decide → Act → Verify → Report`
 
