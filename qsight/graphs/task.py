@@ -5070,6 +5070,29 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             if await _verify_goals_by_evidence(ov):
                 ov = await store.overview(task_id)
         goals_done = bool(ov.goals) and all(g.state == "proven" for g in ov.goals)
+        # Do not declare goals_proven while a verified medium/high auth/bypass
+        # finding still stops at reachability.  Create the persistent
+        # impact-upgrade follow-up BEFORE computing the final gate, so the new
+        # open goal blocks premature completion and drives data/impact proof.
+        if goals_done:
+            try:
+                from qsight.core import high_value_followup as _hvf_final
+
+                _impact_made = await _hvf_final.ensure_followup_goals(store, task_id)
+                if _impact_made:
+                    ov = await store.overview(task_id)
+                    goals_done = bool(ov.goals) and all(
+                        g.state == "proven" for g in ov.goals)
+                    await store.add_activity(
+                        task_id, 0, 0, "system", "影响升级跟进已创建",
+                        f"verified finding 尚未证明业务影响 → 新建 {_impact_made} 条"
+                        " impact-upgrade 跟进；暂不标记 goals_proven，继续验证数据/影响。",
+                        kind="system")
+            except Exception as exc:                          # noqa: BLE001
+                with contextlib.suppress(Exception):
+                    await store.add_activity(
+                        task_id, 0, 0, "system", "影响升级跟进创建失败",
+                        f"{type(exc).__name__}: {exc}", kind="system")
         # docs/327：终态也必须重跑评估完成门禁（collect / 历史 checkpoint / judge
         # 都可能是 goals proven 的来源）。门禁不过 → 一律 goals_unmet，不能
         # 因为 state.goals_done 残留就给 goals_proven。

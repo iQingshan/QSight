@@ -35,7 +35,8 @@ from urllib.parse import urlsplit
 KIND_CREDENTIAL = "credential_impact"
 KIND_ENUM = "user_enumeration"
 KIND_KEY = "key_leakage"
-KINDS = (KIND_CREDENTIAL, KIND_ENUM, KIND_KEY)
+KIND_IMPACT = "impact_upgrade"
+KINDS = (KIND_CREDENTIAL, KIND_ENUM, KIND_KEY, KIND_IMPACT)
 
 #: concrete business surfaces the docs/327 P1 chain expects to try.
 _BUSINESS_FAMILIES: tuple[tuple[str, str], ...] = (
@@ -76,6 +77,16 @@ _AUTH_CONTEXT_RE = re.compile(
     re.I,
 )
 
+#: verified medium (or higher) findings that stop at "auth bypass / anonymous
+#: read / hardcoded client credential" must get an impact-upgrade follow-up.
+_IMPACT_UPGRADE_RE = re.compile(
+    r"鉴权|认证绕过|绕过.*(?:鉴权|认证|校验)|未授权|匿名(?:可|访问|调用)|"
+    r"硬编码|localStorage|sessionStorage|MACid|macid|token|越权|IDOR|"
+    r"访问控制|auth(?:entication|orization)?\s*bypass|anonymous|hardcoded|"
+    r"接口匿名|业务接口.*匿名",
+    re.I,
+)
+
 _KEY_RE = re.compile(
     r"API[\s_-]?key|access[\s_-]?key|secret[\s_-]?key|secretKey|appkey|app[\s_-]?key|"
     r"securityJsCode|AIza[0-9A-Za-z_-]{15,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|"
@@ -108,6 +119,12 @@ def followup_reason(finding: dict[str, Any]) -> str:
             and _severity(finding) in ("high", "critical")
             and _AUTH_CONTEXT_RE.search(text)):
         return "verified_high"
+    if (str(finding.get("verify_state") or "").strip().lower() == "verified"
+            and _severity(finding) in ("medium", "high", "critical")
+            and str(finding.get("impact_state") or "").strip().lower()
+            not in ("impact-proven", "proven", "confirmed")
+            and _IMPACT_UPGRADE_RE.search(text)):
+        return "verified_impact_upgrade"
     return ""
 
 
@@ -122,6 +139,8 @@ def classify_finding(finding: Any) -> str:
         return KIND_CREDENTIAL
     if reason == "key_leakage":
         return KIND_KEY
+    if reason == "verified_impact_upgrade":
+        return KIND_IMPACT
     return ""
 
 
@@ -813,7 +832,67 @@ async def build_followup(store: Any, task_id: str, finding: dict[str, Any], *,
         return _build_enumeration(finding)
     if kind == KIND_KEY:
         return await _build_key(store, task_id, finding, settings=settings)
+    if kind == KIND_IMPACT:
+        return _build_impact_upgrade(finding)
     return await _build_credential(store, task_id, finding, settings=settings)
+
+
+def _build_impact_upgrade(finding: dict[str, Any]) -> dict[str, Any]:
+    """Verified auth/bypass finding -> prove real business impact, not just reachability."""
+    fid = int(finding.get("id") or 0)
+    text = _text(finding)
+    urls: list[str] = []
+    for m in re.finditer(r"https?://[^\s\"'<>，。；;）)]+", text):
+        u = m.group(0).rstrip(".,;)]}")
+        if u not in urls:
+            urls.append(u)
+        if len(urls) >= 6:
+            break
+    paths = []
+    for m in re.finditer(r"(?:^|\s)(/[A-Za-z0-9_./-]{3,120})", text):
+        p = m.group(1).rstrip(".,;:)]}")
+        if p not in paths and not p.lower().startswith(("/static", "/assets", "/js")):
+            paths.append(p)
+        if len(paths) >= 6:
+            break
+    endpoints = list(dict.fromkeys(urls + paths))[:8]
+    title = f"影响升级：finding #{fid} {str(finding.get('title') or '')[:120]}"
+    objective = (
+        f"不要停在 medium/可达性。复用 finding #{fid} 的已确认原语（MACid/token/匿名接口/硬编码凭据），"
+        "证明真实业务后果：读取他人或其他对象的敏感数据、越过身份边界、或可复现的业务状态变化；"
+        "把请求+响应差异写回 finding 的 impact_state=impact-proven，或明确记录 gap。")
+    script = [
+        {"do": ("读取 finding 证据，提取已确认原语（MACid/token/localStorage 值/匿名接口路径/参数）"
+                "和参照请求；记录当前身份基线（匿名 vs 已认证/不同用户）。"),
+         "expect": "明确可复用的原语、目标端点与差异对照基线", "kind": "observe"},
+        {"do": ("复用同一原语访问业务对象：切换用户/订单/合同/档案/账单元数据或查询参数，"
+                "对比匿名/低权/目标身份的响应；只读优先，不批量修改。"),
+         "expect": "返回不同身份的敏感数据、他人对象或权限提升的信号", "kind": "exploit"},
+        {"do": ("用最小可复现请求/对照验证真实影响（读取他人数据/PII/业务记录，或单对象 canary 状态变化）；"
+                "把原始请求、响应差异和证据引用写回 finding，经 verify_finding/report_finding 升级 impact。"),
+         "expect": "impact_state=impact-proven 或明确 gap（缺会话/对象/权限/范围）", "kind": "result"},
+    ]
+    # Same root cause reported twice with slightly different titles/evidence
+    # (e.g. original + independent recheck) must share one follow-up goal.
+    _canon = re.sub(r"[（(][^）)]*[）)]", "", str(finding.get("title") or ""))
+    _canon = re.sub(r"\s+", "", _canon.lower())[:180]
+    _key = "impact_upgrade:" + hashlib.sha1(_canon.encode("utf-8")).hexdigest()[:16]
+    return {
+        "kind": KIND_IMPACT,
+        "title": title[:300],
+        "objective": objective[:600],
+        "workflow": "identity_authz",
+        "owner": "chain_owner",
+        "priority": 88,
+        "reason": "verified_impact_upgrade",
+        "label": "影响升级",
+        "dedupe_key": _key,
+        "summary": f"影响升级 finding #{fid}：从可达/绕过到真实数据或业务影响",
+        "script": script,
+        "done_when": "finding impact_state=impact-proven（有请求+响应差异证据）或明确 gap",
+        "endpoints": endpoints,
+        "scope_ok": True,
+    }
 
 
 async def ensure_followup_goals(store: Any, task_id: str) -> int:
@@ -831,7 +910,7 @@ async def ensure_followup_goals(store: Any, task_id: str) -> int:
         rows = await store._fetchall(
             "SELECT id, title, severity, verify_state, impact_state, evidence, repro,"
             " verify_note, status, proof_level, evidence_quotes FROM findings"
-            " WHERE task_id=? AND COALESCE(status,'open')<>'closed'"
+            " WHERE task_id=? AND COALESCE(status,'open') NOT IN ('closed','merged')"
             " ORDER BY CASE lower(trim(severity)) WHEN 'critical' THEN 0 WHEN 'high' THEN 1"
             " WHEN 'medium' THEN 2 ELSE 3 END, id DESC LIMIT 80", (task_id,))
     if not rows:
