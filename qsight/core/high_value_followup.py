@@ -874,7 +874,8 @@ def _build_impact_upgrade(finding: dict[str, Any]) -> dict[str, Any]:
     ]
     # Same root cause reported twice with slightly different titles/evidence
     # (e.g. original + independent recheck) must share one follow-up goal.
-    _canon = re.sub(r"[（(][^）)]*[）)]", "", str(finding.get("title") or ""))
+    _canon = re.split(r"[，,]", str(finding.get("title") or ""), maxsplit=1)[0]
+    _canon = re.sub(r"[（(][^）)]*[）)]", "", _canon)
     _canon = re.sub(r"\s+", "", _canon.lower())[:180]
     _key = "impact_upgrade:" + hashlib.sha1(_canon.encode("utf-8")).hexdigest()[:16]
     return {
