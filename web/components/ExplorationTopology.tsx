@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 /**
  * 轻量探索拓扑（docs/264/265）：不引第三方图库，纯 SVG。
@@ -34,7 +34,7 @@ function truncate(s: any, n = 18): string {
   return v.length > n ? v.slice(0, n - 1) + "…" : v;
 }
 
-export default function ExplorationTopology({ nodes, edges, height = 500 }: {
+function ExplorationTopology({ nodes, edges, height = 500 }: {
   nodes?: any[]; edges?: any[]; height?: number;
 }) {
   const [zoom, setZoom] = useState(1);
@@ -221,3 +221,8 @@ export default function ExplorationTopology({ nodes, edges, height = 500 }: {
     </div>
   );
 }
+
+// The parent (ForceGraph) refreshes projection/timeline/goals every ~10s and
+// re-renders; nodes/edges only change when TaskDetail swaps the bounded graph.
+// memo keeps the whole SVG subtree from re-rendering on those unrelated ticks.
+export default memo(ExplorationTopology);

@@ -4444,6 +4444,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                     f"本轮 0 条可派发意图（{_why_zero}）→ 进入恢复/重规划，不写终态；"
                     f"重试计数 {_replan_streak}/{_replan_limit}", kind="system")
             _rec: dict[str, Any] = {}
+            _rr = None
             with contextlib.suppress(Exception):
                 from qsight.core import replan_recovery as _rr
 
@@ -4465,21 +4466,48 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                         + "、".join(f"#{i.get('id')}" for i in plan_items[:6]),
                         kind="system")
             else:
-                _replan_streak = max(1, _replan_streak + 1)
                 _possible = bool(_rec.get("recovery_possible")) or bool(_why_zero)
-                if _possible and _replan_streak < _replan_limit:
-                    note = (note + f"；needs_replan（第 {_replan_streak}/{_replan_limit} 次"
-                            "重试规划）").strip("；")
-                    with contextlib.suppress(Exception):
-                        await store.add_activity(
-                            task_id, 0, 0, "system", "needs_replan 重试规划",
-                            f"恢复动作={_rec.get('action') or 'noop'}；仍无可用意图，"
-                            f"回 plan 重试（{_replan_streak}/{_replan_limit}），不写终态",
-                            kind="system")
+                if _rr is not None:
+                    # 统一决策：结构性恢复（耗尽主线换线/新建主线）会重置计数，
+                    # 不再靠累加 needs_replan 把主线耗尽推进 unrecoverable。
+                    _dec = _rr.decide_after_zero_dispatch(
+                        _rec, replan_streak=_replan_streak,
+                        replan_limit=_replan_limit, recovered_items=0,
+                        possible=_possible)
+                else:
+                    _ns = max(1, _replan_streak + 1)
+                    _dec = {
+                        "action": ("retry" if (_possible and _ns < _replan_limit)
+                                   else "unrecoverable"),
+                        "replan_streak": _ns, "reset": False,
+                    }
+                _replan_streak = int(_dec.get("replan_streak") or 0)
+                _mainline_reset = bool(_dec.get("reset"))
+                if _dec.get("action") != "unrecoverable":
+                    if _mainline_reset:
+                        note = (note + "；主线已耗尽 → 自动换线并重置 needs_replan 计数，"
+                                "回 plan 继续（不计入 unrecoverable 重试）").strip("；")
+                        with contextlib.suppress(Exception):
+                            await store.add_activity(
+                                task_id, 0, 0, "system",
+                                "needs_replan：主线耗尽已自动换线",
+                                f"{_why_zero} → 恢复动作={_rec.get('action') or 'noop'}；"
+                                "已归档耗尽主线并重置 needs_replan 计数 → 回 plan 继续，"
+                                "不把主线耗尽计成恢复失败 / unrecoverable。", kind="system")
+                    else:
+                        note = (note + f"；needs_replan（第 {_replan_streak}/{_replan_limit} 次"
+                                "重试规划）").strip("；")
+                        with contextlib.suppress(Exception):
+                            await store.add_activity(
+                                task_id, 0, 0, "system", "needs_replan 重试规划",
+                                f"恢复动作={_rec.get('action') or 'noop'}；仍无可用意图，"
+                                f"回 plan 重试（{_replan_streak}/{_replan_limit}），不写终态",
+                                kind="system")
                     return {"plan": [], "done": False, "terminal": "",
                             "needs_replan": True, "replan_streak": _replan_streak,
                             "plan_note": note, "round": rnd, "intents": [],
-                            "recovery_action": str(_rec.get("action") or "")}
+                            "recovery_action": str(_rec.get("action") or ""),
+                            "mainline_reset": _mainline_reset}
                 # 恢复路径全部失败：显式 unrecoverable，而不是 goals_unmet/stopped。
                 note = (note + "；恢复尝试均未产生可派发动作 → unrecoverable").strip("；")
                 with contextlib.suppress(Exception):

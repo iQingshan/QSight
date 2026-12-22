@@ -29,6 +29,85 @@ def _sk_closed(task_id: str) -> str:
     return _sk.task_key("closed_dirs", task_id)
 
 
+#: Bounded task-graph defaults.  A long-running task can accumulate 500+ nodes and
+#: 900+ anchors (over 1 MB of JSON); the task page only ever draws a compact subset,
+#: so the default API response is clipped to recent + active-mainline nodes.
+GRAPH_DEFAULT_LIMIT = 160
+GRAPH_MAX_LIMIT = 2000
+GRAPH_DEFAULT_ANCHOR_LIMIT = 200
+GRAPH_MAX_ANCHOR_LIMIT = 5000
+#: Kinds always kept when present (few, and they carry the task's what/so-what).
+GRAPH_CORE_KINDS = frozenset({"goal", "finding", "digest", "chain"})
+#: "Active mainline": work that is still live (as opposed to done/cancelled/archived).
+GRAPH_ACTIVE_INTENT_STATES = frozenset(
+    {"open", "running", "paused", "blocked", "pending", "waiting", "queued"})
+GRAPH_ACTIVE_FACT_STATES = frozenset({"open", "confirmed"})
+GRAPH_ACTIVE_HYPOTHESIS_STATES = frozenset({"open", "confirmed"})
+GRAPH_INTENT_STATE_PRIORITY = {
+    "running": 0, "open": 1, "pending": 1, "waiting": 1, "queued": 1,
+    "paused": 2, "blocked": 3,
+}
+
+
+def _graph_chunks(items: list[int], size: int = 400) -> Iterable[list[int]]:
+    """Split ids so SQLite ``IN (...)`` never gets a giant parameter list."""
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def _select_graph_node_ids(meta: list[Any], limit: int) -> list[int]:
+    """Pick a bounded, UI-friendly node subset (ids returned in ``id DESC`` order).
+
+    ``meta`` must be rows ordered by ``id DESC``.  Priority within ``limit``:
+
+      1. core nodes (goal / finding / digest / chain), newest first, capped at ``max(8, limit//5)``;
+      2. the newest ``max(8, limit//4)`` nodes, so fresh activity is always visible;
+      3. active mainline — non-terminal intents (running/open before paused/blocked),
+         live facts (open/confirmed) and live hypotheses (open/confirmed), round-robin;
+      4. newest remaining nodes fill whatever budget is left.
+
+    The selection is deterministic and never includes nodes outside ``limit``.
+    """
+    rows = [(int(r["id"]), str(r["kind"] or ""), str(r["state"] or "")) for r in meta]
+    if limit <= 0 or not rows:
+        return []
+    if len(rows) <= limit:
+        return [i for i, _, _ in rows]
+    picked: set[int] = set()
+
+    def take(ids: Iterable[int]) -> None:
+        for nid in ids:
+            if len(picked) >= limit:
+                return
+            picked.add(int(nid))
+
+    # 1) the core "what are we doing / what did we find" nodes
+    core = [i for i, k, _ in rows if k in GRAPH_CORE_KINDS]
+    take(core[:max(8, limit // 5)])
+    # 2) newest slice: activity is visible even when nothing is in an active state
+    take([i for i, _, _ in rows if i not in picked][:max(8, limit // 4)])
+    # 3) active mainline: newest first inside each kind, live intents first
+    active_intents = sorted(
+        [(i, s) for i, k, s in rows if k == "intent" and s in GRAPH_ACTIVE_INTENT_STATES],
+        key=lambda t: (GRAPH_INTENT_STATE_PRIORITY.get(t[1], 9), -t[0]),
+    )
+    queues = [
+        [i for i, _ in active_intents],
+        [i for i, k, s in rows if k == "fact" and s in GRAPH_ACTIVE_FACT_STATES],
+        [i for i, k, s in rows if k == "hypothesis" and s in GRAPH_ACTIVE_HYPOTHESIS_STATES],
+    ]
+    while len(picked) < limit and any(queues):
+        for q in queues:
+            while q and q[0] in picked:
+                q.pop(0)
+            if not q or len(picked) >= limit:
+                continue
+            take([q.pop(0)])
+    # 4) fill with the newest remaining nodes
+    take([i for i, _, _ in rows if i not in picked])
+    return [i for i, _, _ in rows if i in picked]
+
+
 class GraphRepo(StoreBase):
     """graph 域方法。全部通过 StoreBase 的连接与写锁工作。"""
 
@@ -88,18 +167,86 @@ class GraphRepo(StoreBase):
             "INSERT OR IGNORE INTO exploration_edges(task_id,from_id,to_id,kind) VALUES(?,?,?,?)",
             (task_id, from_id, to_id, kind),
         )
-    async def graph(self, task_id: str) -> dict:
-        nodes = await self.list_nodes(task_id, limit=2000)
-        edges = await self._fetchall(
+    async def graph(self, task_id: str, *, limit: int | None = None, full: bool = False,
+                    anchor_limit: int | None = None, fields: str = "full") -> dict:
+        """Task exploration graph for the UI (bounded by default).
+
+        The task page only draws a compact subset, so the default response keeps
+        recent nodes + the active mainline (``_select_graph_node_ids``), only edges
+        whose endpoints are kept and anchors for kept nodes (capped at
+        ``GRAPH_DEFAULT_ANCHOR_LIMIT``).  The response always carries totals so the
+        UI can show "showing X/Y".
+
+        ``full=True`` (``?full=1``) restores the complete graph.  An explicit
+        ``limit >= total_nodes`` also returns every node and anchor.  ``limit``
+        caps kept nodes (default 160, max 2000) and ``anchor_limit`` always wins
+        over the default anchor cap.  ``fields="lite"`` drops the long ``detail``
+        /``payload`` columns from returned nodes (the topology only draws
+        summary/kind/state); it is what the task page requests.
+        """
+        meta = list(await self._fetchall(
+            "SELECT id, kind, state FROM exploration_nodes WHERE task_id=? ORDER BY id DESC",
+            (task_id,),
+        ))
+        total_nodes = len(meta)
+        all_edges = [dict(r) for r in await self._fetchall(
             "SELECT from_id,to_id,kind FROM exploration_edges WHERE task_id=? ORDER BY id", (task_id,)
-        )
-        anchors = await self._fetchall(
-            "SELECT node_id,asset_id FROM exploration_anchors WHERE task_id=?", (task_id,)
-        )
+        )]
+        all_anchors = [dict(r) for r in await self._fetchall(
+            "SELECT node_id,asset_id FROM exploration_anchors WHERE task_id=?"
+            " ORDER BY node_id, asset_id", (task_id,)
+        )]
+        total_anchors = len(all_anchors)
+
+        full_mode = bool(full)
+        effective_limit = total_nodes
+        if full_mode or (limit is not None and int(limit) >= total_nodes):
+            # ?full=1 or an explicit limit big enough to cover the task → complete view
+            full_mode = True
+            selected_ids = [int(r["id"]) for r in meta]
+            default_anchor_cap = total_anchors
+        else:
+            node_limit = (GRAPH_DEFAULT_LIMIT if limit is None or int(limit) <= 0
+                          else min(GRAPH_MAX_LIMIT, int(limit)))
+            selected_ids = _select_graph_node_ids(meta, node_limit)
+            effective_limit = min(node_limit, total_nodes)
+            default_anchor_cap = GRAPH_DEFAULT_ANCHOR_LIMIT
+        anchor_cap = (default_anchor_cap if anchor_limit is None
+                      else max(0, min(GRAPH_MAX_ANCHOR_LIMIT, int(anchor_limit))))
+        selected_set = set(selected_ids)
+
+        # Only the kept nodes are loaded in full (meta above is lightweight).
+        nodes: list[dict] = []
+        for chunk in _graph_chunks(selected_ids):
+            marks = ",".join("?" for _ in chunk)
+            rows = await self._fetchall(
+                f"SELECT * FROM exploration_nodes WHERE task_id=? AND id IN ({marks})",
+                (task_id, *chunk),
+            )
+            nodes.extend(_node_row(r) for r in rows)
+        nodes.sort(key=lambda n: int(n["id"]), reverse=True)
+
+        edges = [e for e in all_edges
+                 if int(e["from_id"]) in selected_set and int(e["to_id"]) in selected_set]
+        anchors = [a for a in all_anchors if int(a["node_id"]) in selected_set][:max(0, anchor_cap)]
+        truncated = (len(nodes) < total_nodes or len(edges) < len(all_edges)
+                     or len(anchors) < total_anchors)
+        lite = str(fields or "").strip().lower() in {"lite", "light", "summary"}
+        if lite:
+            keep = ("id", "kind", "state", "summary", "worker", "created_at", "updated_at")
+            nodes = [{k: n[k] for k in keep if k in n} for n in nodes]
         return {
             "nodes": nodes,
-            "edges": [dict(r) for r in edges],
-            "anchors": [dict(r) for r in anchors],
+            "edges": edges,
+            "anchors": anchors,
+            "total_nodes": total_nodes,
+            "total_edges": len(all_edges),
+            "total_anchors": total_anchors,
+            "limit": effective_limit,
+            "anchor_limit": anchor_cap,
+            "full": full_mode,
+            "truncated": truncated,
+            "fields": "lite" if lite else "full",
         }
     async def overview(self, task_id: str, *, limit: int = 20,
                        focus: bool = False) -> Overview:

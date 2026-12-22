@@ -147,7 +147,8 @@ async def activity_history(request: Request, task_id: str, after_seq: int = 0,
 
 @router.get("/graph")
 async def graph_alias(request: Request, task_id: str) -> dict:
-    return await request.app.state.store.graph(task_id)
+    # 兼容旧调用方：别名保持完整图；主图端点 /api/tasks/{id}/graph 默认有界。
+    return await request.app.state.store.graph(task_id, full=True)
 
 
 @router.get("/activity")

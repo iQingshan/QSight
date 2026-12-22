@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Empty, Icon, relTime } from "@/components/ui";
 import { api } from "@/lib/api";
 import ExplorationTopology from "@/components/ExplorationTopology";
@@ -45,6 +45,14 @@ const TASK_TXT: Record<string, string> = {
   queued: "排队中", running: "运行中", paused: "已暂停", done: "已完成",
   failed: "失败", stopped: "已停止", awaiting_approval: "待审批",
 };
+// projection/timeline/goals/event-log 单次合计可达 300KB+（实测 projection 85KB、
+// timeline 156KB）；旧版收到活动事件 1.5s 后就全拉一次 + 8s 轮询，把后端和主线程
+// 一起打满。现在硬性下限 10s：活动事件只"预约"下一次 tick，不再逐条触发请求。
+const TICK_MS = 10000;
+// 轮次可展开（行高不固定），不适合固定行高 VirtualList；按窗口只渲染最近 40 轮，
+// 更早的轮次点按钮再加载（避免 50+ 轮 × 展开意图的全量 DOM）。
+const ROUND_PAGE = 40;
+const EMPTY: any[] = [];
 
 function eventText(e: TEvent): string {
   const p = e.payload || {};
@@ -70,7 +78,7 @@ function kindClass(kind: string): string {
   return "chip-muted";
 }
 
-export default function ForceGraph({ nodes, edges, height }: {
+function ForceGraph({ nodes, edges, height }: {
   nodes?: any[]; edges?: any[]; height?: number;
 }) {
   const [rounds, setRounds] = useState<TRound[]>([]);
@@ -87,18 +95,22 @@ export default function ForceGraph({ nodes, edges, height }: {
   const [openGoal, setOpenGoal] = useState<Record<number, boolean>>({});
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(true);
+  const [shownRounds, setShownRounds] = useState(ROUND_PAGE);
 
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get("id") || "";
     if (!id) { setLoading(false); return; }
-    api.taskSessions(id).then((d: any) => setSessions(d?.items || [])).catch(() => {});
-    api.taskProjection(id).then(setProjection).catch(() => {});
-    api.taskEventLog(id, 80).then((d: any) => setEvents(d?.items || [])).catch(() => {});
-    api.taskGoals(id).then((d: any) => setPgoals(d?.goals || [])).catch(() => {});
+    let alive = true;
+    api.taskSessions(id).then((d: any) => { if (alive) setSessions(d?.items || []); }).catch(() => {});
+    api.taskProjection(id).then((d) => { if (alive) setProjection(d); }).catch(() => {});
+    api.taskEventLog(id, 80).then((d: any) => { if (alive) setEvents(d?.items || []); }).catch(() => {});
+    api.taskGoals(id).then((d: any) => { if (alive) setPgoals(d?.goals || []); }).catch(() => {});
     api.timeline(id)
       .then((d: any) => {
+        if (!alive) return;
         const rs: TRound[] = d?.rounds || [];
         setRounds(rs);
+        setShownRounds(ROUND_PAGE);
         setGoals(d?.goals || []);
         setTask(d?.task || null);
         setProgress(d?.progress || { proven: 0, total: 0, ratio: 0 });
@@ -106,40 +118,84 @@ export default function ForceGraph({ nodes, edges, height }: {
         rs.forEach((_r, i) => { init[i] = i >= rs.length - 2; });
         setOpen(init);
       })
-      .catch((e: any) => setErr(String(e)))
-      .finally(() => setLoading(false));
+      .catch((e: any) => { if (alive) setErr(String(e)); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
   }, []);
 
-  // docs/265：探索视图实时刷新（拓扑节点/边由 TaskDetail 通过 graph_version 更新；这里刷新投影/目标/事件/时间线）
+  // docs/265：探索视图实时刷新（拓扑节点/边由 TaskDetail 按 graph_version 有界刷新；
+  // 这里刷新投影/目标/事件/时间线）。
+  // 性能约束（本次修复）：
+  //  - tick 下限 10s：活动事件只预约一次 tick，不逐条拉 4 个重接口；
+  //  - 后台标签页（visibilityState !== "visible"）不请求、不 setState；
+  //  - 四个请求 Promise.allSettled 并发，一轮只触发一次批量 setState；
+  //  - 卸载/切换 tab 时 alive=false + 清理定时器与监听，晚到的响应直接丢弃。
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get("id") || "";
     if (!id) return;
-    const tick = () => {
-      if (document.visibilityState !== "visible") return;
-      api.taskProjection(id).then(setProjection).catch(() => {});
-      api.taskEventLog(id, 80).then((d: any) => setEvents(d?.items || [])).catch(() => {});
-      api.taskGoals(id).then((d: any) => setPgoals(d?.goals || [])).catch(() => {});
-      api.timeline(id).then((d: any) => {
-        setRounds(d?.rounds || []);
-        setGoals(d?.goals || []);
-        setTask(d?.task || null);
-        setProgress(d?.progress || { proven: 0, total: 0, ratio: 0 });
-      }).catch(() => {});
-    };
-    // 活动 SSE 很密：每个事件都拉一次 projection 会把后端 SQLite 打满。
-    // 合并为 1.5 秒一次；另保留低频轮询兜底（8s）。
+    let alive = true;
+    let busy = false;
     let timer: number | undefined;
-    const on = () => {
+    // 首屏数据由上面的初始化 effect 拉取；实时 tick 等满 10s 再跑，避免刚打开就二次请求。
+    let lastTick = Date.now();
+
+    const tick = async () => {
+      if (!alive || busy || document.visibilityState !== "visible") return;
+      const now = Date.now();
+      // 定时器可能比 10s 早几毫秒触发；留 0.5s 容差，避免白白错过这一轮。
+      if (lastTick && now - lastTick < TICK_MS - 500) return;
+      busy = true;
+      lastTick = now;
+      try {
+        const [proj, ev, gol, tl] = await Promise.allSettled([
+          api.taskProjection(id),
+          api.taskEventLog(id, 80),
+          api.taskGoals(id),
+          api.timeline(id),
+        ]);
+        if (!alive) return;
+        if (proj.status === "fulfilled") setProjection(proj.value);
+        if (ev.status === "fulfilled") setEvents((ev.value as any)?.items || []);
+        if (gol.status === "fulfilled") setPgoals((gol.value as any)?.goals || []);
+        if (tl.status === "fulfilled") {
+          const d: any = tl.value || {};
+          setRounds(d.rounds || []);
+          setGoals(d.goals || []);
+          setTask(d.task || null);
+          setProgress(d.progress || { proven: 0, total: 0, ratio: 0 });
+        }
+      } finally {
+        busy = false;
+      }
+    };
+    const schedule = (delay: number) => {
       if (timer !== undefined) return;
       timer = window.setTimeout(() => {
         timer = undefined;
-        tick();
-      }, 1500);
+        void tick();
+      }, Math.max(0, delay));
     };
-    const interval = window.setInterval(tick, 8000);
-    window.addEventListener("qsight:task-activity", on);
+    const onActivity = () => {
+      if (document.visibilityState !== "visible") return;
+      // 事件风暴只预约"上次 tick + 10s"那一次；不因为每条活动重建拓扑。
+      schedule(lastTick + TICK_MS - Date.now() + 50);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        // 回到前台时若已过期就补一次；否则继续等原定时器。
+        if (!lastTick || Date.now() - lastTick >= TICK_MS) void tick();
+      } else if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const interval = window.setInterval(() => { void tick(); }, TICK_MS);
+    window.addEventListener("qsight:task-activity", onActivity);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      window.removeEventListener("qsight:task-activity", on);
+      alive = false;
+      window.removeEventListener("qsight:task-activity", onActivity);
+      document.removeEventListener("visibilitychange", onVisibility);
       window.clearInterval(interval);
       if (timer !== undefined) window.clearTimeout(timer);
     };
@@ -155,6 +211,9 @@ export default function ForceGraph({ nodes, edges, height }: {
   const cov = projection?.coverage || {};
   const openLive = pgoals.filter((g) => !["done", "closed", "blocked"].includes(String(g.state || "open")));
   const nodeCount = Array.isArray(nodes) ? nodes.length : 0;
+  // 时间线只渲染最近 shownRounds 轮；索引 i 保持绝对轮次索引（open 状态按 i 存）。
+  const roundStart = Math.max(0, rounds.length - shownRounds);
+  const visibleRounds = rounds.slice(roundStart);
 
   return (
     <div className="tl">
@@ -243,7 +302,7 @@ export default function ForceGraph({ nodes, edges, height }: {
       {view === "topology" && (
         nodeCount ? (
           <section className="tl-topo">
-            <ExplorationTopology nodes={nodes || []} edges={edges || []} height={height || 500} />
+            <ExplorationTopology nodes={nodes || EMPTY} edges={edges || EMPTY} height={height || 500} />
           </section>
         ) : (
           <Empty icon="graph" title="还没有拓扑节点" hint="任务跑起来后目标/意图/事实/发现会逐步出现在这里" />
@@ -313,7 +372,17 @@ export default function ForceGraph({ nodes, edges, height }: {
                      ? "目标已就绪，规划器还没产出第一轮意图；跑起来后这里会出现每轮判断与派单"
                      : "任务启动后会先分解目标，再按轮次派单——目标与过程都会出现在这个页面"} />
           ) : (
-            rounds.map((r, i) => {
+            <>
+              {rounds.length > shownRounds ? (
+                <div className="row" style={{ marginBottom: 8 }}>
+                  <button type="button" className="ghost"
+                          onClick={() => setShownRounds((n) => n + ROUND_PAGE)}>
+                    显示更早的 {rounds.length - shownRounds} 轮（已显示最近 {Math.min(rounds.length, shownRounds)} 轮）
+                  </button>
+                </div>
+              ) : null}
+              {visibleRounds.map((r, j) => {
+              const i = roundStart + j;
               const isOpen = !!open[i];
               const facts = r.intents.reduce((s, x) => s + x.facts, 0);
               const finds = r.intents.reduce((s, x) => s + x.findings, 0);
@@ -362,10 +431,15 @@ export default function ForceGraph({ nodes, edges, height }: {
                   </div>
                 </div>
               );
-            })
+            })}
+            </>
           )}
         </>
       )}
     </div>
   );
 }
+
+// TaskDetail re-renders on every summary refresh; nodes/edges stay the same object
+// unless the bounded graph actually changed, so skip ForceGraph work in between.
+export default memo(ForceGraph);

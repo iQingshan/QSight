@@ -54,7 +54,17 @@ export const api = {
       task: Task; findings: any[]; assets: any[]; approvals: any[];
       graph_version: string; last_seq: number; since: number;
     }>(`/api/tasks/${id}/summary?since=${since}`),
-  graph: (id: string) => request<Graph>(`/api/tasks/${id}/graph`),
+  /** 任务探索图。默认有界（最近节点 + 活跃主线，约 160 节点），UI 传 `lite` 只取拓扑需要的字段；
+   *  `full: true` 才取完整图（长任务 1MB+，仅用户主动点"加载完整图"时用）。 */
+  graph: (id: string, opts: { limit?: number; full?: boolean; anchorLimit?: number; lite?: boolean } = {}) => {
+    const q = new URLSearchParams();
+    if (opts.full) q.set("full", "1");
+    else if (opts.limit) q.set("limit", String(opts.limit));
+    if (opts.anchorLimit !== undefined) q.set("anchor_limit", String(opts.anchorLimit));
+    if (opts.lite) q.set("fields", "lite");
+    const qs = q.toString();
+    return request<Graph>(`/api/tasks/${id}/graph${qs ? `?${qs}` : ""}`);
+  },
   findings: (id?: string) =>
     request<{ items: Finding[] }>(`/api/findings${id ? `?task_id=${id}` : ""}`),
   assets: (id?: string) => request<{ items: Asset[] }>(`/api/assets${id ? `?task_id=${id}` : ""}`),

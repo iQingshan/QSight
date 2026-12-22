@@ -127,7 +127,8 @@ async def coverage(task_id: str, request: Request) -> dict:
 
 @router.get("/{task_id}/coverage-graph")
 async def coverage_graph(task_id: str, request: Request) -> dict:
-    return await request.app.state.store.graph(task_id)
+    # 兼容旧调用方：此别名仍返回完整图；主图端点 /api/tasks/{id}/graph 默认有界。
+    return await request.app.state.store.graph(task_id, full=True)
 
 
 @router.get("/{task_id}/intents")

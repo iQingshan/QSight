@@ -73,14 +73,31 @@ export interface GraphNode {
   kind: string;
   state: string;
   summary: string;
-  detail: string;
+  /** 有界图默认带完整字段；`?fields=lite` 时只回 id/kind/state/summary/worker/时间。 */
+  detail?: string;
+  payload?: Record<string, unknown>;
+  worker?: string;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface Graph {
   nodes: GraphNode[];
   edges: { from_id: number; to_id: number; kind: string }[];
   anchors: { node_id: number; asset_id: number }[];
+  /** 全量规模（本次可能只返回有界子集） */
+  total_nodes: number;
+  total_edges: number;
+  total_anchors: number;
+  /** 生效的节点上限（`full` 时等于 total_nodes） */
+  limit: number;
+  /** 生效的锚点上限（`full` 且未显式指定时等于 total_anchors） */
+  anchor_limit: number;
+  /** 是否以完整图模式返回（`?full=1` 或显式 limit ≥ 总量） */
+  full: boolean;
+  /** 是否有节点/边/锚点被裁掉 */
+  truncated: boolean;
+  fields?: "full" | "lite";
 }
 
 export interface Stats {

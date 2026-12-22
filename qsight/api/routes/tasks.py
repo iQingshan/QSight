@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 from typing import Any
 
@@ -140,9 +141,16 @@ async def control(task_id: str, body: ControlRequest, request: Request) -> dict:
 
 
 @router.get("/{task_id}/graph")
-async def graph(task_id: str, request: Request) -> dict:
+async def graph(task_id: str, request: Request, limit: int | None = None, full: bool = False,
+                anchor_limit: int | None = None, fields: str = "full") -> dict:
+    """任务探索图（默认有界：最近节点 + 活跃主线；`?full=1` 或 `?limit` 覆盖全量取完整图）。
+
+    长任务的全量图可达 1MB+（500+ 节点 / 900+ 锚点），UI 只需其中很小一部分；
+    默认裁剪与 `total_* / truncated / limit` 元数据见 `GraphRepo.graph`。
+    """
     await request.app.state.store.get_task(task_id)
-    return await request.app.state.store.graph(task_id)
+    return await request.app.state.store.graph(
+        task_id, limit=limit, full=full, anchor_limit=anchor_limit, fields=fields)
 
 
 @router.get("/{task_id}/activity")
@@ -214,18 +222,30 @@ async def task_summary(task_id: str, request: Request, since: int = 0) -> dict:
     approvals = await store.list_approvals(status="pending", task_id=task_id)
     node_stats: dict = {}
     edge_stats: dict = {}
+    state_rows: list[Any] = []
     seq_row: dict = {}
     with contextlib.suppress(Exception):
         node_stats = dict(await store._fetchone(
-            "SELECT COUNT(*) c, COALESCE(MAX(id),0) m FROM exploration_nodes WHERE task_id=?",
-            (task_id,)) or {})
+            "SELECT COUNT(*) c, COALESCE(MAX(id),0) m, COALESCE(MAX(updated_at),'') u"
+            " FROM exploration_nodes WHERE task_id=?", (task_id,)) or {})
         edge_stats = dict(await store._fetchone(
             "SELECT COUNT(*) c FROM exploration_edges WHERE task_id=?", (task_id,)) or {})
+        anchor_stats = dict(await store._fetchone(
+            "SELECT COUNT(*) c FROM exploration_anchors WHERE task_id=?", (task_id,)) or {})
+        state_rows = list(await store._fetchall(
+            "SELECT id, kind, state FROM exploration_nodes WHERE task_id=? ORDER BY id",
+            (task_id,)) or [])
         seq_row = dict(await store._fetchone(
             "SELECT COALESCE(MAX(seq),0) s FROM activity WHERE task_id=?", (task_id,)) or {})
-    # 版本号只用于"要不要重新拉 graph"，不参与业务判断
+    # 版本号只用于"要不要重新拉 graph"，不参与业务判断。
+    # 带上 state 指纹与锚点数：同一秒内完成的原地状态切换（有界图按 state 选节点）
+    # 也能触发刷新，不会因为 updated_at 只有秒级精度而漏掉。
+    state_fp = hashlib.sha1("|".join(
+        f"{int(r['id'])}:{r['kind']}:{r['state']}" for r in state_rows).encode("utf-8")
+    ).hexdigest()[:12] if state_rows else ""
     graph_version = (int(node_stats.get("c") or 0), int(node_stats.get("m") or 0),
-                     int(edge_stats.get("c") or 0))
+                     str(node_stats.get("u") or ""),
+                     state_fp, int(edge_stats.get("c") or 0), int(anchor_stats.get("c") or 0))
     return {
         "task": task,
         "findings": [{"id": f["id"], "title": f["title"], "severity": f.get("severity"),
@@ -242,7 +262,7 @@ async def task_summary(task_id: str, request: Request, since: int = 0) -> dict:
                     "url": a.get("url")} for a in assets],
         "approvals": [{"id": a["id"], "action": a.get("action"),
                        "note": (a.get("note") or "")[:200]} for a in approvals],
-        "graph_version": "%s.%s.%s" % graph_version,
+        "graph_version": "%s.%s.%s.%s.%s.%s" % graph_version,
         "last_seq": int(seq_row.get("s") or 0),
         "since": int(since or 0),
     }

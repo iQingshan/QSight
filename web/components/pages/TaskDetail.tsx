@@ -1,5 +1,5 @@
 "use client";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
 import { api, openActivityStream } from "@/lib/api";
 import type { Activity, Approval, Asset, Finding, Graph, Task } from "@/lib/types";
 import { Card, Copyable, Empty, Icon, Mark, StatusPill, relTime, useToast } from "@/components/ui";
@@ -16,6 +16,47 @@ const TAB_LABEL: Record<Tab, string> = {
   activity: "活动流", graph: "探索图", findings: "发现", coverage: "覆盖", agents: "子 Agent", facts: "事实", assets: "资产", traffic: "请求画像",
   approvals: "审批", files: "工作区", traces: "轨迹回放",
 };
+
+// 有界图默认上限（后端默认也是 160）；完整图只在用户主动点击时拉。
+const GRAPH_LIMIT = 160;
+// 任务图刷新下限：SSE 可能一秒来很多条，拓扑最多 10s 重建一次。
+const GRAPH_REFRESH_MS = 10000;
+// “完整图”是用户主动选择的重视图；自动刷新放慢到 30s，且同样只取 lite 字段。
+const GRAPH_FULL_REFRESH_MS = 30000;
+// 侧栏 summary 刷新节流（保留原行为）。
+const SUMMARY_THROTTLE_MS = 3000;
+// 活动流兜底轮询：从 5s 放宽到 15s，SSE 健康时基本不轮询。
+const ACTIVITY_POLL_MS = 15000;
+const SSE_RECONNECT_MS = 5000;
+
+/** 有界图内容签名：只有节点/边/状态真的变了才 setGraph，避免每次刷新都重建布局 + 重画整张 SVG。 */
+function graphSignature(g: Graph): string {
+  const nodes = g.nodes || [];
+  const edges = g.edges || [];
+  return [
+    g.full ? "F" : "B",
+    nodes.map((n) => `${n.id}:${n.kind}:${n.state}:${(n.summary || "").length}`).join(","),
+    edges.map((e) => `${e.from_id}>${e.to_id}:${e.kind}`).join(","),
+  ].join("|");
+}
+
+/** 单条活动 memo：feed 追加新事件时，未变化的旧行不再重复渲染（行高不定，不用固定行高 VirtualList）。 */
+const ActivityRow = memo(function ActivityRow({ a }: { a: Activity }) {
+  return (
+    <div className={`ev ${a.kind}`}>
+      <div className="t">
+        <span className="kind">{a.kind}</span>
+        {a.title}
+      </div>
+      {a.body && <div className="b">{a.body.slice(0, 1400)}</div>}
+      <div className="meta">
+        <span>#{a.seq}</span>
+        {a.intent_id ? <span>intent {a.intent_id}</span> : null}
+        <span>{relTime(a.created_at)}</span>
+      </div>
+    </div>
+  );
+});
 
 export default function TaskDetail({ id }: { id: string }) {
   const [task, setTask] = useState<Task | null>(null);
@@ -37,9 +78,20 @@ export default function TaskDetail({ id }: { id: string }) {
   const [traceOn, setTraceOn] = useState(0);
   const [steer, setSteer] = useState("");
   const [cont, setCont] = useState("");
+  const [graphLoading, setGraphLoading] = useState(false);
+  const [graphIsFull, setGraphIsFull] = useState(false);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const lastSeqRef = useRef(0);        // SSE 从这里之后开始推，避免重放历史
-  const graphVerRef = useRef("");      // graph 版本号，没变就不拉那 48KB
+  const graphVerRef = useRef("");      // 已经成功应用到图的 graph_version
+  const summaryVerRef = useRef("");    // summary 最近一次返回的 graph_version
+  const graphAtRef = useRef(0);        // 上次拉图的时间（ms），用于 10s 节流
+  const graphBusyRef = useRef(false);
+  const graphTimerRef = useRef<number | undefined>(undefined);
+  const graphSigRef = useRef("");      // 当前图的签名，内容没变就不 setGraph
+  const graphFullRef = useRef(false);  // 当前是否“完整图”模式
+  const graphReqRef = useRef(0);       // 请求序号：丢弃过期的响应
+  const sseHealthyRef = useRef(false);
+  const lastEventAtRef = useRef(0);
   const lastRefreshRef = useRef(0);    // 侧栏刷新节流
   const tabRef = useRef("activity");   // 当前 tab（给 interval/回调用，避免闭包过期）
   tabRef.current = tab;
@@ -62,25 +114,117 @@ export default function TaskDetail({ id }: { id: string }) {
           }
         }).catch(() => {});
       }
-      if (s.graph_version && s.graph_version !== graphVerRef.current) {
-        // 只有正在看"探索图"时才拉那 200KB（gzip 后 ~42KB）；活动流页不需要它
-        if (tabRef.current === "graph") {
-          graphVerRef.current = s.graph_version;
-          api.graph(id).then(setGraph).catch(() => {});
+      if (s.graph_version) {
+        summaryVerRef.current = s.graph_version;
+        // 只有正在看"探索图"且版本变了才拉；loadGraph 自己做 >=10s 节流（或预约到点再拉）。
+        if (tabRef.current === "graph" && s.graph_version !== graphVerRef.current) {
+          loadGraph();
         }
       }
-      if (s.last_seq) lastSeqRef.current = Math.max(lastSeqRef.current, s.last_seq);
+      // 注意：不要用 summary.last_seq 推进 lastSeqRef。SSE/轮询的游标只能由真正收到的
+      // activity 推进，否则中间事件会被跳过（重连后 feed 出现空档）。
     }).catch((e) => setErr(String(e)));
 
   // 3 秒节流：一次事件风暴最多刷一次侧栏（原来每条事件都刷 6 个请求）
   const refresh = (force = false) => {
+    // 后台标签页不刷侧栏（也不触发下面的图刷新）；回到前台时由 visibility 回调补一次。
+    if (document.visibilityState !== "visible") return;
     const now = Date.now();
-    if (!force && now - lastRefreshRef.current < 3000) return;
+    if (!force && now - lastRefreshRef.current < SUMMARY_THROTTLE_MS) return;
     lastRefreshRef.current = now;
     loadTask();
     api.findingPool(id).then(setPool).catch(() => {});
   };
   const loadSide = () => refresh(true);
+
+  /** 把图刷新预约到 (上次拉图 + 10s)，合并事件风暴；已过期则立即 loadGraph。 */
+  const scheduleGraphRefresh = (delayMs: number) => {
+    if (tabRef.current !== "graph" || document.visibilityState !== "visible") return;
+    if (graphTimerRef.current !== undefined) return;
+    graphTimerRef.current = window.setTimeout(() => {
+      graphTimerRef.current = undefined;
+      loadGraph();
+    }, Math.max(0, delayMs));
+  };
+
+  /**
+   * 有界图刷新：
+   *  - 默认 `?limit=160&fields=lite`（几 KB 级，只含拓扑用的 id/kind/state/summary）；
+   *  - `full=true` 才拉完整图（长任务 1MB+），只在用户点"加载完整图"时触发；
+   *  - 同一时间只有一个请求、最短间隔 10s、后台页不拉；
+   *  - 响应签名没变就不 setGraph → ExplorationTopology 的 useMemo/布局不重建、SVG 不重画。
+   */
+  const loadGraph = (opts: { force?: boolean; full?: boolean } = {}) => {
+    if (tabRef.current !== "graph" || document.visibilityState !== "visible") return;
+    if (graphBusyRef.current) return;
+    const full = opts.full ?? graphFullRef.current;
+    const now = Date.now();
+    const minGap = full ? GRAPH_FULL_REFRESH_MS : GRAPH_REFRESH_MS;
+    if (!opts.force && now - graphAtRef.current < minGap) {
+      scheduleGraphRefresh(minGap - (now - graphAtRef.current));
+      return;
+    }
+    const versionAtStart = summaryVerRef.current;
+    const token = ++graphReqRef.current;
+    graphFullRef.current = full;
+    graphAtRef.current = now;
+    graphBusyRef.current = true;
+    setGraphLoading(true);
+    let ok = false;
+    // 即便 full=1 也只取 lite 字段：完整图需要的是“全部节点”，不是每个节点几 KB 的 detail。
+    api.graph(id, full ? { full: true, lite: true } : { limit: GRAPH_LIMIT, lite: true })
+      .then((g) => {
+        if (token !== graphReqRef.current) return;
+        ok = true;
+        graphVerRef.current = versionAtStart;
+        setGraphIsFull(!!g.full);
+        const sig = graphSignature(g);
+        if (sig !== graphSigRef.current) {
+          graphSigRef.current = sig;
+          setGraph(g);
+        }
+      })
+      .catch(() => {
+        // 失败不推进版本/时间，下一次事件或回到前台会重试。
+        if (token === graphReqRef.current) graphAtRef.current = 0;
+      })
+      .finally(() => {
+        if (token !== graphReqRef.current) return;
+        graphBusyRef.current = false;
+        setGraphLoading(false);
+        // 请求期间 summary 又前进了：预约 10s 后的下一次刷新（成功才排，失败交给事件/回前台重试）。
+        if (ok && tabRef.current === "graph" && document.visibilityState === "visible"
+            && summaryVerRef.current && summaryVerRef.current !== graphVerRef.current) {
+          loadGraph();
+        }
+      });
+  };
+
+  const toggleGraphFull = () => {
+    if (graphBusyRef.current) return;
+    graphAtRef.current = 0;             // 用户主动切换，不受 10s 节流限制
+    loadGraph({ force: true, full: !graphIsFull });
+  };
+
+  useEffect(() => () => {
+    // 卸载时清理图刷新定时器并作废在途响应。
+    graphReqRef.current += 1;
+    if (graphTimerRef.current !== undefined) {
+      window.clearTimeout(graphTimerRef.current);
+      graphTimerRef.current = undefined;
+    }
+  }, []);
+
+  // 回到前台时若图版本落后，补一次（仍受 10s 节流）。
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState !== "visible" || tabRef.current !== "graph") return;
+      if (summaryVerRef.current && summaryVerRef.current !== graphVerRef.current) loadGraph();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const loadFiles = (p = "") => {
     api.taskFiles(id, p).then((r) => {
@@ -90,10 +234,16 @@ export default function TaskDetail({ id }: { id: string }) {
   };
 
   useEffect(() => { if (tab === "files") loadFiles(dir); }, [tab]);
-  // 切到"探索图"时才拉图（活动流页不需要那 200KB）
+  // 切到"探索图"时才拉图：首次进入或 graph_version 变了才拉，且最多 10s 一次。
   useEffect(() => {
-    if (tab !== "graph" || graph) return;
-    api.graph(id).then(setGraph).catch(() => {});
+    if (tab !== "graph") {
+      if (graphTimerRef.current !== undefined) {
+        window.clearTimeout(graphTimerRef.current);
+        graphTimerRef.current = undefined;
+      }
+      return;
+    }
+    if (!graph || summaryVerRef.current !== graphVerRef.current) loadGraph();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, id]);
   useEffect(() => {
@@ -112,32 +262,49 @@ export default function TaskDetail({ id }: { id: string }) {
 
   useEffect(() => {
     let alive = true;
-    setActivity([]);
-    lastSeqRef.current = 0;
-    graphVerRef.current = "";
-    bufRef.current = [];          // 切任务时清空缓冲，别把上一个任务的事件灌进来
     let es: EventSource | null = null;
+    let reconnectTimer: number | undefined;
     const onEvent = (a: any) => {
+      if (!alive) return;
       // 先入缓冲，不直接 setState：实测一个任务每分钟 ~60 条事件，
       // 每条都重渲染 200 行（每行最多 1.4KB 文本）→ 主线程被占满，点击就"卡断"。
       bufRef.current.push(a);
+      if (bufRef.current.length > 300) bufRef.current.splice(0, bufRef.current.length - 300);
+      lastEventAtRef.current = Date.now();
       window.dispatchEvent(new CustomEvent("qsight:task-activity", { detail: { id } }));
       const k = String(a?.kind || "");
       if (k === "intent" || k === "finding" || k === "approval" || k === "safety" || k === "system") refresh();
     };
-    // 先拿历史 + 最新 seq，再从该 seq 之后开 SSE —— 否则服务端会把 500 条历史全推过来
-    api.activity(id).then((r) => {
-      if (!alive) return;
-      setActivity(r.items);
-      lastSeqRef.current = Math.max(lastSeqRef.current, r.last_seq || 0);
-      es = openActivityStream(id, onEvent, lastSeqRef.current);
-    }).catch(() => {
-      if (alive) es = openActivityStream(id, onEvent, 0);
-    });
-    refresh(true);
+    const closeStream = () => {
+      if (es) {
+        // 先摘掉回调再 close，避免主动关闭触发 onerror → 无谓重连。
+        es.onopen = null;
+        es.onerror = null;
+        es.close();
+        es = null;
+      }
+      sseHealthyRef.current = false;
+    };
+    const connect = () => {
+      if (!alive || document.visibilityState !== "visible") return;
+      closeStream();
+      const stream = openActivityStream(id, onEvent, lastSeqRef.current);
+      es = stream;
+      stream.onopen = () => { if (es === stream) sseHealthyRef.current = true; };
+      stream.onerror = () => {
+        // 浏览器自带重连会复用最初的 after_seq，可能重复回放旧事件；
+        // 手动 close 后带最新 seq 退避重连（5s），隐藏时暂停。
+        if (es === stream) closeStream();
+        if (!alive || reconnectTimer !== undefined) return;
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = undefined;
+          if (alive && document.visibilityState === "visible") connect();
+        }, SSE_RECONNECT_MS);
+      };
+    };
     // 批量刷新 feed：400ms 一次，最多 120 条；这样连续事件只触发一次渲染
-    const flush = setInterval(() => {
-      if (!bufRef.current.length) return;
+    const flush = window.setInterval(() => {
+      if (!alive || !bufRef.current.length || document.visibilityState !== "visible") return;
       const batch = bufRef.current.splice(0, bufRef.current.length);
       setActivity((prev) => {
         const seen = new Set(prev.map((x) => x.seq));
@@ -145,18 +312,95 @@ export default function TaskDetail({ id }: { id: string }) {
         return add.length ? [...prev, ...add].slice(-120) : prev;
       });
     }, 400);
-    // SSE fallback: a proxy/EventSource hiccup must not freeze the "latest steps" view.
-    const poll = setInterval(async () => {
-      if (!alive || document.visibilityState !== "visible") return;
-      try {
-        const r = await api.activity(id, lastSeqRef.current);
+    const catchUp = () => {
+      // 隐藏期间 SSE 已断开：回到前台先从 lastSeq 补拉，再带最新 seq 重连（不漏、不重放）。
+      api.activity(id, lastSeqRef.current).then((r) => {
+        if (!alive || document.visibilityState !== "visible") return;
         for (const item of (r.items || []) as any[]) {
           if (item?.seq) lastSeqRef.current = Math.max(lastSeqRef.current, item.seq);
           onEvent(item);
         }
-      } catch { /* SSE remains primary; next poll retries */ }
-    }, 5000);
-    return () => { alive = false; es?.close(); clearInterval(flush); clearInterval(poll); };
+        connect();
+      }).catch(() => {
+        if (alive && document.visibilityState === "visible") connect();
+      });
+    };
+    const onVisibility = () => {
+      if (!alive) return;
+      if (document.visibilityState === "visible") {
+        refresh();
+        if (!sseHealthyRef.current) catchUp();
+      } else {
+        closeStream();
+        if (reconnectTimer !== undefined) {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = undefined;
+        }
+      }
+    };
+    const onPageHide = () => { closeStream(); };
+    const onPageShow = (e: PageTransitionEvent) => {
+      // 只处理 bfcache 恢复（初始 pageshow 会与首屏 activity 请求重复）。
+      if (e.persisted && alive && document.visibilityState === "visible"
+          && !sseHealthyRef.current) catchUp();
+    };
+
+    setActivity([]);
+    lastSeqRef.current = 0;
+    graphVerRef.current = "";
+    summaryVerRef.current = "";
+    graphSigRef.current = "";
+    graphAtRef.current = 0;
+    graphBusyRef.current = false;
+    graphFullRef.current = false;
+    graphReqRef.current += 1;
+    if (graphTimerRef.current !== undefined) {
+      window.clearTimeout(graphTimerRef.current);
+      graphTimerRef.current = undefined;
+    }
+    setGraphIsFull(false);
+    bufRef.current = [];          // 切任务时清空缓冲，别把上一个任务的事件灌进来
+    sseHealthyRef.current = false;
+    lastEventAtRef.current = 0;
+
+    // 先拿历史 + 最新 seq，再从该 seq 之后开 SSE —— 否则服务端会把 500 条历史全推过来
+    api.activity(id).then((r) => {
+      if (!alive) return;
+      setActivity(r.items);
+      lastSeqRef.current = Math.max(lastSeqRef.current, r.last_seq || 0);
+      if (document.visibilityState === "visible") connect();
+    }).catch(() => {
+      if (alive && document.visibilityState === "visible") connect();
+    });
+    refresh(true);
+    // SSE 兜底轮询：旧版固定 5s（不管 SSE 是否健康都打 activity）；现在 15s，
+    // 只在页面可见且（SSE 断开 / 超过 30s 没收到事件）时补拉。
+    const poll = window.setInterval(() => {
+      if (!alive || document.visibilityState !== "visible") return;
+      if (sseHealthyRef.current && Date.now() - lastEventAtRef.current < 30000) return;
+      api.activity(id, lastSeqRef.current).then((r) => {
+        if (!alive || document.visibilityState !== "visible") return;
+        for (const item of (r.items || []) as any[]) {
+          if (item?.seq) lastSeqRef.current = Math.max(lastSeqRef.current, item.seq);
+          onEvent(item);
+        }
+        if (!sseHealthyRef.current) connect();   // 轮询成功说明服务端可达；只给掉线的 SSE 重连
+      }).catch(() => { /* SSE remains primary; next poll retries */ });
+    }, ACTIVITY_POLL_MS);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      alive = false;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+      closeStream();
+      window.clearInterval(flush);
+      window.clearInterval(poll);
+      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
+      bufRef.current = [];
+    };
   }, [id]);
 
   useEffect(() => {
@@ -316,18 +560,7 @@ export default function TaskDetail({ id }: { id: string }) {
           ) : (
             <div className="timeline scroll-y" ref={feedRef}>
               {activity.map((a) => (
-                <div key={a.seq} className={`ev ${a.kind}`}>
-                  <div className="t">
-                    <span className="kind">{a.kind}</span>
-                    {a.title}
-                  </div>
-                  {a.body && <div className="b">{a.body.slice(0, 1400)}</div>}
-                  <div className="meta">
-                    <span>#{a.seq}</span>
-                    {a.intent_id ? <span>intent {a.intent_id}</span> : null}
-                    <span>{relTime(a.created_at)}</span>
-                  </div>
-                </div>
+                <ActivityRow key={a.seq} a={a} />
               ))}
             </div>
           )}
@@ -336,10 +569,30 @@ export default function TaskDetail({ id }: { id: string }) {
 
       {tab === "graph" && (
         graph ? (
-          <Card title={`探索视图（${graph.nodes.length} 节点 / ${graph.edges.length} 边）`}
-                extra={<span className="chip"><Icon name="graph" size={13} /> 拓扑 / 时间线 / 事件</span>}>
+          <Card
+            title={`探索视图（${graph.nodes.length}${graph.total_nodes > graph.nodes.length ? ` / ${graph.total_nodes}` : ""} 节点 / ${graph.edges.length} 边）`}
+            extra={
+              <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                {graph.total_nodes > graph.nodes.length ? (
+                  <span className="chip chip-muted"
+                        title={`全量 ${graph.total_nodes} 节点 / ${graph.total_edges} 边 / ${graph.total_anchors} 锚点；默认只画最近节点 + 活跃主线`}>
+                    已裁剪 {graph.nodes.length}/{graph.total_nodes}
+                  </span>
+                ) : null}
+                {graph.total_nodes > graph.nodes.length || graph.full ? (
+                  <button type="button" className="ghost" disabled={graphLoading}
+                          title="完整图在长任务上可达 1MB+，只建议需要查看全部节点时加载"
+                          onClick={toggleGraphFull}>
+                    {graphLoading ? "加载中…" : graph.full ? "回到精简图" : "加载完整图"}
+                  </button>
+                ) : null}
+                <span className="chip"><Icon name="graph" size={13} /> 拓扑 / 时间线 / 事件</span>
+              </div>
+            }>
             <ForceGraph nodes={(graph.nodes || []) as any} edges={(graph.edges || []) as any} height={560} />
           </Card>
+        ) : graphLoading ? (
+          <div className="skeleton" style={{ height: 420 }} />
         ) : <Empty icon="graph" title="还没有探索图" hint="任务跑起来后节点会逐步出现" />
       )}
 

@@ -412,7 +412,8 @@ def _cred_candidates(text: str) -> list[tuple[str, str]]:
 
 @router.get("/tasks/{task_id}/asset-refs")
 async def asset_refs(task_id: str, request: Request) -> dict:
-    graph = await request.app.state.store.graph(task_id)
+    # 该端点要的是全部节点↔资产锚点，不能吃 UI 图的有界裁剪。
+    graph = await request.app.state.store.graph(task_id, full=True)
     return {"items": graph["anchors"]}
 
 

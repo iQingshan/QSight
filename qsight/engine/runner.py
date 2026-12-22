@@ -504,6 +504,36 @@ class TaskRunner:
             mgr = get_manager(self.ctx)
             await mgr.close_all()
 
+    async def _reset_checkpoint_recovery_counters(self) -> dict[str, Any]:
+        """清掉 checkpoint 里上次收尾/重规划留下的控制位（不动消息/事实/目标）。
+
+        只重置 ``done`` / ``terminal`` / ``needs_replan`` / ``replan_streak``：
+        操作者 resume 一个 stopped=unrecoverable 的任务时，旧 checkpoint 里
+        ``done=True, terminal=unrecoverable, replan_streak=5`` 会被原样继承，
+        首次 0 派发就又立刻落到 unrecoverable。这里只清计数与终态残留，
+        报告/目标/事实/发现/证据节点都在 store 里，不受影响。
+        """
+        out: dict[str, Any] = {"reset": False, "patched": []}
+        with contextlib.suppress(Exception):
+            snap = await self.graph.aget_state(self.config)
+            values = (getattr(snap, "values", None) or {}) if snap else {}
+            if not values:
+                return out
+            patch: dict[str, Any] = {}
+            if values.get("done"):
+                patch["done"] = False
+            if str(values.get("terminal") or ""):
+                patch["terminal"] = ""
+            if values.get("needs_replan"):
+                patch["needs_replan"] = False
+            if int(values.get("replan_streak") or 0) != 0:
+                patch["replan_streak"] = 0
+            if patch:
+                await self.graph.aupdate_state(self.config, patch)
+                out["reset"] = True
+                out["patched"] = sorted(patch)
+        return out
+
     @leased_entry
     async def resume(self) -> None:
         """暂停后继续（从最后一个 checkpoint）。
@@ -511,12 +541,47 @@ class TaskRunner:
         关键分支：**没有 checkpoint 时必须从头跑**。实测 b-01：任务被判
         goals_unmet 结束后 checkpoint 已被清掉，`astream(None)` 直接返回空流 →
         `_consume` 收到 0 个事件 → 立刻 finalize → 又是 goals_unmet，
-        "续跑"变成 2 秒空转（容器开了又关）。这里先探测 checkpoint。
+        "续跑"变成 2 秒空转（容器开了 8 秒就关）。这里先探测 checkpoint。
+
+        操作者 resume 一个 stopped=unrecoverable 的任务时，还会自动：
+        重置 mainline 的耗尽/恢复计数（必要时归档旧线开新线）并把 checkpoint 里
+        残留的 done/terminal/needs_replan/replan_streak 清掉，无需手工改 DB。
         """
         self._paused = False
+        self._done = False
+        self._stopped = False
+        self._interrupted = False
         await self.store.set_task_status(self.task_id, "running")
         await self._restore_memo()
         await self._load_artifact_grants()
+        # 先探测 checkpoint 的终态（在重置计数之前）：done/terminal 残留 → 需从头续跑。
+        has_ckpt = False
+        stuck = False
+        with contextlib.suppress(Exception):
+            snap = await self.graph.aget_state(self.config)
+            _vals = (getattr(snap, "values", None) or {}) if snap else {}
+            has_ckpt = bool(_vals) or bool(getattr(snap, "next", None))
+            # 断点里 done/terminal 已置位 = 图已走到 END。此时 astream(None) 会
+            # 立刻结束（b-01 实测：续跑 0 秒又 goals_unmet，容器开了 8 秒就关）。
+            stuck = bool(_vals.get("done")) or bool(str(_vals.get("terminal") or ""))
+        # 操作者恢复：自动重置主线状态 + 恢复计数（unrecoverable / 耗尽主线不再死锁）。
+        with contextlib.suppress(Exception):
+            from qsight.core import replan_recovery as _rr_resume
+
+            _resume_rec = await _rr_resume.recover_operator_resume(
+                self.store, self.task_id, settings=self.settings,
+                reason="operator_resume")
+            if isinstance(_resume_rec, dict) and (
+                    _resume_rec.get("recovered") or _resume_rec.get("counters_reset")):
+                await self.store.add_activity(
+                    self.task_id, 0, 0, "system", "操作者 resume：自动恢复主线/计数",
+                    f"mainline={_resume_rec.get('mainline_action') or '—'}"
+                    f" {_resume_rec.get('old_mainline_id') or '—'}→"
+                    f"{_resume_rec.get('mainline_id') or '—'}；"
+                    f"重置：{', '.join(_resume_rec.get('counters_reset') or []) or '—'}；"
+                    "report/goal/findings 保留。", kind="system")
+        # 清掉 checkpoint 里旧的终态/重规划计数，避免续跑即 unrecoverable。
+        await self._reset_checkpoint_recovery_counters()
         # 恢复屏障：外部 stop 可能收口了 Goal / expired 了意图；
         # 恢复时先重新激活 Goal，若没有任何活跃意图必须重新进入 plan，
         # 避免出现“running 但 0 intent/0 active goal”的僵尸任务（08 的教训）。
@@ -538,15 +603,6 @@ class TaskRunner:
                 "保留已有 Goal/发现，重新进入 plan，不丢进度。", kind="system")
             await self.start()
             return
-        has_ckpt = False
-        stuck = False
-        with contextlib.suppress(Exception):
-            snap = await self.graph.aget_state(self.config)
-            _vals = (getattr(snap, "values", None) or {}) if snap else {}
-            has_ckpt = bool(_vals) or bool(getattr(snap, "next", None))
-            # 断点里 done/terminal 已置位 = 图已走到 END。此时 astream(None) 会
-            # 立刻结束（b-01 实测：续跑 0 秒又 goals_unmet，容器开了 8 秒就关）。
-            stuck = bool(_vals.get("done")) or bool(str(_vals.get("terminal") or ""))
         if (not has_ckpt) or stuck:
             await self.store.add_activity(
                 self.task_id, 0, 0, "system", "无可用断点/已终结，从头续跑",
@@ -860,10 +916,27 @@ class TaskRunner:
         if message:
             add_runtime_hint(self.task_id, message)
         self._done = False
+        self._stopped = False
+        self._paused = False
         await self.store.set_task_status(self.task_id, "running")
+        # 操作者「继续」同样自动恢复：清终态/恢复计数，耗尽主线自动换线（保留 report/goal）。
+        with contextlib.suppress(Exception):
+            from qsight.core import replan_recovery as _rr_continue
+
+            _cont_rec = await _rr_continue.recover_operator_resume(
+                self.store, self.task_id, settings=self.settings,
+                reason="operator_continue")
+            if isinstance(_cont_rec, dict) and _cont_rec.get("recovered"):
+                await self.store.add_activity(
+                    self.task_id, 0, 0, "system", "操作者继续：自动恢复主线/计数",
+                    f"mainline={_cont_rec.get('mainline_action') or '—'}"
+                    f" {_cont_rec.get('old_mainline_id') or '—'}→"
+                    f"{_cont_rec.get('mainline_id') or '—'}；"
+                    "report/goal/findings 保留。", kind="system")
         await self.store.add_activity(self.task_id, 0, 0, "human", "继续任务",
                                       message or "（未附加提示）", kind="system")
-        cmd = Command(update={"done": False, "plan": [], "results": []}, goto="plan")
+        cmd = Command(update={"done": False, "plan": [], "results": [], "terminal": "",
+                              "needs_replan": False, "replan_streak": 0}, goto="plan")
         await self._consume(self.graph.astream(cmd, self.config, stream_mode="updates",
                                                durability="async"))
 
