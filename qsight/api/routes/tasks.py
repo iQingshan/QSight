@@ -147,7 +147,19 @@ async def graph(task_id: str, request: Request) -> dict:
 
 @router.get("/{task_id}/activity")
 async def activity(task_id: str, request: Request, after_seq: int = 0, limit: int = 100) -> dict:
-    items = await request.app.state.store.list_activity(task_id, after_seq=after_seq, limit=limit)
+    store = request.app.state.store
+    if int(after_seq or 0) <= 0:
+        # Initial page load must show the LATEST activity, not the oldest 100.
+        # Previously after_seq=0 returned seq 1..100, so a refreshed task page
+        # looked frozen on hour-old logs while the task was still running.
+        limit = max(1, min(500, int(limit or 100)))
+        rows = await store._fetchall(
+            "SELECT * FROM activity WHERE task_id=? ORDER BY seq DESC LIMIT ?",
+            (task_id, limit),
+        )
+        items = [dict(r) for r in reversed(list(rows or []))]
+    else:
+        items = await store.list_activity(task_id, after_seq=after_seq, limit=limit)
     return {"items": items, "last_seq": items[-1]["seq"] if items else after_seq}
 
 
