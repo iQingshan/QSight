@@ -502,8 +502,19 @@ _ID_KEY_RE = re.compile(
 )
 _PATH_ID_RE = re.compile(
     r"^(?:\d{1,15}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|"
-    r"(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,40}|[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9]{1,8}|"
+    r"[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9]{1,8}|"
     r"(?:test|canary)[_-][A-Za-z0-9_-]{1,40})$"
+)
+
+# POST/PATCH endpoints whose names are read/query verbs are business reads even
+# though the transport method is POST (common in Java/Spring APIs).  They must
+# not be mistaken for mass writes merely because the path contains version
+# numbers or IDs.  Credential/delete/overwrite checks run before this rule.
+_READONLY_ACTION_RE = re.compile(
+    r"(?i)(?:^|[/_.-])(?:get|list|search|query|check|recent|usage|detail|info|view|"
+    r"fetch|read|count|stat|lookup|load|find|query)[A-Za-z0-9_-]*"
+    r"|(?:^|[/_.-])(?:get|list|search|query|check|recent|usage|detail|info|view|"
+    r"fetch|read|count|stat|lookup|load|find)[A-Z_0-9-]*"
 )
 
 
@@ -963,6 +974,19 @@ def _assess_http_request(
                 is_mass=bool(want_mass) if want_mass is not None else (base_n > 1),
                 state_changing=True,
                 reasons=("命中 overwrite/replace/import 语义",),
+            )
+        # Business read via POST/PATCH (e.g. /SearchV2Api/getYongHuXinXi,
+        # /api/ZZJApi/YYT_GetRecent7DaysUsage): method alone is not evidence of
+        # mutation.  Keep Agent capability intact for read-only queries.
+        if _READONLY_ACTION_RE.search(path) and not _MASS_RE.search(unq):
+            return mk(
+                Impact.READ_ONLY,
+                "http_read_post",
+                f"POST/PATCH 只读查询（{path.rsplit('/', 1)[-1][:48]}）",
+                objs=1,
+                is_mass=False,
+                state_changing=False,
+                reasons=("路径命中查询/读取动作，未命中写入/删除/凭据语义",),
             )
         mass_like = (
             bool(_MASS_RE.search(unq))
