@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -21,6 +22,71 @@ from pydantic import BaseModel, Field
 
 from qsight.core import ledger as ledger_mod
 from qsight.core import tls_native as _tls_native
+
+
+#: Bundled information-gathering dictionaries (wordlists/*.txt).
+WORDLIST_PROFILES: dict[str, str] = {
+    "auto": "dir-9.6k.txt",
+    "dir": "dir-9.6k.txt",
+    "backup": "Backup-5.7k.txt",
+    "backup-large": "Backup-4.2w.txt",
+    "admin": "admindir-1.2w.txt",
+    "php": "php-3.2k.txt",
+    "spring": "spring-0.4k.txt",
+    "spring-small": "xiaotc-spring-0.3k.txt",
+    "jsp": "jsp-4.2k.txt",
+    "asp": "asp-2.6k.txt",
+    "aspx": "aspx-4.8w.txt",
+    "editor": "editor-4.5k.txt",
+    "wordpress": "xiaotc-wordpress-7.7k.txt",
+    "weblog": "xiaotc-weblog-2.5k.txt",
+    "phpmyadmin": "xiaotc-phpmyadmin-6.4k.txt",
+}
+
+
+def _wordlist_dirs(settings: Any = None) -> list[Path]:
+    dirs: list[Path] = []
+    env = str(os.environ.get("QS_WORDLIST_DIR") or "").strip()
+    if env:
+        dirs.append(Path(env))
+    # data/wordlists is the operator override; bundled project wordlists/ is the default.
+    if settings is not None:
+        with contextlib.suppress(Exception):
+            dirs.append(Path(settings.data_dir) / "wordlists")
+    dirs.append(Path(__file__).resolve().parents[2] / "wordlists")
+    dirs.append(Path.cwd() / "wordlists")
+    out: list[Path] = []
+    for d in dirs:
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def wordlist_profiles(settings: Any = None) -> list[dict[str, Any]]:
+    """Available curated profiles (name -> file / path / words) for prompt hints."""
+    out: list[dict[str, Any]] = []
+    dirs = _wordlist_dirs(settings)
+    for name, filename in WORDLIST_PROFILES.items():
+        path = next((d / filename for d in dirs if (d / filename).is_file()), None)
+        out.append({"profile": name, "file": filename,
+                    "path": str(path) if path else "",
+                    "available": bool(path)})
+    return out
+
+
+def read_wordlist_profile(profile: str, settings: Any = None) -> tuple[list[str], str, str]:
+    """Return (words, file_name, resolved_path); empty words if profile unavailable."""
+    name = str(profile or "auto").strip().lower() or "auto"
+    filename = WORDLIST_PROFILES.get(name)
+    if not filename:
+        return [], "", ""
+    for d in _wordlist_dirs(settings):
+        f = d / filename
+        if f.is_file():
+            words = [w.strip() for w in f.read_text(encoding="utf-8", errors="ignore").splitlines()
+                     if w.strip() and not w.startswith("#")]
+            return words, filename, str(f)
+    return [], filename, ""
 
 
 class SubfinderArgs(BaseModel):
@@ -51,7 +117,8 @@ class NucleiArgs(BaseModel):
 
 class FfufArgs(BaseModel):
     url: str = Field(description="目标 URL，FUZZ 关键字处会被替换，如 http://h/FUZZ")
-    wordlist: str = Field(default="", description="字典路径；空=用内置小字典（常见路径/文件名）")
+    profile: str = Field(default="auto", description="字典档位：auto/dir/backup/admin/php/spring/jsp/asp/aspx/editor/wordpress/weblog/phpmyadmin；空=auto")
+    wordlist: str = Field(default="", description="自定义字典路径（优先于 profile）；空=用内置/项目 wordlists 字典")
     method: str = Field(default="GET")
     extensions: str = Field(default="", description="追加扩展名，如 php,html,txt")
     filter_status: str = Field(default="404", description="过滤掉这些状态码，逗号分隔")
@@ -99,10 +166,15 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
         return {"status": int(r.status_code), "headers": dict(r.headers),
                 "text": text, "url": str(r.url), "ms": ms}
 
-    def _load_words() -> list[str]:
-        """爆破字典：优先工作区 wordlists/common.txt，其次常见路径内置表。"""
+    def _load_words(profile: str = "") -> list[str]:
+        """爆破字典：项目 wordlists 档位 / data/wordlists 覆盖 / 内置小表。"""
+        if profile:
+            words, _fn, _path = read_wordlist_profile(
+                profile, getattr(ctx, "settings", None))
+            if words:
+                return words
         base = Path(ctx.settings.data_dir if ctx.settings else Path.cwd()) / "wordlists"
-        for name in ("common.txt", "dicc.txt", "raft-small-words.txt"):
+        for name in ("common.txt", "dicc.txt", "raft-small-words.txt", "dir-9.6k.txt"):
             f = base / name
             if f.is_file():
                 with contextlib.suppress(Exception):
@@ -110,7 +182,15 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
                                                              errors="ignore").splitlines()]
                     words = [w for w in words if w and not w.startswith("#")]
                     if words:
-                        return words[:5000]
+                        return words
+        bundled = Path(__file__).resolve().parents[2] / "wordlists" / "dir-9.6k.txt"
+        if bundled.is_file() and not profile:
+            with contextlib.suppress(Exception):
+                words = [w.strip() for w in bundled.read_text(
+                    encoding="utf-8", errors="ignore").splitlines()
+                    if w.strip() and not w.startswith("#")]
+                if words:
+                    return words
         return [
             "admin", "login", "api", "static", "assets", "uploads", "backup", "config",
             "db", "test", "dev", "old", "tmp", "logs", "robots.txt", "sitemap.xml",
@@ -283,7 +363,8 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
         lines.append("\n注意：命中只是线索。report_finding 前必须自己用 http_request 再打一次确认。")
         return "\n".join(lines)
 
-    async def ffuf_scan(url: str = "", wordlist: str = "", method: str = "GET",
+    async def ffuf_scan(url: str = "", profile: str = "auto", wordlist: str = "",
+                        method: str = "GET",
                         extensions: str = "", filter_status: str = "404",
                         threads: int = 40, timeout_s: int = 180) -> str:
         """字典爆破（Python 内实现）：自动识别软 404，按状态+长度分组，离群先看。"""
@@ -291,11 +372,16 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
 
         if not url:
             return "ERROR: 需要 url（含 FUZZ，如 http://h/FUZZ）"
-        words = _load_words()
+        words = _load_words("" if wordlist else (profile or "auto"))
+        if not words:
+            return (f"ERROR: 字典档位 {profile!r} 不存在；可用档位："
+                    + ", ".join(sorted(WORDLIST_PROFILES)))
         if wordlist:
             with contextlib.suppress(Exception):
                 words = [w.strip() for w in Path(wordlist).read_text(
-                    encoding="utf-8", errors="ignore").splitlines() if w.strip()][:5000]
+                    encoding="utf-8", errors="ignore").splitlines() if w.strip()]
+        if not words:
+            return "ERROR: 字典为空；检查 wordlist 路径或改 profile"
         res = await arsenal.brute_paths(
             _arsenal_fetch, url, words, method=method, extensions=extensions,
             filter_status=filter_status, concurrency=min(int(threads or 24), 40),
@@ -358,7 +444,9 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
          SubfinderArgs, subfinder_enum),
         ("nuclei_scan", "模板化漏洞扫描（nuclei 二进制，走记录代理）。命中只是线索，需自行复现。",
          NucleiArgs, nuclei_scan),
-        ("ffuf_scan", "字典爆破（Python 内实现，自动识别软 404，按状态+长度分组）。",
+        ("ffuf_scan", "路径/目录字典发现（Python 内实现，自动软404识别，按状态+长度分组）。"
+                      "内置项目 wordlists：profile=auto(通用9.6k)/backup/admin/php/spring/jsp/asp/aspx/"
+                      "editor/wordpress/weblog/phpmyadmin；web 首轮侦察建议先 auto，再按指纹跟进。",
          FfufArgs, ffuf_scan),
         ("dalfox_scan", "XSS 参数探测（Python 内实现：反射/上下文/DOM sink 线索）。",
          DalfoxArgs, dalfox_scan),

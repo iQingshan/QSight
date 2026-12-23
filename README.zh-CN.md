@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 ![QSight — Evidence-first autonomous security assessment](./assets/banner.svg)
 
@@ -409,6 +409,7 @@ qsight/
 │   ├── security/           # 守卫、策略、脱敏
 │   └── reports/            # 报告生成
 ├── skills/                 # 领域 skill cards
+├── wordlists/               # curated web directory dictionaries (DirDict profiles)
 ├── prompts/                # 可编辑提示模板
 ├── web/                    # Next.js 源码 + 静态 out/
 ├── dist/                   # Beta 发行包
@@ -473,3 +474,4 @@ Roadmap 与已知边界在文档与发行说明中持续更新。
 [![AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-4f46e5?style=flat-square)](https://www.gnu.org/licenses/agpl-3.0.html)
 
 </div>
+

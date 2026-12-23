@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 ![QSight — Evidence-first autonomous security assessment](./assets/banner.svg)
 
@@ -409,6 +409,7 @@ qsight/
 │   ├── security/           # guards, policy, redaction
 │   └── reports/            # report generation
 ├── skills/                 # domain skill cards
+├── wordlists/               # curated web directory dictionaries (DirDict profiles)
 ├── prompts/                # editable prompt templates
 ├── web/                    # Next.js source + static out/
 ├── dist/                   # signed beta release archives
@@ -473,3 +474,4 @@ Roadmap and known boundaries are tracked in the docs and release notes.
 [![AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-4f46e5?style=flat-square)](https://www.gnu.org/licenses/agpl-3.0.html)
 
 </div>
+

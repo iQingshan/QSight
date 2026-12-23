@@ -27,3 +27,13 @@ Upstream reference: https://github.com/Autumn-27/ARTEX
 - 不执行未经审批的高影响动作；
 - **批量/高影响破坏性动作受安全围栏管理**（默认 high 自主档：单对象、非批量破坏性动作可在配额内自主执行；批量/多对象/高影响凭据变更仍需精确审批）（批量删除/改密/更新、覆盖上传、DROP/DELETE/rm、破坏性 RCE、循环/并发批量写）：返回 `[已拦·安全围栏]` 时不要原样重试；改用只读/布尔/时间 oracle 或**单对象 canary**，批量写需操作员显式 `allow_mass` 授权，且不要换参数/换工具/循环绕过；
 - 不输出“我做了”但工具没有记录的动作。
+
+## Web 常规信息收集 / 路径发现
+
+- 对 Web 目标先做被动入口发现：`discover_endpoints`、`harvest_frontend`、首页/JS/robots/sitemap。
+- 若入口稀疏、SPA、或怀疑存在后台/备份/配置/上传/编辑器/框架隐藏面，**必须主动调用 `ffuf_scan`**：
+  - 首轮：`ffuf_scan(url="http://target/FUZZ", profile="auto")`（内置 `dir-9.6k.txt`）；
+  - 按指纹/结果跟进：`backup`（备份/git/.env）、`admin`（管理面）、`php`/`spring`/`jsp`/`asp`/`aspx`、`editor`、`wordpress`、`weblog`、`phpmyadmin`；
+  - 大字典（`backup-large`、`aspx`）只在聚焦扫描且预算足够时使用。
+- 扫到 200/30x 或长度离群路径后，用 `http_request` 读内容、`insert_assets` 登记、必要时验证/写 finding；**不要只扫不验证**。
+- 常规信息收集不是只依赖 JS：被动发现 + 主动字典发现 + 参数/技术探测，三者互补。

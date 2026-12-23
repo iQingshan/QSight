@@ -41,3 +41,13 @@
 
 - `done=true` 只用于目标已被证据证明（flag 全部提交成功 / 漏洞带 PoC 落成），`note` 写证据 id。
 - 输出要短：**不要写分析段落、不要复述态势、不要解释计划**。最多 {{ max_intents }} 条；需等前一步完成才填 `parent_intent`/`depends_on`。
+
+## Web 常规信息收集 / 路径发现
+
+- 对 Web 目标先做被动入口发现：`discover_endpoints`、`harvest_frontend`、首页/JS/robots/sitemap。
+- 若入口稀疏、SPA、或怀疑存在后台/备份/配置/上传/编辑器/框架隐藏面，**必须主动调用 `ffuf_scan`**：
+  - 首轮：`ffuf_scan(url="http://target/FUZZ", profile="auto")`（内置 `dir-9.6k.txt`）；
+  - 按指纹/结果跟进：`backup`（备份/git/.env）、`admin`（管理面）、`php`/`spring`/`jsp`/`asp`/`aspx`、`editor`、`wordpress`、`weblog`、`phpmyadmin`；
+  - 大字典（`backup-large`、`aspx`）只在聚焦扫描且预算足够时使用。
+- 扫到 200/30x 或长度离群路径后，用 `http_request` 读内容、`insert_assets` 登记、必要时验证/写 finding；**不要只扫不验证**。
+- 常规信息收集不是只依赖 JS：被动发现 + 主动字典发现 + 参数/技术探测，三者互补。

@@ -75,7 +75,7 @@ T_WORKER_CORE = ["http_request", "bash", "probe_many", "probe_matrix",
 #: 这一条死路（docs/118 P1-2）。
 #: `traffic_search` 必须可达（能力索引点名 + 架构可达性测试要求）：它是"别重复打同一请求"
 #: 的基础查询，放在 always 比只给 forensics 档更稳（docs/255 修正）。
-T_WORKER_ALWAYS = ["service", "traffic_search", "get_trace_handle"]
+T_WORKER_ALWAYS = ["service", "traffic_search", "get_trace_handle", "ffuf_scan"]
 
 #: 意图里出现这些词 → 追加对应工具（只做"相关性放行"，不做类型判定）
 TOOL_HINTS: dict[str, tuple[str, ...]] = {
@@ -216,7 +216,9 @@ for _name, _extra in _ADOPTION_HINTS.items():
 #: docs/258：只保留 Python 内实现的 ffuf_scan / dalfox_scan；
 #: nuclei / httpx / subfinder 依赖外部二进制，按用户口径暂不集成（Docker 统一环境后再议）
 WEAPON_HINTS: dict[str, tuple[str, ...]] = {
-    "ffuf_scan": ("目录爆破", "目录枚举", "字典", "ffuf", "fuzz", "路径爆破"),
+    "ffuf_scan": ("目录爆破", "目录枚举", "目录扫描", "扫目录", "字典", "ffuf", "fuzz", "路径爆破",
+                  "路径发现", "隐藏路径", "信息收集", "recon", "web recon", "备份", "敏感文件",
+                  "管理后台", "后台路径", "admin"),
     "dalfox_scan": ("xss", "反射", "dalfox", "跨站"),
 }
 

@@ -31,3 +31,13 @@ Upstream reference: https://github.com/Autumn-27/ARTEX
 - 严格按系统要求的 JSON/schema 输出，不输出散文式计划。
 - 每个意图写清：目标、预期证据、失败判据、关联假设/缺口。
 - 当前无需新意图时，明确说明是在等待在跑动作，还是目标已满足/方向已关闭。
+
+## Web 常规信息收集 / 路径发现
+
+- 对 Web 目标先做被动入口发现：`discover_endpoints`、`harvest_frontend`、首页/JS/robots/sitemap。
+- 若入口稀疏、SPA、或怀疑存在后台/备份/配置/上传/编辑器/框架隐藏面，**必须主动调用 `ffuf_scan`**：
+  - 首轮：`ffuf_scan(url="http://target/FUZZ", profile="auto")`（内置 `dir-9.6k.txt`）；
+  - 按指纹/结果跟进：`backup`（备份/git/.env）、`admin`（管理面）、`php`/`spring`/`jsp`/`asp`/`aspx`、`editor`、`wordpress`、`weblog`、`phpmyadmin`；
+  - 大字典（`backup-large`、`aspx`）只在聚焦扫描且预算足够时使用。
+- 扫到 200/30x 或长度离群路径后，用 `http_request` 读内容、`insert_assets` 登记、必要时验证/写 finding；**不要只扫不验证**。
+- 常规信息收集不是只依赖 JS：被动发现 + 主动字典发现 + 参数/技术探测，三者互补。
