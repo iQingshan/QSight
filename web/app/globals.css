@@ -1583,3 +1583,102 @@ input, textarea, select { background: color-mix(in srgb, var(--surface) 92%, var
   }
   .goalbar { padding: 14px; }
 }
+
+/* ==========================================================================
+   MacBook Air / compact laptop viewport fit (13" 1280-1440 x 780-900)
+   - App shell uses the visual viewport; sidebar and main scroll independently
+   - Sidebar never pushes its top out of view; chat fills the usable height
+   - Composer stays anchored at the bottom of the chat card
+   ========================================================================== */
+html, body { height: 100%; }
+.layout {
+  height: 100dvh;
+  min-height: 100dvh;
+  overflow: hidden;
+  align-items: stretch;
+}
+.sidebar {
+  height: 100dvh;
+  max-height: 100dvh;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  flex-shrink: 0;
+}
+.sidebar::-webkit-scrollbar { width: 6px; }
+.main {
+  height: 100dvh;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding-bottom: 28px;
+}
+.main-content { min-height: 0; }
+
+.chat-wrap {
+  height: calc(100dvh - 168px);
+  min-height: 360px;
+  align-items: stretch;
+}
+.chat-wrap > .card {
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.chat-wrap .chat-sessions { flex: 1; min-height: 0; overflow-y: auto; }
+.chat-panel .chat-feed { min-height: 0; }
+.composer {
+  flex: 0 0 auto;
+  align-items: flex-end;
+  position: sticky;
+  bottom: 0;
+  background: var(--surface);
+}
+.composer textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  height: 44px;
+  max-height: 120px;
+  resize: vertical;
+}
+.composer button {
+  flex: 0 0 auto;
+  height: 44px;
+  min-width: 78px;
+  align-self: flex-end;
+  white-space: nowrap;
+}
+
+@media (max-width: 1180px) {
+  .main { padding-left: 18px; padding-right: 18px; }
+  .topbar { margin-left: -18px; margin-right: -18px; padding-left: 18px; padding-right: 18px; }
+  .chat-wrap { grid-template-columns: 200px minmax(0, 1fr); gap: 12px; }
+}
+
+/* Short laptop displays: tighten chrome so the whole nav fits or scrolls
+   inside the sidebar without clipping the brand / top items. */
+@media (max-height: 860px) and (min-width: 861px) {
+  .sidebar { padding-top: 14px; padding-bottom: 10px; gap: 2px; }
+  .brand { padding-bottom: 10px; }
+  .nav-group { margin-top: 4px; }
+  .nav-group-title { padding-bottom: 3px; }
+  .nav-item { padding-top: 7px; padding-bottom: 7px; }
+  .sidebar-foot { gap: 6px; padding-top: 8px; }
+  .sidebar-foot .agent-card { padding: 8px 10px; }
+  .sidebar-foot .agent-card .row { margin-top: 3px !important; }
+  .main-content { padding-top: 16px; }
+  .topbar { height: 52px; margin-bottom: 12px; }
+  .page-head { margin-bottom: 12px; }
+  .chat-wrap { height: calc(100dvh - 150px); }
+}
+
+@media (max-height: 700px) and (min-width: 861px) {
+  .chat-wrap { height: calc(100dvh - 140px); min-height: 320px; }
+  .page-head .sub { display: none; }
+  .sidebar-foot .agent-card { display: none; }
+}
