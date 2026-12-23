@@ -159,6 +159,14 @@ async def target_epoch(store: Any, task_id: str) -> str:
         _cov = await _cm.planner_context(store, task_id, limit=8, max_chars=1800)
         if _cov:
             out = (out + "\n\n" + _cov) if out else ("\n\n" + _cov)
+    # 目录扫描是可选高噪声工具：由观察自动给出 scan/defer/skip 决策，
+    # 先 JS/被动、先验证 pending finding；WAF/429 时默认不扫。
+    with contextlib.suppress(Exception):
+        from qsight.core import recon_discovery as _rd
+
+        _dir_decision = await _rd.planner_context(store, task_id, max_chars=1200)
+        if _dir_decision:
+            out = (out + "\n\n" + _dir_decision) if out else ("\n\n" + _dir_decision)
     return out
 
 

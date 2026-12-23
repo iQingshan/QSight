@@ -208,3 +208,4 @@
   - 同一 URL+扫描身份（profile 或 words 内容 hash）不重复，任务最多 6 次扫描。
 - Worker 只执行 intent 里明确规划的 `ffuf_scan(...)`；intent 未规划时不要自行扫目录，只做被动发现/基线/参数验证。
 - 扫到 200/30x 或长度离群路径后，用 `http_request` 读内容、`insert_assets` 登记、必要时验证/写 finding；不要只扫不验证。
+- 每轮 planner 先读 `## 目录扫描决策（自动评估）`（scan/defer/skip）；worker 只执行计划内的扫描；确需覆盖 defer/skip 必须传 `override=true` 并在 `basis` 写清观察依据。

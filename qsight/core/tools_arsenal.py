@@ -121,6 +121,7 @@ class FfufArgs(BaseModel):
     profile: str = Field(default="", description="预置字典档位：dir/backup/admin/php/spring/jsp/asp/aspx/editor/wordpress/weblog/phpmyadmin；与 words 二选一")
     words: list[str] = Field(default_factory=list, description="执行者根据 JS 路由/端点/指纹自行生成的候选路径；优先于 profile，如 ['backup','api/v1','admin/login']")
     basis: str = Field(default="", description="规划依据：为什么扫、目标指纹/已发现入口、期望证据、预算；必填")
+    override: bool = Field(default=False, description="仅在已读目录扫描决策并确认确有必要（skip/defer 仍要扫）时置 true；必须写清 basis")
     max_words: int = Field(default=2000, ge=100, le=30000, description="本次最多请求的字典行数（默认 2000；大字典需明确提高）")
     wordlist: str = Field(default="", description="自定义字典路径（优先于 profile）；空=用内置/项目 wordlists 字典")
     method: str = Field(default="GET")
@@ -371,7 +372,8 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
                         words: list[str] | None = None, max_words: int = 2000, wordlist: str = "",
                         method: str = "GET",
                         extensions: str = "", filter_status: str = "404",
-                        threads: int = 20, timeout_s: int = 120) -> str:
+                        threads: int = 20, timeout_s: int = 120,
+                        override: bool = False) -> str:
         """规划驱动的路径发现：必须有理由、明确档位/预算，不能无脑扫。
 
         Python 内实现，自动识别软 404，按状态+长度分组；同一 URL+profile 不重复扫。
@@ -398,6 +400,18 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
         if profile not in ("custom", "ai") and profile not in WORDLIST_PROFILES:
             return ("ERROR: 未知 profile；可用：" + ", ".join(sorted(WORDLIST_PROFILES)))
         max_words = max(100, min(30000, int(max_words or 2000)))
+        # 规划决策：先 JS/被动、先验证 pending finding；WAF/429 时默认不扫。
+        from qsight.core import recon_discovery as _rd
+
+        _decision = await _rd.assess(
+            ctx.store, ctx.task_id, url=url, profile=profile,
+            words=custom_words, basis=basis)
+        if _decision.get("decision") in ("skip", "defer") and not override:
+            return (f"ERROR: 目录扫描决策={_decision['decision']}：{_decision['reason']}。"
+                    f"先完成：{_decision['first']}。"
+                    "如 planner 已基于观察明确决定必须扫，请写清 basis 并传 override=true。")
+        _scan_notice = (f"[目录扫描决策={_decision['decision']} · {_decision['reason']}]"
+                        if _decision.get("decision") in ("skip", "defer") else "")
         # 目录扫描是计划内动作：同一任务同一 URL+profile 不重复；任务级最多 6 次。
         ledger_key = f"task.dir_scan_ledger.{ctx.task_id}"
         ledger = list(await ctx.store.get_setting(ledger_key, []) or [])
@@ -454,7 +468,7 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
             await ctx.store.insert_assets(ctx.task_id, [
                 {"type": "endpoint", "value": r["url"], "url": r["url"]} for r in hits[:200]])
         lines.append("\n下一步：挑 2~3 条离群结果用 http_request 读内容（别一次全读）。")
-        return "\n".join(lines)
+        return ((_scan_notice + "\n") if _scan_notice else "") + "\n".join(lines)
 
     async def dalfox_scan(url: str = "", param: str = "", payloads: list[str] | None = None,
                           blind: str = "", timeout_s: int = 240) -> str:
