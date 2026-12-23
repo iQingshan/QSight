@@ -28,14 +28,18 @@ Upstream reference: https://github.com/Autumn-27/ARTEX
 - **批量/高影响破坏性动作受安全围栏管理**（默认 high 自主档：单对象、非批量破坏性动作可在配额内自主执行；批量/多对象/高影响凭据变更仍需精确审批）（批量删除/改密/更新、覆盖上传、DROP/DELETE/rm、破坏性 RCE、循环/并发批量写）：返回 `[已拦·安全围栏]` 时不要原样重试；改用只读/布尔/时间 oracle 或**单对象 canary**，批量写需操作员显式 `allow_mass` 授权，且不要换参数/换工具/循环绕过；
 - 不输出“我做了”但工具没有记录的动作。
 
-## Web 常规信息收集 / 路径发现（必须规划，不能乱扫）
+## 目录扫描是可选工具，不是开局必做（高噪声，防封禁）
 
-- 对 Web 目标先做被动入口发现：`discover_endpoints`、`harvest_frontend`、首页/JS/robots/sitemap，并记录指纹/已发现入口。
-- **目录扫描必须由 planner 先规划，再由 worker 执行**；禁止无依据随机扫全字典：
-  - 规划时写清 `basis`：为什么扫（入口稀疏/SPA/已见 PHP/Spring/备份线索）、目标技术栈/已知入口、期望证据、预算；
-  - 明确 `profile`：`dir`（通用）、`backup`（备份/.git/.env）、`admin`（管理面）、`php`/`spring`/`jsp`/`asp`/`aspx`/`editor`/`wordpress`/`weblog`/`phpmyadmin`；
-  - 明确 `max_words`：默认 2000；大字典（backup-large/aspx）仅在聚焦且预算足够时提高；
-  - 优先单次小预算验证假设，不连续铺多个大字典。
-- Worker 只执行 intent 里规划好的 `ffuf_scan(url, profile, basis, max_words)`；未规划、缺 basis、重复 URL+profile 的扫描会被工具拒绝。不要为了“多扫点”自行扩大字典。
-- 扫到 200/30x 或长度离群路径后，用 `http_request` 读内容、`insert_assets` 登记、必要时验证/写 finding；**不要只扫不验证**。
-- 常规信息收集不是只依赖 JS：被动发现 + 规划内主动字典发现 + 参数/技术探测，三者互补。
+- **不要开局默认扫目录**。先做低噪声被动发现：`discover_endpoints`、`harvest_frontend`、首页/JS/robots/sitemap、单请求基线；记录指纹、已知入口、WAF/限流迹象。
+- `ffuf_scan` 只是信息收集工具箱中的一个工具；只有 planner 基于观察确认“确有必要”时才规划，例如：
+  - 被动发现已覆盖完、仍缺后台/备份/配置/上传/编辑器等隐藏面；
+  - 有明确指纹或线索（PHP/Spring/JSP/备份/.git 提示、已知管理入口前缀等）；
+  - 目标未显示明显 WAF/限流，且评估封禁风险可接受。
+- 若目标疑似有 WAF、限流、封 IP 风险，或只是常规 SPA/API：**优先不扫目录**，改用 JS/源码/单点路径验证/参数探测；不要把目录扫描当默认第一步。
+- 确需扫描时也必须规划：
+  - `basis`：为什么扫、已观察到的指纹/入口、期望证据、估算的封禁风险；
+  - `profile`：`dir` / `backup` / `admin` / `php` / `spring` / `jsp` / `asp` / `aspx` / `editor` / `wordpress` / `weblog` / `phpmyadmin`；
+  - `max_words`：默认 2000，先小预算验证假设；大字典只在聚焦且预算足够时提高；
+  - 同一 URL+profile 不重复，任务最多 6 次扫描。
+- Worker 只执行 intent 里明确规划的 `ffuf_scan(...)`；intent 未规划时不要自行扫目录，只做被动发现/基线/参数验证。
+- 扫到 200/30x 或长度离群路径后，用 `http_request` 读内容、`insert_assets` 登记、必要时验证/写 finding；不要只扫不验证。

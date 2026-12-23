@@ -75,7 +75,7 @@ T_WORKER_CORE = ["http_request", "bash", "probe_many", "probe_matrix",
 #: 这一条死路（docs/118 P1-2）。
 #: `traffic_search` 必须可达（能力索引点名 + 架构可达性测试要求）：它是"别重复打同一请求"
 #: 的基础查询，放在 always 比只给 forensics 档更稳（docs/255 修正）。
-T_WORKER_ALWAYS = ["service", "traffic_search", "get_trace_handle", "ffuf_scan"]
+T_WORKER_ALWAYS = ["service", "traffic_search", "get_trace_handle"]
 
 #: 意图里出现这些词 → 追加对应工具（只做"相关性放行"，不做类型判定）
 TOOL_HINTS: dict[str, tuple[str, ...]] = {
