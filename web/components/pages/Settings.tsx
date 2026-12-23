@@ -426,17 +426,16 @@ function SecurityPanel({ settings, readonly, onSave }: { settings: Record<string
       </Card>
       <Card title="OAST 带外回连">
         <div className="field">
-          <span className="label">回调基地址（目标必须能访问到本服务）</span>
+          <span className="label">回调基地址 · 目标需能访问</span>
           <div className="row" style={{ gap: 8, alignItems: "stretch" }}>
-            <input value={oast} placeholder="http://<目标可达的 IP 或域名>:8787"
+            <input value={oast} placeholder="http://<IP 或域名>:8787"
                    onChange={(e) => setOast(e.target.value)} />
             <button type="button" className="primary" onClick={() => onSave({ oast_base_url: oast.trim() })}>
-              保存 OAST 配置
+              保存
             </button>
           </div>
-          <div className="hint" style={{ marginTop: 8 }}>
-            保存后立即热更新，写入后台配置；SSRF / XXE / 盲打使用的 <code>oast_new</code> 回连地址会切换到此地址。
-            公网目标需要公网 IP / 域名或端口转发；保存后可打开 <code>/oast/preflight</code> 验证本机可达性。
+          <div className="hint" style={{ marginTop: 6 }}>
+            保存即生效 · 公网目标需公网地址或端口转发 · 自检 <code>/oast/preflight</code>
           </div>
         </div>
       </Card>
