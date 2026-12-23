@@ -438,11 +438,13 @@ export default function TaskDetail({ id }: { id: string }) {
   );
 
   const doSteer = async () => {
-    if (!lastIntent || !steer.trim()) return;
+    if (!steer.trim()) return;
     try {
-      await api.steer(id, lastIntent.id, steer.trim());
+      // 0 = 任务级纠偏：后端会暂停全部旧意图并让 planner 按纠偏重新规划，
+      // 不要求用户先打开“探索图”或选中某条意图。
+      await api.steer(id, lastIntent?.id ?? 0, steer.trim());
       setSteer("");
-      push("ok", "已注入纠偏指令");
+      push("ok", "已暂停旧意图并按纠偏重新规划");
     } catch (e) { push("err", String(e)); }
   };
 
@@ -547,8 +549,8 @@ export default function TaskDetail({ id }: { id: string }) {
           ))}
         </div>
         <div className="row" style={{ gap: 8 }}>
-          <input value={steer} placeholder="对最近一条意图注入纠偏指令…" onChange={(e) => setSteer(e.target.value)}
-            style={{ width: 300 }} onKeyDown={(e) => e.key === "Enter" && doSteer()} />
+          <input value={steer} placeholder="输入纠偏：暂停全部旧意图，按纠偏重新规划…" onChange={(e) => setSteer(e.target.value)}
+            style={{ width: 360, maxWidth: "100%" }} onKeyDown={(e) => e.key === "Enter" && doSteer()} />
           <button onClick={doSteer} disabled={!steer.trim()}><Icon name="arrow" size={14} /> 纠偏</button>
         </div>
       </div>

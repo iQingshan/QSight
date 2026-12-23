@@ -887,10 +887,73 @@ class Manager:
             self._tasks.pop(runner.task_id, None)
 
     async def steer(self, task_id: str, intent_id: int, message: str) -> bool:
-        ok = await self.runner(task_id).steer(intent_id, message)
+        """用户纠偏：暂停全部旧意图、关闭旧主线，然后把纠偏交给 planner 重新规划。
+
+        旧的实现只把一段 `plan_note` 塞进当前图状态，既不暂停其他意图，
+        也不保证 planner 会读到；而且 UI 在未打开探索图时根本没有 intent_id，
+        点击“纠偏”会直接静默返回。现在改为明确的任务级纠偏流程。
+        """
+        msg = str(message or "").strip()[:1000]
+        if not msg:
+            return False
+        task = await self.store.get_task(task_id)
+        if not task:
+            return False
+        from qsight.core import runtime_hints as _rh
+
+        # 1) 暂停所有未终态意图（open / running / paused），标记 user_steer，
+        #    防止旧方向继续被派发或被主线恢复逻辑重新拉起。
+        rows = await self.store._fetchall(
+            "SELECT id, state, payload FROM exploration_nodes WHERE task_id=?"
+            " AND kind='intent' AND state IN ('open','running','paused')", (task_id,))
+        paused = 0
+        now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+        for row in rows or []:
+            with contextlib.suppress(Exception):
+                payload = {}
+                with contextlib.suppress(Exception):
+                    payload = json.loads(row["payload"] or "{}") or {}
+                payload.update({
+                    "paused_by": "user_steer",
+                    "paused_reason": "user_steer",
+                    "paused_at": now,
+                    "steer_message": msg[:500],
+                })
+                await self.store.update_node(
+                    int(row["id"]), state="paused", payload=payload,
+                    detail="用户纠偏：暂停旧意图，等待按纠偏重新规划")
+                paused += 1
+        # 2) 关闭旧主线，避免旧 active mainline 的门禁继续暂停新纠偏意图。
+        with contextlib.suppress(Exception):
+            from qsight.core import exploit_builder as _eb_steer
+
+            await _eb_steer.close_mainline(
+                self.store, task_id,
+                reason=f"user_steer: {msg[:160]}", outcome="replanned")
+        # 3) 持久化纠偏（重启后也可见）+ 当轮 runtime hint。
+        key = f"task.user_corrections.{task_id}"
+        corrections = list(await self.store.get_setting(key, []) or [])
+        corrections.append(msg[:1000])
+        await self.store.set_setting(key, corrections[-8:])
+        _rh.add_hint(task_id, f"用户纠偏：{msg}\n"
+                              "（旧意图已全部暂停、旧主线已关闭；请只根据纠偏重新规划，"
+                              "不要再派旧方向。）")
+        await self.store.add_activity(
+            task_id, 0, 0, "system", "用户纠偏：暂停旧意图并重新规划",
+            f"暂停 {paused} 条 open/running/paused 意图；旧主线关闭；"
+            f"纠偏内容：{msg[:500]}", kind="system")
         await self.store.audit("task.steer", {"task_id": task_id, "intent_id": intent_id,
-                                              "message": message})
-        return ok
+                                              "message": msg, "paused": paused})
+        # 4) 取消当前执行并重新进入规划（无活跃意图时 resume 会从 plan 重新开始）。
+        rt = self._runners.get(task_id)
+        if rt is not None and str(task.get("status") or "") == "running":
+            with contextlib.suppress(Exception):
+                await rt.pause()
+        if str(task.get("status") or "") in {"done", "failed"}:
+            await self.store.set_task_status(task_id, "stopped", reason="user_steer_replan")
+        with contextlib.suppress(Exception):
+            await self.resume(task_id)
+        return True
 
     # ------------------------------------------------------------------ #
     # 对话 Agent

@@ -2062,6 +2062,17 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         if _converge:
             ctx.extra.setdefault("task_memo", {})["converge"] = True
         hints = _take_hints(task_id)
+        # 用户纠偏：持久化的纠偏内容在下一轮 plan 消费一次；旧意图已暂停，
+        # 旧主线已关闭，planner 必须按纠偏重新规划。
+        try:
+            _corr = list(await store.get_setting(f"task.user_corrections.{task_id}", []) or [])
+            if _corr:
+                hints = list(hints) + [
+                    f"用户纠偏（旧意图已暂停；必须只按此重新规划）: {c}" for c in _corr
+                ]
+                await store.set_setting(f"task.user_corrections.{task_id}", [])
+        except Exception:
+            pass
         # 技术栈指纹 → 已知打法：直接从已确认事实里识别，避免 planner 反复盲猜路径
         fact_blob = " ".join(
             f"{f.summary} {f.detail or ''}" for f in ov.recent_facts[-12:]) or ""
