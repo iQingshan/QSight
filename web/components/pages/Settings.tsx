@@ -383,6 +383,8 @@ function ModelsPanel({ profiles, onSaved }: { profiles: Record<string, unknown>[
 function SecurityPanel({ settings, readonly, onSave }: { settings: Record<string, unknown>; readonly: Record<string, string>; onSave: (p: Record<string, unknown>) => void }) {
   const b = (k: string) => Boolean(settings[k]);
   const n = (k: string) => Number(settings[k] ?? 0);
+  const [oast, setOast] = useState(String(settings.oast_base_url ?? ""));
+  useEffect(() => setOast(String(settings.oast_base_url ?? "")), [settings.oast_base_url]);
   return (
     <div className="stack">
       <Card title="访问边界">
@@ -420,6 +422,22 @@ function SecurityPanel({ settings, readonly, onSave }: { settings: Record<string
           <div><div style={{ fontSize: 13, fontWeight: 550 }}>元数据地址</div>
             <div className="muted" style={{ fontSize: 11.5 }}>169.254.169.254 等永久拒绝（代码级）</div></div>
           <span className="chip ok">已启用</span>
+        </div>
+      </Card>
+      <Card title="OAST 带外回连">
+        <div className="field">
+          <span className="label">回调基地址（目标必须能访问到本服务）</span>
+          <div className="row" style={{ gap: 8, alignItems: "stretch" }}>
+            <input value={oast} placeholder="http://<目标可达的 IP 或域名>:8787"
+                   onChange={(e) => setOast(e.target.value)} />
+            <button type="button" className="primary" onClick={() => onSave({ oast_base_url: oast.trim() })}>
+              保存 OAST 配置
+            </button>
+          </div>
+          <div className="hint" style={{ marginTop: 8 }}>
+            保存后立即热更新，写入后台配置；SSRF / XXE / 盲打使用的 <code>oast_new</code> 回连地址会切换到此地址。
+            公网目标需要公网 IP / 域名或端口转发；保存后可打开 <code>/oast/preflight</code> 验证本机可达性。
+          </div>
         </div>
       </Card>
       <Card title="沙箱">

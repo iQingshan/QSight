@@ -34,6 +34,8 @@ EDITABLE = frozenset({
     "sandbox_memory_mb", "sandbox_pids", "proxy_enabled",
     # 安全
     "allow_private_targets", "approval_ttl_s", "operator_takeover_enabled",
+    # OAST 带外回连：目标可达的回调基地址（后台设置热更新，随 target 环境变化）
+    "oast_base_url",
     # RAG
     "rag_enabled", "rag_top_k",
     # 能力：链式派生（docs/84）
