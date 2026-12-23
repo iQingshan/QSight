@@ -6,7 +6,7 @@ original names so they can be referenced directly.
 
 | Profile | File | Focus |
 |---|---|---|
-| auto / dir | dir-9.6k.txt | general web directories |
+| dir | dir-9.6k.txt | general web directories |
 | backup | Backup-5.7k.txt | backups, git/svn, config leaks |
 | backup-large | Backup-4.2w.txt | larger backup sweep |
 | admin | admindir-1.2w.txt | admin panels / management paths |
@@ -21,6 +21,6 @@ original names so they can be referenced directly.
 | weblog | xiaotc-weblog-2.5k.txt | logs |
 | phpmyadmin | xiaotc-phpmyadmin-6.4k.txt | phpMyAdmin |
 
-Usage: `ffuf_scan(url="http://target/FUZZ", profile="auto")`.
+Usage: planner chooses `profile` + `basis` + `max_words`; worker runs `ffuf_scan(url="http://target/FUZZ", profile="dir", basis="...", max_words=2000)`.
 Use `profile="backup"` / `profile="admin"` for focused follow-up sweeps.
 Use `QS_WORDLIST_DIR` or `data/wordlists/` to override with local dictionaries.
