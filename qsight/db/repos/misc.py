@@ -194,6 +194,13 @@ class MiscRepo(StoreBase):
         return out
     async def upsert_profile(self, *, name: str, provider: str, model: str, base_url: str = "",
                              api_key: str = "", role: str = "main", enabled: bool = True) -> dict:
+        # "设为默认" and edit forms do not echo the stored secret back to the
+        # browser (list_profiles hides api_key).  An empty key therefore means
+        # "keep the existing key", not "wipe the credential".
+        if not api_key:
+            prev = await self._fetchone("SELECT api_key FROM llm_profiles WHERE name=?", (name,))
+            if prev is not None:
+                api_key = str(prev["api_key"] or "")
         await self._exec(
             "INSERT INTO llm_profiles(name,provider,model,base_url,api_key,role,enabled,created_at)"
             " VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET provider=excluded.provider,"

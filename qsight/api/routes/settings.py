@@ -178,18 +178,31 @@ async def llm_test(body: LLMTestRequest, request: Request) -> dict:
     from qsight.llm.providers import build_chat_model
 
     cfg = request.app.state.settings
-    # 请求体没给就测「当前生效配置」，而不是回落到 mock
-    prov = body.provider or cfg.llm_provider
-    mdl = body.model or cfg.llm_model
-    base = body.base_url or cfg.llm_base_url
-    key = body.api_key or cfg.llm_api_key
-    if not key and body.name:
-        row = await request.app.state.store._fetchone(
-            "SELECT api_key FROM llm_profiles WHERE name=?", (body.name,))
-        key = (row["api_key"] if row else "") or ""
+    # 请求体没给就测「当前生效配置」：优先已启用的 DB profile，其次环境变量。
+    # 以前这里直接读 .env，导致刚添加的模型档案点「测试连通」仍在测旧模型。
+    explicit = any(str(x or "").strip() for x in
+                   (body.provider, body.model, body.base_url, body.api_key, body.name))
+    model = None
+    if not explicit:
+        from qsight.llm.router import resolve_model
+
+        model, meta = await resolve_model(request.app.state.store, cfg)
+        prov = str(meta.get("provider") or cfg.llm_provider)
+        mdl = str(meta.get("model") or cfg.llm_model)
+        base = ""
+    else:
+        prov = body.provider or cfg.llm_provider
+        mdl = body.model or cfg.llm_model
+        base = body.base_url or cfg.llm_base_url
+        key = body.api_key or cfg.llm_api_key
+        if not key and body.name:
+            row = await request.app.state.store._fetchone(
+                "SELECT api_key FROM llm_profiles WHERE name=?", (body.name,))
+            key = (row["api_key"] if row else "") or ""
     t0 = time.monotonic()
     try:
-        model = build_chat_model(provider=prov, model=mdl, api_key=key, base_url=base)
+        if model is None:
+            model = build_chat_model(provider=prov, model=mdl, api_key=key, base_url=base)
         resp = await asyncio.wait_for(
             model.ainvoke([HumanMessage(content="ping: reply with pong")]), timeout=20)
         text = str(getattr(resp, "content", ""))[:200]

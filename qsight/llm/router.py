@@ -44,6 +44,7 @@ async def resolve_model(
     *,
     role: str = "main",
     roles: Sequence[str] | None = None,
+    fallback_env: bool = True,
 ) -> tuple[BaseChatModel, dict]:
     """优先使用 DB 中启用的 profile（按 role），否则回落到环境配置。
 
@@ -83,6 +84,9 @@ async def resolve_model(
         _m = failover.wrap([primary] + backups, store=store, label=f"resolve:{role}")
         _mg = await probe.should_merge(settings)
         return adapters.wrap(_m, _mg), primary[1]
+
+    if not fallback_env:
+        return None, {"source": "none"}
 
     env = build_chat_model(
         provider=settings.llm_provider, model=settings.llm_model, api_key=settings.llm_api_key,
@@ -145,6 +149,25 @@ async def resolve_agent_model(store: Any, settings: Settings, cfg: dict | None =
         return await resolve_model(store, settings, role=norm_role)
 
     route = model_routing.resolve_role_route(norm_role, settings)
+    legacy_tier_profile = "planner" if route["tier"] == model_routing.TIER_STRONG else "worker"
+    roles: list[str] = []
+    for candidate in (norm_role, route["tier"], legacy_tier_profile, "main"):
+        if candidate and candidate not in roles:
+            roles.append(candidate)
+    # DB profiles added from Settings/模型配置 take precedence over the
+    # environment tier defaults (QS_PLANNER_LLM_MODEL / QS_WORKER_LLM_MODEL).
+    # Previously those env defaults were treated as "configured" and every
+    # agent silently ignored a newly-added profile until .env was edited and
+    # the service restarted.
+    prof_model, prof_meta = await resolve_model(
+        store, settings, role=norm_role, roles=roles, fallback_env=False)
+    if prof_model is not None:
+        meta = dict(prof_meta)
+        meta.setdefault("role", norm_role)
+        meta["tier"] = route["tier"]
+        meta["routing"] = "db_profile_before_env_route"
+        return prof_model, meta
+
     if route["configured"]:
         model = build_chat_model(
             provider=settings.llm_provider, model=route["model"], api_key=settings.llm_api_key,
@@ -155,14 +178,6 @@ async def resolve_agent_model(store: Any, settings: Settings, cfg: dict | None =
                        "model": route["model"], "role": route["role"],
                        "tier": route["tier"], "routing": "tier"}
 
-    # profile 匹配优先级：精确角色 → 档位 profile → 旧 planner/worker profile → main。
-    # 这样只建了旧式 ``role='planner'`` / ``role='worker'`` profile 的部署，也能让
-    # oracle/exploit 等强角色复用 planner profile、让各弱角色复用 worker profile。
-    legacy_tier_profile = "planner" if route["tier"] == model_routing.TIER_STRONG else "worker"
-    roles: list[str] = []
-    for candidate in (norm_role, route["tier"], legacy_tier_profile, "main"):
-        if candidate and candidate not in roles:
-            roles.append(candidate)
     model, meta = await resolve_model(store, settings, role=norm_role, roles=roles)
     meta = dict(meta)
     meta.setdefault("role", norm_role)
