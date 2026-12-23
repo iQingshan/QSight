@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import time
 from pathlib import Path
@@ -117,7 +118,8 @@ class NucleiArgs(BaseModel):
 
 class FfufArgs(BaseModel):
     url: str = Field(description="目标 URL，FUZZ 关键字处会被替换，如 http://h/FUZZ")
-    profile: str = Field(default="", description="字典档位：dir/backup/admin/php/spring/jsp/asp/aspx/editor/wordpress/weblog/phpmyadmin；必须由规划明确指定")
+    profile: str = Field(default="", description="预置字典档位：dir/backup/admin/php/spring/jsp/asp/aspx/editor/wordpress/weblog/phpmyadmin；与 words 二选一")
+    words: list[str] = Field(default_factory=list, description="执行者根据 JS 路由/端点/指纹自行生成的候选路径；优先于 profile，如 ['backup','api/v1','admin/login']")
     basis: str = Field(default="", description="规划依据：为什么扫、目标指纹/已发现入口、期望证据、预算；必填")
     max_words: int = Field(default=2000, ge=100, le=30000, description="本次最多请求的字典行数（默认 2000；大字典需明确提高）")
     wordlist: str = Field(default="", description="自定义字典路径（优先于 profile）；空=用内置/项目 wordlists 字典")
@@ -366,7 +368,7 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
         return "\n".join(lines)
 
     async def ffuf_scan(url: str = "", profile: str = "", basis: str = "",
-                        max_words: int = 2000, wordlist: str = "",
+                        words: list[str] | None = None, max_words: int = 2000, wordlist: str = "",
                         method: str = "GET",
                         extensions: str = "", filter_status: str = "404",
                         threads: int = 20, timeout_s: int = 120) -> str:
@@ -385,23 +387,37 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
             return ("ERROR: 目录扫描必须先规划：请填写 basis（为什么扫/指纹或已知入口/期望证据/预算），"
                     "由 planner 基于观察决定；禁止无依据随机扫目录。")
         profile = str(profile or "").strip().lower()
-        if not profile and wordlist:
+        custom_words = [str(w).strip().lstrip("/") for w in (words or []) if str(w).strip()]
+        if custom_words:
+            profile = "ai"
+        elif not profile and wordlist:
             profile = "custom"
         if not profile:
-            return ("ERROR: 必须明确 profile（dir/backup/admin/php/spring/jsp/asp/aspx/editor/"
-                    "wordpress/weblog/phpmyadmin）或自定义 wordlist；不要默认盲目扫全字典。")
-        if profile != "custom" and profile not in WORDLIST_PROFILES:
+            return ("ERROR: 必须给出预置 profile（dir/backup/admin/php/spring/jsp/asp/aspx/editor/"
+                    "wordpress/weblog/phpmyadmin）、自定义 wordlist，或执行者自行生成的 words。")
+        if profile not in ("custom", "ai") and profile not in WORDLIST_PROFILES:
             return ("ERROR: 未知 profile；可用：" + ", ".join(sorted(WORDLIST_PROFILES)))
         max_words = max(100, min(30000, int(max_words or 2000)))
         # 目录扫描是计划内动作：同一任务同一 URL+profile 不重复；任务级最多 6 次。
         ledger_key = f"task.dir_scan_ledger.{ctx.task_id}"
         ledger = list(await ctx.store.get_setting(ledger_key, []) or [])
-        if any(str(x.get("url")) == url and str(x.get("profile")) == profile for x in ledger):
+        # 自定义 AI 字典用内容 hash 作为身份：同一组词不重复，不同上下文生成的新词可以扫。
+        scan_identity = profile
+        if profile == "ai" or (profile == "custom" and not wordlist):
+            scan_identity = profile + ":" + hashlib.sha1(
+                "\n".join(custom_words or []).encode("utf-8")).hexdigest()[:12]
+        elif profile == "custom" and wordlist:
+            scan_identity = profile + ":" + str(wordlist)[:120]
+        if any(str(x.get("url")) == url and str(x.get("identity") or x.get("profile")) == scan_identity
+               for x in ledger):
             return ("ERROR: 同一 URL + profile 已执行过目录扫描；换参数/换 profile 前请先看上次结果，"
                     "不要重复请求。")
         if len(ledger) >= 6:
             return "ERROR: 本任务目录扫描预算已用尽（6 次）；请先验证已发现的离群路径，不要继续铺字典。"
-        words = _load_words("" if wordlist else profile)
+        if custom_words:
+            words = custom_words
+        else:
+            words = _load_words("" if wordlist else profile)
         if not words:
             return (f"ERROR: 字典档位 {profile!r} 不存在；可用档位："
                     + ", ".join(sorted(WORDLIST_PROFILES)))
@@ -412,7 +428,7 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
         if not words:
             return "ERROR: 字典为空；检查 wordlist 路径或改 profile"
         words = words[:max_words]
-        ledger.append({"url": url, "profile": profile, "words": len(words),
+        ledger.append({"url": url, "profile": profile, "identity": scan_identity, "words": len(words),
                        "basis": basis[:300], "ts": int(time.time())})
         await ctx.store.set_setting(ledger_key, ledger[-6:])
         res = await arsenal.brute_paths(
@@ -477,10 +493,11 @@ def _specs(ctx: Any, *, ledger_getter: Callable[[], Any]) -> list[tuple]:
          SubfinderArgs, subfinder_enum),
         ("nuclei_scan", "模板化漏洞扫描（nuclei 二进制，走记录代理）。命中只是线索，需自行复现。",
          NucleiArgs, nuclei_scan),
-        ("ffuf_scan", "规划驱动的路径/目录字典发现（Python，软404识别，按状态+长度分组）。"
-                      "必填 basis（为什么扫/指纹或入口/期望证据）和 profile；默认最多 2000 词，"
-                      "同一 URL+profile 不重复，任务最多 6 次。档位：dir/backup/admin/php/spring/jsp/"
-                      "asp/aspx/editor/wordpress/weblog/phpmyadmin。先看观察/指纹，不要无依据乱扫。",
+        ("ffuf_scan", "规划驱动的路径/目录发现（Python，软404识别，按状态+长度分组）。"
+                      "必填 basis；可用预置 profile（dir/backup/admin/php/spring/jsp/asp/aspx/editor/"
+                      "wordpress/weblog/phpmyadmin）、wordlist 路径，或执行者按观察自行生成的 words=[...]"
+                      "（JS 路由/端点/指纹词根）。默认最多 2000 词，同一 URL+扫描身份不重复，任务最多 6 次。"
+                      "AI 可自行 fuzz 字典，不必局限预置档位；先看观察/指纹，不要无依据乱扫。",
          FfufArgs, ffuf_scan),
         ("dalfox_scan", "XSS 参数探测（Python 内实现：反射/上下文/DOM sink 线索）。",
          DalfoxArgs, dalfox_scan),

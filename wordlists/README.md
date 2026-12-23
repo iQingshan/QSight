@@ -24,3 +24,9 @@ original names so they can be referenced directly.
 Usage: planner chooses `profile` + `basis` + `max_words`; worker runs `ffuf_scan(url="http://target/FUZZ", profile="dir", basis="...", max_words=2000)`.
 Use `profile="backup"` / `profile="admin"` for focused follow-up sweeps.
 Use `QS_WORDLIST_DIR` or `data/wordlists/` to override with local dictionaries.
+
+## Executor-generated dictionaries
+
+`ffuf_scan` also accepts `words=[...]` (or fixed profiles/wordlist). The executor may generate
+its own candidates from observed JS routes, endpoints, fingerprints and business words; no need
+to restrict to the bundled profiles. A `basis` and the task-level scan budget still apply.

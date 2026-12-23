@@ -52,8 +52,9 @@
 - 若目标疑似有 WAF、限流、封 IP 风险，或只是常规 SPA/API：**优先不扫目录**，改用 JS/源码/单点路径验证/参数探测；不要把目录扫描当默认第一步。
 - 确需扫描时也必须规划：
   - `basis`：为什么扫、已观察到的指纹/入口、期望证据、估算的封禁风险；
-  - `profile`：`dir` / `backup` / `admin` / `php` / `spring` / `jsp` / `asp` / `aspx` / `editor` / `wordpress` / `weblog` / `phpmyadmin`；
+  - 字典来源三选一：预置 `profile`（`dir`/`backup`/`admin`/`php`/`spring`/`jsp`/`asp`/`aspx`/`editor`/`wordpress`/`weblog`/`phpmyadmin`）、自定义 `wordlist` 路径、或执行者按观察自行生成的 `words=[...]`；
+  - **执行者可以自行 fuzz 字典**：从 JS 路由、已发现端点、路径词根、框架/业务词、常见后缀/备份扩展生成候选；不必局限预置档位；`words` 优先于 profile；
   - `max_words`：默认 2000，先小预算验证假设；大字典只在聚焦且预算足够时提高；
-  - 同一 URL+profile 不重复，任务最多 6 次扫描。
+  - 同一 URL+扫描身份（profile 或 words 内容 hash）不重复，任务最多 6 次扫描。
 - Worker 只执行 intent 里明确规划的 `ffuf_scan(...)`；intent 未规划时不要自行扫目录，只做被动发现/基线/参数验证。
 - 扫到 200/30x 或长度离群路径后，用 `http_request` 读内容、`insert_assets` 登记、必要时验证/写 finding；不要只扫不验证。
