@@ -16,4 +16,4 @@ web/*.tsbuildinfo
 docs/
 PITFALLS.md
 tmp_review/
-
+web/.next/

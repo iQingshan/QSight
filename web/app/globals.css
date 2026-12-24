@@ -1682,3 +1682,109 @@ html, body { height: 100%; }
   .page-head .sub { display: none; }
   .sidebar-foot .agent-card { display: none; }
 }
+
+/* ==========================================================================
+   Material system polish (2026-12): Matte first, restrained Glass, faint Grain.
+   One primary material per surface; parameters are explicit tokens so the
+   look stays consistent across the dark security console and the light theme.
+   ========================================================================== */
+:root {
+  --matte-sheen: linear-gradient(180deg, rgba(255, 255, 255, .72), rgba(255, 255, 255, 0) 34%);
+  --matte-hairline: rgba(12, 27, 45, .07);
+  --matte-highlight: rgba(255, 255, 255, .85);
+  --glass-bg: rgba(255, 255, 255, .70);
+  --glass-border: rgba(255, 255, 255, .58);
+  --glass-blur: 16px;
+  --glass-saturate: 150%;
+  --grain-opacity: .022;
+  --grain-size: 180px;
+}
+:root[data-theme="dark"] {
+  --matte-sheen: linear-gradient(180deg, rgba(255, 255, 255, .035), rgba(255, 255, 255, 0) 28%);
+  --matte-hairline: rgba(160, 200, 240, .075);
+  --matte-highlight: rgba(255, 255, 255, .065);
+  --glass-bg: rgba(9, 15, 25, .66);
+  --glass-border: rgba(160, 200, 240, .12);
+  --glass-blur: 18px;
+  --glass-saturate: 170%;
+  --grain-opacity: .040;
+  --grain-size: 160px;
+}
+
+/* Subtle film grain over the page background only; content remains crisp. */
+body::before {
+  content: ""; position: fixed; inset: 0; z-index: 0; pointer-events: none;
+  opacity: var(--grain-opacity);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.55'/%3E%3C/svg%3E");
+  background-size: var(--grain-size) var(--grain-size);
+  mix-blend-mode: soft-light;
+}
+.layout { position: relative; z-index: 1; }
+
+/* Cards: matte surface, hairline border, 1px top highlight instead of glow. */
+.card {
+  background: var(--matte-sheen), var(--surface) !important;
+  border-color: var(--matte-hairline) !important;
+  box-shadow: inset 0 1px 0 var(--matte-highlight), var(--shadow) !important;
+}
+.card:hover { border-color: color-mix(in srgb, var(--line-strong) 55%, var(--line)) !important; }
+:root[data-theme="dark"] .card:hover { box-shadow: inset 0 1px 0 var(--matte-highlight), 0 8px 26px -18px rgba(0,0,0,.55) !important; }
+
+/* Calm the page-level color blobs; let surfaces carry the hierarchy. */
+:root[data-theme="dark"] body {
+  background:
+    radial-gradient(820px 460px at 3% -10%, rgba(72, 155, 210, .10), transparent 64%),
+    radial-gradient(680px 400px at 100% 0%, rgba(120, 108, 210, .085), transparent 62%),
+    var(--bg);
+}
+
+/* Sidebar: matte panel that follows the dark background. */
+.sidebar {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--surface) 96%, var(--surface-2)), var(--surface)) !important;
+  box-shadow: inset -1px 0 0 var(--matte-highlight);
+}
+:root[data-theme="dark"] .sidebar { box-shadow: inset -1px 0 0 var(--matte-highlight), 12px 0 30px -30px rgba(0,0,0,.8); }
+
+/* Topbar is the only glass layer: blurred, low-contrast, 1px inner highlight. */
+.topbar {
+  background: var(--glass-bg) !important;
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border-bottom-color: var(--glass-border) !important;
+  box-shadow: inset 0 1px 0 var(--matte-highlight);
+}
+
+/* Primary action: matte accent + subtle top highlight, not a neon gradient. */
+button.primary {
+  background: var(--accent) !important;
+  border-color: color-mix(in srgb, var(--accent) 78%, #000) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.28), 0 6px 14px -10px rgba(20, 70, 110, .7) !important;
+}
+button.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, #fff) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.32), 0 8px 18px -12px rgba(20, 70, 110, .75) !important;
+}
+:root[data-theme="dark"] button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, #000) !important; }
+
+/* Chat: matte assistant bubbles, solid tinted user bubbles, no heavy glow. */
+.bubble.assistant { background: var(--matte-sheen), var(--surface-2) !important; border-color: var(--matte-hairline) !important; box-shadow: inset 0 1px 0 var(--matte-highlight); }
+.bubble.user { background: var(--accent) !important; box-shadow: inset 0 1px 0 rgba(255,255,255,.22); }
+
+/* Inputs: quiet inset surface with a clear focus ring; parameters are explicit. */
+input, textarea, select {
+  box-shadow: inset 0 1px 2px rgba(0,0,0,.06);
+  transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+}
+input:focus, textarea:focus, select:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+/* Tab pills stay matte; active tab uses a hairline and a soft lift. */
+.tab.active { background: var(--surface-2) !important; box-shadow: inset 0 1px 0 var(--matte-highlight), 0 2px 6px -4px rgba(0,0,0,.35); }
+
+/* Respect reduced motion; especially important for a runner watching live feeds. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
+}
