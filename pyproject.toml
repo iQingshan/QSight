@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qsight"
+version = "0.4.0b1"
+description = "QSight — LangGraph 驱动的自主安全测试平台（Python + Next.js）"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "AGPL-3.0" }
+dependencies = [
+  "langgraph>=1.2,<1.3",
+  "langgraph-checkpoint-sqlite>=3.0",
+  "langchain-core>=1.5,<1.6",
+  "pydantic>=2.9",
+  "pydantic-settings>=2.4",
+  "jinja2>=3.1",
+  "aiosqlite>=0.20",
+  "httpx>=0.27",
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+]
+
+[project.optional-dependencies]
+postgres = [
+  "asyncpg>=0.30",
+  "psycopg[binary]>=3.2",
+  "sqlalchemy[asyncio]>=2.0",
+  "alembic>=1.13",
+  "langgraph-checkpoint-postgres>=2.0",
+]
+proxy = ["mitmproxy>=11.0"]
+llm = [
+  "langchain-openai>=1.4",
+  "langchain-anthropic>=1.0",
+  "langchain-google-genai>=3.0",
+]
+auth = ["pyjwt>=2.9", "passlib[bcrypt]>=1.7"]
+# Intranet / AD / lateral execution primitives (ssh_exec / winrm_exec / ad_enum).
+ad = ["impacket>=0.12", "ldap3>=2.9", "paramiko>=3.4", "pywinrm>=0.5"]
+# Optional Interactsh OAST client (DNS/SMTP/HTTP callbacks); HTTP relay needs no extra deps.
+interactsh = ["python-interactsh @ git+https://github.com/theori-io/python-interactsh.git"]
+dev = [
+  "pytest>=8.3",
+  "pytest-asyncio>=0.24",
+  "respx>=0.21",
+  "ruff>=0.6",
+  "mypy>=1.11",
+]
+
+[project.scripts]
+qsight = "qsight.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["qsight*"]
+
+[tool.setuptools.package-data]
+qsight = ["db/schema.sql", "prompts/templates/*.j2"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true

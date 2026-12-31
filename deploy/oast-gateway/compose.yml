@@ -1,0 +1,115 @@
+# QSight OAST Gateway — standalone deployment (gateway + Caddy edge).
+#
+# Usage (from deploy/oast-gateway/):
+#   cp .env.example .env      # fill in domain, public base URL and API key
+#   docker compose up -d --build
+#
+# Only Caddy publishes host ports (80/443). The gateway container is reachable
+# only on the internal Docker network as gateway:8080 and never on the host.
+# The main QSight application is NOT part of this stack and must not be exposed
+# publicly; QSight only calls https://<domain>/api/v1/* outbound.
+#
+# SQLite data persists in the named volume `oast-data` (mounted at /data).
+
+name: qsight-oast
+
+services:
+  gateway:
+    build:
+      context: ../../services/oast_gateway
+      dockerfile: Dockerfile
+    image: qsight-oast-gateway:local
+    restart: unless-stopped
+    environment:
+      # Required: single API key for the management API. Compose refuses to
+      # start when it is missing/empty (fail-closed at deploy time too).
+      OAST_GATEWAY_API_KEY: ${OAST_GATEWAY_API_KEY:?set OAST_GATEWAY_API_KEY in deploy/oast-gateway/.env}
+      # Required in production: the externally reachable origin (no trailing
+      # slash, no /oast suffix). Used for callback URLs and the preflight base.
+      OAST_GATEWAY_PUBLIC_BASE_URL: ${OAST_GATEWAY_PUBLIC_BASE_URL:?set OAST_GATEWAY_PUBLIC_BASE_URL in deploy/oast-gateway/.env}
+      # SQLite inside the persistent volume (override only if you know why).
+      OAST_GATEWAY_DB_PATH: ${OAST_GATEWAY_DB_PATH:-/data/oast_gateway.sqlite3}
+      # Bind all interfaces INSIDE the container only; no host port is published.
+      OAST_GATEWAY_HOST: 0.0.0.0
+      OAST_GATEWAY_PORT: "8080"
+      OAST_GATEWAY_LOG_LEVEL: ${OAST_GATEWAY_LOG_LEVEL:-info}
+      # Optional tuning (defaults shown; see .env.example).
+      OAST_GATEWAY_TOKEN_TTL_S: ${OAST_GATEWAY_TOKEN_TTL_S:-86400}
+      OAST_GATEWAY_MAX_TTL_S: ${OAST_GATEWAY_MAX_TTL_S:-2592000}
+      OAST_GATEWAY_MAX_TOKENS: ${OAST_GATEWAY_MAX_TOKENS:-10000}
+      OAST_GATEWAY_MAX_EVENTS: ${OAST_GATEWAY_MAX_EVENTS:-500000}
+      OAST_GATEWAY_EXPIRED_GRACE_S: ${OAST_GATEWAY_EXPIRED_GRACE_S:-3600}
+    volumes:
+      - oast-data:/data
+    # Internal-only: no `ports:` mapping, never published on the host.
+    expose:
+      - "8080"
+    networks:
+      - oast-internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).read()"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      # HTTP/3 (QUIC); optional, Caddy also serves HTTP/1.1 + HTTP/2 on 443/tcp.
+      - "443:443/udp"
+    environment:
+      # Bare domain only (no scheme, no path). Caddy obtains the certificate
+      # automatically; DNS A/AAAA must point at this host and ports 80/443
+      # must be reachable from the internet.
+      OAST_GATEWAY_DOMAIN: ${OAST_GATEWAY_DOMAIN:?set OAST_GATEWAY_DOMAIN in deploy/oast-gateway/.env}
+      # Optional ACME CA override (defaults to Let's Encrypt production).
+      OAST_GATEWAY_ACME_CA: ${OAST_GATEWAY_ACME_CA:-https://acme-v02.api.letsencrypt.org/directory}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates + ACME account (keep this volume: avoids re-issuing certs).
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - edge
+      - oast-internal
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+
+networks:
+  # Public-facing network for Caddy (internet egress for ACME + inbound 80/443).
+  edge:
+    driver: bridge
+  # Private network shared only by Caddy and the gateway. `internal: true`
+  # means the gateway itself has no route to the internet: it only serves
+  # callbacks/management API and talks to its SQLite volume.
+  oast-internal:
+    internal: true
+
+volumes:
+  # SQLite database (oast_gateway.sqlite3 + WAL/SHM) — back this up.
+  oast-data:
+  # Caddy certificates / ACME account — keep across restarts.
+  caddy-data:
+  caddy-config:

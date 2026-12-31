@@ -1,0 +1,5 @@
+# Runtime dependencies for the standalone OAST gateway image.
+# Intentionally tiny: the gateway has no dependency on the main QSight app.
+fastapi>=0.115,<1.0
+uvicorn>=0.30,<1.0
+pydantic>=2.9,<3.0

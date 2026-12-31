@@ -1,0 +1,24 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.env
+data/
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+docs/
+PITFALLS.md
+tmp_review/
+web/.next/
+
+# 本地编辑/备份快照，不纳入仓库
+*.bak
+*.bak[0-9]*
+*.broken

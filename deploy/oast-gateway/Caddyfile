@@ -1,0 +1,103 @@
+# QSight OAST Gateway — Caddy edge configuration (Caddy 2.10+)
+#
+# Responsibilities:
+#   * terminate TLS for the public OAST domain (automatic Let's Encrypt certs)
+#   * serve callbacks + preflight over BOTH http:// and https:// (no forced
+#     redirect: some targets can only reach us over plain HTTP)
+#   * serve the management API (/api/*) over HTTPS only — plaintext /api/* is
+#     rejected with 403 in the HTTP vhost, so the API key never travels in clear
+#   * cap request bodies at the edge (1 MiB; the gateway itself reads only the
+#     first 64 KiB and stores the first 2000 characters)
+#   * NO access logging: there is no `log` directive anywhere on purpose, so
+#     callback tokens / paths / User-Agents are never written to access logs.
+#     (Caddy access logs are off by default; error logs still go to stderr.)
+#
+# The gateway container is never published on the host: Caddy reaches it as
+# `gateway:8080` over the internal Docker network.
+
+{
+	# No admin API listener inside the container (reload = restart container).
+	admin off
+	# Never auto-redirect HTTP to HTTPS: callbacks must work over plain HTTP too
+	# (certificate automation still runs for the HTTPS vhost below).
+	auto_https disable_redirects
+	# Optional: override the ACME CA (e.g. Let's Encrypt staging while testing).
+	# Kept as an env placeholder so the default is the production CA.
+	acme_ca {$OAST_GATEWAY_ACME_CA:https://acme-v02.api.letsencrypt.org/directory}
+}
+
+# ---------------------------------------------------------------------------
+# Plain HTTP (port 80): callbacks / preflight / healthz only.
+# Management API is refused outright — no redirect, no plaintext credentials.
+# ---------------------------------------------------------------------------
+http://{$OAST_GATEWAY_DOMAIN} {
+	@api path /api/*
+	handle @api {
+		respond "HTTPS required for /api/*" 403
+	}
+
+	request_body {
+		max_size 1MiB
+	}
+
+	header {
+		-Server
+		-X-Powered-By
+		X-Content-Type-Options "nosniff"
+	}
+
+	handle /healthz {
+		reverse_proxy gateway:8080
+	}
+	handle /o/* {
+		reverse_proxy gateway:8080
+	}
+	handle /oast/* {
+		reverse_proxy gateway:8080
+	}
+	handle {
+		respond "Not Found" 404
+	}
+}
+
+# ---------------------------------------------------------------------------
+# HTTPS (port 443): management API + callbacks + preflight + healthz.
+# ---------------------------------------------------------------------------
+{$OAST_GATEWAY_DOMAIN} {
+	request_body {
+		max_size 1MiB
+	}
+
+	header {
+		-Server
+		-X-Powered-By
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+	}
+
+	# --- Management API (QSight -> gateway, outbound HTTPS) ----------------
+	# /api/* is served over HTTPS only. To additionally restrict by source IP,
+	# add a matcher here, e.g.:
+	#   @api_allowed remote_ip 203.0.113.10/32 198.51.100.0/24
+	#   handle @api_allowed { reverse_proxy gateway:8080 }
+	#   handle /api/* { respond "Forbidden" 403 }
+	# Left open to any source by default because the main QSight install may
+	# sit behind a dynamic egress IP; the single API key is the access check.
+	handle /api/* {
+		reverse_proxy gateway:8080
+	}
+
+	# --- Public callbacks / preflight / healthz (no auth) -------------------
+	handle /healthz {
+		reverse_proxy gateway:8080
+	}
+	handle /o/* {
+		reverse_proxy gateway:8080
+	}
+	handle /oast/* {
+		reverse_proxy gateway:8080
+	}
+	handle {
+		respond "Not Found" 404
+	}
+}
