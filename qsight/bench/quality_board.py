@@ -4,10 +4,14 @@ Usage::
 
     python -m qsight.bench.quality_board --db data/qsight.db --limit 10
     python -m qsight.bench.quality_board --task t_1a2c76cf68f --task t_1a2c8096eeb --out data/bench/quality_board.md
+    python -m qsight.bench.quality_board --task t_1a2ccbba458 --scorecard
 
 The board only reads SQLite and reuses :func:`qsight.core.quality_metrics.summarize_quality`.
 It is an internal, auditable scorecard (proof coverage / session consistency /
-cost per verified), not an external benchmark claim.
+cost per verified), not an external benchmark claim.  ``--scorecard`` adds the
+RunScorecard columns / detail (time-to-verified, finish_intent return rate,
+worker concurrency, prompt-token stats, merged rate, safety counters) from
+``qsight.core.run_scorecard``.
 """
 
 from __future__ import annotations
@@ -19,7 +23,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from qsight.core.quality_metrics import summarize_quality
+from qsight.core.quality_metrics import task_quality_sync as _task_quality_sync
+from qsight.core.run_scorecard import render_scorecard_markdown, task_scorecard_sync
 
 
 def _dict(row: Any) -> dict[str, Any]:
@@ -28,42 +33,13 @@ def _dict(row: Any) -> dict[str, Any]:
 
 def task_quality_sync(conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
     """Synchronous variant of ``quality_metrics.task_quality`` for read-only CLI use."""
-    findings = [dict(r) for r in conn.execute(
-        "SELECT id,title,COALESCE(evidence,'') evidence,COALESCE(root_cause,'') root_cause,"
-        " COALESCE(verify_state,'') verify_state,COALESCE(impact_state,'') impact_state,"
-        " COALESCE(proof_level,0) proof_level,COALESCE(evidence_quotes,'') evidence_quotes,"
-        " COALESCE(severity,'') severity,COALESCE(status,'') status,"
-        " COALESCE(verify_note,'') verify_note"
-        " FROM findings WHERE task_id=?", (task_id,)).fetchall()]
-    credentials = [dict(r) for r in conn.execute(
-        "SELECT id,username,meta FROM credentials WHERE task_id=?", (task_id,)).fetchall()]
-    corrections = [dict(r) for r in conn.execute(
-        "SELECT old_status,new_status FROM claim_corrections WHERE task_id=?",
-        (task_id,)).fetchall()]
-    row = conn.execute(
-        "SELECT COUNT(*) n, COALESCE(SUM(COALESCE(prompt_tokens,0)"
-        "+COALESCE(completion_tokens,0)),0) t FROM llm_records WHERE task_id=?",
-        (task_id,)).fetchone()
-    proofs: list[Any] = []
-    try:
-        prow = conn.execute(
-            "SELECT value FROM settings WHERE key=?",
-            (f"proof.v2.{task_id}",)).fetchone()
-        if prow is not None:
-            doc = json.loads(prow["value"] or "{}")
-            if isinstance(doc, dict):
-                proofs = list(doc.get("items") or [])
-    except Exception:
-        proofs = []
-    return summarize_quality(
-        findings=findings, credentials=credentials, corrections=corrections,
-        proofs=proofs,
-        tokens=int((row["t"] if row else 0) or 0),
-        llm_calls=int((row["n"] if row else 0) or 0))
+    if conn.row_factory is None:
+        conn.row_factory = sqlite3.Row
+    return _task_quality_sync(conn, task_id)
 
 
 def collect(db_path: str | Path, *, task_ids: list[str] | None = None,
-            limit: int = 10) -> list[dict[str, Any]]:
+            limit: int = 10, include_scorecard: bool = False) -> list[dict[str, Any]]:
     path = Path(db_path).resolve()
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
@@ -82,13 +58,16 @@ def collect(db_path: str | Path, *, task_ids: list[str] | None = None,
         out: list[dict[str, Any]] = []
         for t in tasks:
             q = task_quality_sync(conn, t["id"])
-            out.append({
+            item: dict[str, Any] = {
                 "id": t["id"], "title": t.get("title") or "", "status": t.get("status") or "",
                 "rounds": int(t.get("rounds") or 0),
                 "created_at": t.get("created_at") or "",
                 "token_used": int(t.get("token_used") or 0),
                 "quality": q,
-            })
+            }
+            if include_scorecard:
+                item["scorecard"] = task_scorecard_sync(conn, t["id"])
+            out.append(item)
         return out
     finally:
         conn.close()
@@ -96,12 +75,16 @@ def collect(db_path: str | Path, *, task_ids: list[str] | None = None,
 
 def render_markdown(items: list[dict[str, Any]], *,
                     title: str = "QSight Quality Board") -> str:
+    has_scorecard = any(isinstance(it.get("scorecard"), dict) for it in items)
     cols = [
         "Task", "Status", "Rounds", "Tokens", "Calls", "Verified", "Proof cov",
         "Impact-proven", "Chain proofs", "HC proof/assessable", "Unverified HC",
         "Admin session", "Takeover no session",
         "Tokens/verified",
     ]
+    if has_scorecard:
+        cols += ["Time-to-verified", "Finish return", "Worker conc avg/peak",
+                 "Worker prompt avg/P95", "Merged rate", "Safety/guard"]
     lines = [
         f"# {title}",
         "",
@@ -129,11 +112,30 @@ def render_markdown(items: list[dict[str, Any]], *,
             str(int(q.get("verified_takeover_without_valid_admin_session") or 0)),
             f"{int(q.get('tokens_per_verified') or 0):,}",
         ]
+        if has_scorecard:
+            sc = it.get("scorecard") or {}
+            t2v = sc.get("time_to_verified_s")
+            t2v_s = (
+                f"{t2v}s ({sc.get('verified_at_source') or 'none'}/"
+                f"{sc.get('verified_at_confidence') or 'none'})"
+                if t2v is not None else "n/a")
+            row += [
+                t2v_s,
+                f"{float(sc.get('finish_intent_return_rate') or 0) * 100:.2f}%",
+                f"{sc.get('worker_concurrency_avg', 0)}/{sc.get('worker_concurrency_peak', 0)}",
+                f"{sc.get('worker_prompt_tokens_avg', 0)}/{sc.get('worker_prompt_tokens_p95', 0)}",
+                f"{float(sc.get('merged_rate') or 0) * 100:.2f}%",
+                f"{sc.get('safety_events', 0)} ({sc.get('safety_tool_events', 0)}s/"
+                f"{sc.get('guard_pre_blocks', 0)}g)",
+            ]
         lines.append("| " + " | ".join(row) + " |")
     lines += ["", "## 任务标题", ""]
     for it in items:
         lines.append(f"- `{it.get('id')}`：{str(it.get('title') or '')[:160]}")
     lines.append("")
+    scs = [it["scorecard"] for it in items if isinstance(it.get("scorecard"), dict)]
+    if scs:
+        lines += [render_scorecard_markdown(scs, title="QSight Run Scorecard")]
     return "\n".join(lines)
 
 
@@ -143,8 +145,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task", action="append", default=[], help="task id (repeatable)")
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--out", default="", help="write markdown to this path")
+    ap.add_argument("--scorecard", action="store_true",
+                    help="include RunScorecard columns/detail (time-to-verified, concurrency, ...)")
     args = ap.parse_args(argv)
-    items = collect(args.db, task_ids=args.task or None, limit=max(1, args.limit))
+    items = collect(args.db, task_ids=args.task or None, limit=max(1, args.limit),
+                    include_scorecard=bool(args.scorecard))
     md = render_markdown(items)
     if args.out:
         out = Path(args.out)

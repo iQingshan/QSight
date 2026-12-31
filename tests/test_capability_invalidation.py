@@ -39,12 +39,15 @@ async def _new_task(store, title="capability invalidation", scope=None):
 
 async def _add_finding(store, tid, title, *, verify_state="verified", **kw):
     await ensure_finding_origin_column(store)
+    # A ``verified`` finding that is meant to be a valid proof must carry both
+    # proof_level>=3 and non-empty evidence_quotes (capability proof binding).
+    default_quotes = "HTTP/1.1 200 OK uid=33(www-data)" if verify_state == "verified" else ""
     data = {
         "task_id": tid, "intent_id": 0, "title": title, "severity": "high",
         "status": "open", "evidence": "", "impact_state": "impact-proven",
         "created_at": T0, "updated_at": T0, "verify_state": verify_state,
         "proof_level": 3 if verify_state == "verified" else 0, "proof_basis": "",
-        "evidence_quotes": "", "verify_note": "", "endpoint": "", "vulnclass": "",
+        "evidence_quotes": default_quotes, "verify_note": "", "endpoint": "", "vulnclass": "",
         "root_cause": "", "parameter": "", "origin": "", "affected_endpoints": "[]",
         "counterevidence": "", "disposition": "open", "dedupe_key": "",
         "root_cause_key": "", "target": "", "repro": "", "traffic_refs": "[]",
@@ -362,7 +365,12 @@ async def test_unverified_proving_finding_ids_helper(store):
     refuted = await _add_finding(store, tid, "refuted evidence", verify_state="not_reproduced")
     foreign = await _add_finding(store, other_tid, "foreign finding",
                                  verify_state="not_reproduced")
+    # Keep the non-finding node id distinct from every finding id so the
+    # "non-finding ids are ignored" assertion is not satisfied by a collision.
+    for _ in range(6):
+        await store.add_node(tid, "fact", "padding node", state="confirmed", payload={})
     fact_node = await store.add_node(tid, "fact", "not a finding", state="confirmed", payload={})
+    assert fact_node not in {verified, unverified, refuted, foreign}
 
     # Non-finding node ids and another task's finding id must not be misreported;
     # order follows the citations and duplicates collapse.

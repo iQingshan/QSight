@@ -15,6 +15,7 @@ import contextlib
 import json
 import re
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 MIN_VERIFIED_PROOF_LEVEL = 3
@@ -755,6 +756,197 @@ async def promote_finding_from_verification(
 
 
 # --------------------------------------------------------------------------- #
+# Reopening a negatively reviewed finding: evidence freshness gate
+# --------------------------------------------------------------------------- #
+#: Terminal verify states that close a finding negatively.  Reopening one as
+#: ``verified`` requires exchanges produced *after* the latest negation.
+NEGATIVE_VERIFY_STATES = frozenset({"not_reproduced", "discarded"})
+
+#: Activity title written by store.verify_finding / the contradiction audit:
+#: ``复核发现 #<finding_id>：<state>``.
+_REVIEW_ACTIVITY_RE = re.compile(r"^复核发现 #(\d+)：(\S+)\s*$")
+
+
+def _as_utc_datetime(value: Any) -> datetime | None:
+    """Parse an ISO/SQLite timestamp into an aware UTC datetime (or None)."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+async def negative_review_time(
+    store: Any, task_id: str, finding_id: int, *, current_state: str = "",
+) -> dict[str, Any]:
+    """Resolve the timestamp of the most recent negative review of a finding.
+
+    The returned dict has ``at`` (raw timestamp), ``source`` and ``parsed``.
+    Resolution order (documented so callers/tests can rely on it):
+
+    1. **Review activity** — the latest ``复核发现 #<id>：<state>`` activity
+       whose state is a :data:`NEGATIVE_VERIFY_STATES` value *and* matches the
+       finding's current state.  This is the reliable writer path used by
+       ``store.verify_finding`` and the contradiction audit; its ``created_at``
+       is the exact moment the negative verdict was recorded.
+    2. **``findings.updated_at``** — fallback when no such activity exists
+       (legacy rows, ``discard_finding`` / ``manual_review_finding`` which do
+       not log a review activity, or a state written by another path) or when
+       the latest review activity has a different state than the current one
+       (e.g. ``not_reproduced`` activity followed by a manual discard).
+    3. **``findings.created_at``** — last resort when ``updated_at`` is empty
+       or unparseable.
+
+    If none of these yields a parseable timestamp, ``parsed`` is False and
+    callers must treat the negative verdict as undated (fail closed on
+    reopening).
+    """
+    fid = int(finding_id or 0)
+    state = str(current_state or "").strip().lower()
+    activity_state = ""
+    activity_at = ""
+    try:
+        rows = await store._fetchall(
+            "SELECT title, created_at FROM activity WHERE task_id=? AND title LIKE ?"
+            " ORDER BY id DESC LIMIT 5",
+            (task_id, f"复核发现 #{fid}：%")) or []
+    except Exception:
+        rows = []
+    for row in rows:
+        try:
+            title = str(_row_get(row, "title") or "")
+            created_at = str(_row_get(row, "created_at") or "")
+        except Exception:
+            continue
+        match = _REVIEW_ACTIVITY_RE.match(title.strip())
+        if not match or int(match.group(1)) != fid:
+            continue
+        activity_state = match.group(2).strip().lower()
+        activity_at = created_at
+        break
+    if (state in NEGATIVE_VERIFY_STATES
+            and activity_state == state
+            and _as_utc_datetime(activity_at) is not None):
+        return {"at": activity_at, "source": "activity", "parsed": True,
+                "activity_state": activity_state, "current_state": state}
+
+    updated_at = ""
+    created_at = ""
+    try:
+        row = await store._fetchone(
+            "SELECT COALESCE(updated_at,'') updated_at,"
+            " COALESCE(created_at,'') created_at FROM findings"
+            " WHERE task_id=? AND id=?", (task_id, fid))
+    except Exception:
+        row = None
+    if row is not None:
+        updated_at = str(_row_get(row, "updated_at") or "")
+        created_at = str(_row_get(row, "created_at") or "")
+    at = ""
+    source = ""
+    if _as_utc_datetime(updated_at) is not None:
+        at, source = updated_at, "findings.updated_at"
+    elif _as_utc_datetime(created_at) is not None:
+        at, source = created_at, "findings.created_at"
+    return {"at": at, "source": source,
+            "parsed": _as_utc_datetime(at) is not None,
+            "activity_state": activity_state, "current_state": state}
+
+
+def normalize_exchange_ids(value: Any, *, limit: int = 20) -> list[int]:
+    """Parse ``evidence_exchange_ids`` (comma/space separated or a sequence)."""
+    if isinstance(value, str):
+        raw: list[Any] = re.findall(r"\d+", value)
+    elif isinstance(value, (list, tuple, set)):
+        raw = list(value)
+    else:
+        raw = [value]
+    out: list[int] = []
+    for item in raw:
+        with contextlib.suppress(TypeError, ValueError):
+            eid = int(item)
+            if eid > 0 and eid not in out:
+                out.append(eid)
+                if len(out) >= limit:
+                    break
+    return out
+
+
+async def new_evidence_after_negative(
+    store: Any, task_id: str, finding_id: int, exchange_ids: Any, *,
+    current_state: str = "",
+) -> dict[str, Any]:
+    """Check whether supplied exchanges are evidence created after negation.
+
+    Only exchanges that belong to ``task_id`` and whose ``ts`` is **strictly
+    later** than the latest negative review time (see
+    :func:`negative_review_time`) count as new evidence.  Same-second or older
+    exchanges, unknown ids and exchanges of another task do not count.  The
+    caller must still pass the normal proof gate afterwards: this function
+    only answers "may this negative finding be reopened at all?".
+    """
+    state = str(current_state or "").strip().lower()
+    ids = normalize_exchange_ids(exchange_ids)
+    negative = await negative_review_time(
+        store, task_id, finding_id, current_state=state)
+    negative_dt = _as_utc_datetime(negative.get("at"))
+    out: dict[str, Any] = {
+        "state": state,
+        "negated_at": str(negative.get("at") or ""),
+        "negated_at_source": str(negative.get("source") or ""),
+        "negated_at_parsed": negative_dt is not None,
+        "activity_state": str(negative.get("activity_state") or ""),
+        "exchange_ids": ids,
+        "valid_ids": [],
+        "invalid_ids": [],
+        "newer_ids": [],
+        "older_ids": [],
+        "exchange_ts": {},
+        "has_new_evidence": False,
+    }
+    if not ids:
+        return out
+    rows: list[Any] = []
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        rows = await store._fetchall(
+            "SELECT id, ts FROM exchanges WHERE task_id=? AND id IN (" + placeholders + ")",
+            (task_id, *ids)) or []
+    except Exception:
+        rows = []
+    found: dict[int, str] = {}
+    for row in rows:
+        try:
+            eid = int(_row_get(row, "id") or 0)
+            ts = str(_row_get(row, "ts") or "")
+        except Exception:
+            continue
+        if eid in ids:
+            found[eid] = ts
+    for eid in ids:
+        if eid not in found:
+            out["invalid_ids"].append(eid)
+            continue
+        ts = found[eid]
+        out["valid_ids"].append(eid)
+        out["exchange_ts"][eid] = ts
+        ts_dt = _as_utc_datetime(ts)
+        if negative_dt is not None and ts_dt is not None and ts_dt > negative_dt:
+            out["newer_ids"].append(eid)
+        else:
+            out["older_ids"].append(eid)
+    out["has_new_evidence"] = bool(out["newer_ids"])
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # Weak/default credential grading (docs/326)
 # --------------------------------------------------------------------------- #
 
@@ -973,6 +1165,7 @@ __all__ = [
     "PROOF_GATE_NOTE",
     "CREDENTIAL_IMPACT_CAP",
     "TRANSIENT_AUTH_NOTE",
+    "NEGATIVE_VERIFY_STATES",
     "proof_sufficient",
     "effective_verify_state",
     "verified_with_proof",
@@ -983,4 +1176,7 @@ __all__ = [
     "effective_impact_state",
     "record_verification_evidence",
     "promote_finding_from_verification",
+    "negative_review_time",
+    "normalize_exchange_ids",
+    "new_evidence_after_negative",
 ]

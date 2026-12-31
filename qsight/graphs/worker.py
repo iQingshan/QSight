@@ -1157,12 +1157,16 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
         messages = shrink_tool_messages(messages, keep_full=3, cap=6_000)
         # 最后一道保险：任何裁剪/中断导致的 tool_calls 缺口都补齐，避免 provider 400
         messages = ensure_tool_pairs(messages)
+        # 成本归因：role 仍固定为 "worker"（兼容历史 KPI），真实子角色记入 role_detail；
+        # 没有专业角色时记 "worker"，避免新旧数据混成同一空串分组。
+        _role_detail = str((getattr(ctx, "extra", None) or {}).get("role") or "").strip() or "worker"
         try:
             bound = (_wrap_model() if state.get("wrapup")
                      else _model_for(str((state.get("intent") or {}).get("summary") or "")))
             resp = await call_model(bound,
                                     messages, ctx.store, task_id=ctx.task_id,
                                     role="worker",
+                                    role_detail=_role_detail,
                                     purpose=f"intent#{state.get('intent_id') or 0}",
                                     intent_id=int(state.get("intent_id") or 0))
         except Exception as exc:

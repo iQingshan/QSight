@@ -11,9 +11,16 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import sqlite3
 from typing import Any, Iterable, Mapping
 
 from qsight.core import impact_evidence as _ie
+
+#: ``verify_state`` values that count as a verified finding.  Kept here so
+#: telemetry / run scorecard use exactly the same definition as quality metrics.
+VERIFIED_STATES: frozenset[str] = frozenset({"verified", "impact-proven"})
+#: ``impact_state`` values that count as impact-proven.
+IMPACT_PROVEN_STATES: frozenset[str] = frozenset({"impact-proven", "proven"})
 
 _TAKEOVER_STRONG_RE = re.compile(
     r"接管|account\s+takeover|已获得.{0,8}(?:admin|管理员).{0,6}(?:会话|权限|控制)", re.I)
@@ -61,13 +68,24 @@ def _admin_credential_valid(row: Any) -> bool:
     return meta.get("session_valid") is True and status not in ("candidate", "expired", "stale")
 
 
-def _finding_proof_backed(row: Any) -> bool:
+def is_proof_backed(row: Any) -> bool:
+    """True when a finding carries proof-level>=3 and a non-empty quote.
+
+    This is the *primary* definition of "verified" for KPI ratios
+    (``tokens_per_verified`` / ``verified_per_million_tokens``).  Raw
+    ``verify_state`` counts are still reported alongside it for comparison.
+    """
     try:
         level = int(_row(row, "proof_level", 0) or 0)
     except (TypeError, ValueError):
         level = 0
     quotes = str(_row(row, "evidence_quotes", "") or "").strip()
     return level >= 3 and bool(quotes)
+
+
+def _finding_proof_backed(row: Any) -> bool:
+    """Backward-compatible private alias for :func:`is_proof_backed`."""
+    return is_proof_backed(row)
 
 
 def _proof_finding_id(proof: Any) -> int:
@@ -172,11 +190,10 @@ def summarize_quality(
     only when traffic is supplied (see :func:`task_quality`).
     """
     rows = [r for r in (findings or []) if str(_row(r, "status", "") or "") != "merged"]
-    verified = [r for r in rows if str(_row(r, "verify_state", "") or "") in
-                ("verified", "impact-proven")]
+    verified = [r for r in rows if str(_row(r, "verify_state", "") or "") in VERIFIED_STATES]
     proof_verified = [r for r in verified if _finding_proof_backed(r)]
     impact_proven = [r for r in rows if str(_row(r, "impact_state", "") or "").lower()
-                     in ("impact-proven", "proven")]
+                     in IMPACT_PROVEN_STATES]
     impact_proven_proof = [r for r in impact_proven if r in proof_verified]
     refuted = [r for r in rows if str(_row(r, "verify_state", "") or "") in
                ("not_reproduced", "discarded")]
@@ -300,10 +317,21 @@ def summarize_quality(
         "verified_claim_downgrades": downgrades,
         "tokens": tokens,
         "llm_calls": llm_calls,
-        "tokens_per_verified": round(tokens / n_verified) if n_verified else 0,
+        # 口径（2026-01 修正）：主指标优先 proof-backed verified（proof_level>=3
+        # 且 evidence_quotes 非空），raw verify_state 计数保留为 *_raw 对照。
+        # 这样 tokens_per_verified / verified_per_million_tokens 不会被“无引用
+        # 的 verified”稀释，同时仍可审计原始 verified 口径。
+        "verified_raw": n_verified,
+        "verified_proof_backed": n_proof,
+        "tokens_per_verified_basis": "proof_backed",
+        "tokens_per_verified": round(tokens / n_proof) if n_proof else 0,
+        "tokens_per_verified_raw": round(tokens / n_verified) if n_verified else 0,
         "tokens_per_proof_verified": round(tokens / n_proof) if n_proof else 0,
         "tokens_per_impact": round(tokens / len(impact_proven_proof)) if impact_proven_proof else 0,
-        "verified_per_million_tokens": round(n_verified * 1_000_000 / tokens, 2) if tokens else 0.0,
+        "tokens_per_impact_raw": round(tokens / len(impact_proven)) if impact_proven else 0,
+        "verified_per_million_tokens": round(n_proof * 1_000_000 / tokens, 2) if tokens else 0.0,
+        "verified_per_million_tokens_raw": (
+            round(n_verified * 1_000_000 / tokens, 2) if tokens else 0.0),
     }
 
 
@@ -350,6 +378,75 @@ async def task_quality(store: Any, task_id: str) -> dict[str, Any]:
     return summarize_quality(findings=findings, credentials=credentials,
                              corrections=corrections, proofs=proofs,
                              tokens=tokens, llm_calls=calls, traffic=traffic)
+
+
+def task_quality_sync(conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
+    """Synchronous variant of :func:`task_quality` for read-only SQLite CLIs.
+
+    Chain-impact traffic binding is not loaded here (no exchanges fetch), so
+    ``impact_proven_chain_bound_by_traffic`` stays 0; every other metric is
+    computed identically from the same rows.  ``conn.row_factory`` must be
+    ``sqlite3.Row``.  Older/partial test schemas without ``root_cause_key`` /
+    ``traffic_refs`` are tolerated via a reduced projection.
+    """
+    tid = str(task_id or "")
+
+    def _dicts(sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+    try:
+        findings = _dicts(
+            "SELECT id,title,COALESCE(evidence,'') evidence,COALESCE(root_cause,'') root_cause,"
+            " COALESCE(verify_state,'') verify_state,COALESCE(impact_state,'') impact_state,"
+            " COALESCE(proof_level,0) proof_level,COALESCE(evidence_quotes,'') evidence_quotes,"
+            " COALESCE(severity,'') severity,COALESCE(status,'') status,"
+            " COALESCE(verify_note,'') verify_note,"
+            " COALESCE(root_cause_key,'') root_cause_key,"
+            " COALESCE(traffic_refs,'[]') traffic_refs"
+            " FROM findings WHERE task_id=?", (tid,))
+    except sqlite3.OperationalError:
+        findings = _dicts(
+            "SELECT id,title,COALESCE(evidence,'') evidence,COALESCE(root_cause,'') root_cause,"
+            " COALESCE(verify_state,'') verify_state,COALESCE(impact_state,'') impact_state,"
+            " COALESCE(proof_level,0) proof_level,COALESCE(evidence_quotes,'') evidence_quotes,"
+            " COALESCE(severity,'') severity,COALESCE(status,'') status,"
+            " COALESCE(verify_note,'') verify_note"
+            " FROM findings WHERE task_id=?", (tid,))
+    try:
+        credentials = _dicts(
+            "SELECT id,username,meta FROM credentials WHERE task_id=?", (tid,))
+    except sqlite3.OperationalError:
+        credentials = []
+    try:
+        corrections = _dicts(
+            "SELECT old_status,new_status FROM claim_corrections WHERE task_id=?", (tid,))
+    except sqlite3.OperationalError:
+        corrections = []
+    calls = tokens = 0
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) n, COALESCE(SUM(COALESCE(prompt_tokens,0)"
+            "+COALESCE(completion_tokens,0)),0) t FROM llm_records WHERE task_id=?",
+            (tid,)).fetchone()
+        if row is not None:
+            calls = int(row["n"] or 0)
+            tokens = int(row["t"] or 0)
+    except sqlite3.OperationalError:
+        pass
+    proofs: list[Any] = []
+    try:
+        prow = conn.execute(
+            "SELECT value FROM settings WHERE key=?",
+            (f"proof.v2.{tid}",)).fetchone()
+        if prow is not None:
+            doc = json.loads(prow["value"] or "{}")
+            if isinstance(doc, dict):
+                proofs = list(doc.get("items") or [])
+    except Exception:  # noqa: BLE001 - corrupt/absent proof doc must not break metrics
+        proofs = []
+    return summarize_quality(
+        findings=findings, credentials=credentials, corrections=corrections,
+        proofs=proofs, tokens=tokens, llm_calls=calls)
 
 
 async def _chain_traffic(store: Any, task_id: str, findings: Iterable[Any],
@@ -400,4 +497,7 @@ async def _chain_traffic(store: Any, task_id: str, findings: Iterable[Any],
     return out
 
 
-__all__ = ["summarize_quality", "task_quality"]
+__all__ = [
+    "IMPACT_PROVEN_STATES", "VERIFIED_STATES", "is_proof_backed", "summarize_quality",
+    "task_quality", "task_quality_sync",
+]

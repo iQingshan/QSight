@@ -818,19 +818,57 @@ def _trace_handle_reader(ctx: "ToolContext"):
     return get_trace_handle
 
 
-#: verify_finding 收敛护栏：同一 (task, intent, finding) 的 verified 尝试硬上限。
+#: verify_finding 收敛护栏：同一 (task, intent, finding) 的 verified 尝试硬上限，
+#: 以及同一 (task, finding) 跨意图合计的全局硬上限（两者都取该值）。
 #: 真实事故 #116：对已 not_reproduced 的 finding #1 连续 10 次 verify_finding
-#: 全部拿到 proof gap，陷入验证循环；尝试次数达到上限后必须返回终态提示。
+#: 全部拿到 proof gap，陷入验证循环；之后又出现换意图重开同一 finding 的绕过。
+#: 尝试次数达到上限后必须返回终态提示。
 #: not_reproduced / suspect / refuted 等“结束复核”的写回不计数、不受限。
 VERIFY_FINDING_MAX_ATTEMPTS = 3
-#: 已被否定/丢弃的终态：不允许再以 verified 重试。
+#: 已被否定/丢弃的终态：不允许无新证据再以 verified 重试（见 proof_gate 新证据门槛）。
 _VERIFY_FINDING_NEGATIVE_STATES = frozenset({"not_reproduced", "discarded"})
+#: 全局尝试计数 key 的前缀（其后是 task_id.finding_id）。
+_VERIFY_GLOBAL_KEY_PREFIX = "verify_finding.attempts.global."
 
 
 def _verify_attempt_key(task_id: Any, intent_id: Any, finding_id: Any) -> str:
     """同一 (task, intent, finding) 的尝试计数 key（落 settings 表，跨进程存活）。"""
     return (f"verify_finding.attempts.{str(task_id or '')}."
             f"{int(intent_id or 0)}.{int(finding_id or 0)}")
+
+
+def _verify_attempt_global_key(task_id: Any, finding_id: Any) -> str:
+    """同一 (task, finding) 跨意图合计的尝试计数 key（与 per-intent 计数并存）。"""
+    return (f"{_VERIFY_GLOBAL_KEY_PREFIX}{str(task_id or '')}."
+            f"{int(finding_id or 0)}")
+
+
+def _verify_attempt_int(value: Any) -> int:
+    """尽力把缓存/settings 值转成非负整数；坏值按 0 处理。"""
+    try:
+        parsed = int(value or 0)
+    except (TypeError, ValueError):
+        try:
+            parsed = int(json.loads(str(value)))
+        except Exception:
+            parsed = 0
+    return max(0, parsed)
+
+
+def _cached_verify_attempts(ctx: "ToolContext") -> dict[str, int]:
+    """本上下文内存里的尝试计数（settings 写失败时的兜底）。"""
+    try:
+        raw = ctx.extra.get("_verify_attempts")
+    except Exception:
+        raw = None
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key, value in raw.items():
+        count = _verify_attempt_int(value)
+        if count:
+            out[str(key)] = count
+    return out
 
 
 async def _verify_finding_state(ctx: "ToolContext", finding_id: int) -> str:
@@ -855,32 +893,189 @@ async def _verify_finding_state(ctx: "ToolContext", finding_id: int) -> str:
 async def _verify_attempt_count(ctx: "ToolContext", finding_id: int) -> int:
     """已用尝试次数：优先持久化值，并与本上下文内存计数取较大值。"""
     key = _verify_attempt_key(ctx.task_id, ctx.intent_id, finding_id)
-    cached = 0
-    try:
-        cached = int((ctx.extra.get("_verify_attempts") or {}).get(key) or 0)
-    except Exception:
-        cached = 0
+    cached = _cached_verify_attempts(ctx).get(key, 0)
     persisted = 0
     try:
-        persisted = int(await ctx.store.get_setting(key, 0) or 0)
+        persisted = _verify_attempt_int(await ctx.store.get_setting(key, 0))
     except Exception:
         persisted = 0
     return max(cached, persisted)
 
 
-async def _bump_verify_attempt(ctx: "ToolContext", finding_id: int) -> int:
-    """记录一次 verified 尝试（内存 + settings 双写，任一失败不影响调用）。"""
+async def _verify_attempt_total_count(ctx: "ToolContext", finding_id: int) -> int:
+    """同一 (task, finding) 跨意图合计的 verified 尝试次数。
+
+    全局 key 与各 per-intent key 记录的是同一批尝试（每次 verified 尝试两者同时 +1），
+    所以读取时取 ``max(global, 各 per-intent 计数之和)``，**不能把两者相加**，
+    否则会重复计数。这样既能覆盖只写了 per-intent 旧数据的库，也能容忍其中一侧
+    写入失败。
+    """
+    fid = int(finding_id or 0)
+    tid = str(ctx.task_id or "")
+    gkey = _verify_attempt_global_key(tid, fid)
+    per_prefix = f"verify_finding.attempts.{tid}."
+
+    def _is_per_intent_key(key: str) -> bool:
+        if key == gkey or not key.startswith(per_prefix):
+            return False
+        parts = key[len(per_prefix):].split(".")
+        if len(parts) != 2 or not parts[0].isdigit():
+            return False
+        try:
+            if int(parts[1]) != fid:
+                return False
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    cached = _cached_verify_attempts(ctx)
+    cached_global = cached.get(gkey, 0)
+    cached_intents = sum(
+        count for key, count in cached.items()
+        if _is_per_intent_key(key))
+
+    persisted_global = 0
+    try:
+        persisted_global = _verify_attempt_int(await ctx.store.get_setting(gkey, 0))
+    except Exception:
+        persisted_global = 0
+    persisted_intents = 0
+    try:
+        rows = await ctx.store._fetchall(
+            "SELECT key, value FROM settings WHERE key LIKE ?",
+            ("verify_finding.attempts.%",)) or []
+    except Exception:
+        rows = []
+    for row in rows:
+        try:
+            key = str(row["key"] or "")
+            value = row["value"]
+        except (KeyError, IndexError, TypeError):
+            try:
+                as_dict = dict(row)
+                key = str(as_dict.get("key") or "")
+                value = as_dict.get("value")
+            except Exception:
+                continue
+        if _is_per_intent_key(key):
+            persisted_intents += _verify_attempt_int(value)
+    return max(cached_global, cached_intents, persisted_global, persisted_intents)
+
+
+async def _write_verify_attempt_counters(ctx: "ToolContext", finding_id: int,
+                                         per_n: int, total_n: int) -> None:
+    """把 per-intent 与 global 计数写入 settings（调用方负责串行化/回滚）。"""
     key = _verify_attempt_key(ctx.task_id, ctx.intent_id, finding_id)
-    n = await _verify_attempt_count(ctx, finding_id) + 1
+    gkey = _verify_attempt_global_key(ctx.task_id, finding_id)
+    store = ctx.store
+    db = getattr(store, "db", None)
+    if db is None:
+        # 轻量假 store（单测）没有 db 连接：退回 set_setting，失败忽略。
+        for attempt_key, count in ((key, per_n), (gkey, total_n)):
+            try:
+                await store.set_setting(attempt_key, count)
+            except Exception:
+                pass
+        return
+    from qsight.db.base import now as _db_now
+
+    ts = _db_now()
     try:
-        ctx.extra.setdefault("_verify_attempts", {})[key] = n
+        for attempt_key, count in ((key, per_n), (gkey, total_n)):
+            await db.execute(
+                "INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
+                " updated_at=excluded.updated_at",
+                (attempt_key, json.dumps(count), ts))
+        await db.commit()
     except Exception:
-        pass
-    try:
-        await ctx.store.set_setting(key, n)
-    except Exception:
-        pass
-    return n
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        raise
+
+
+async def _reserve_verify_attempt(ctx: "ToolContext", finding_id: int) -> dict[str, Any]:
+    """原子地检查 per-intent / 跨意图全局上限；放行时两个计数同时 +1。
+
+    返回 ``{"allowed", "reason", "attempts", "total"}``；``reason`` 为
+    ``per_intent``（保留原提示）或 ``global``（跨意图终态提示）。检查与自增在
+    store 写锁内完成，避免多个意图并发验证同一 finding 时同时通过上限检查。
+    """
+    fid = int(finding_id or 0)
+
+    async def _reserve() -> dict[str, Any]:
+        attempts = await _verify_attempt_count(ctx, fid)
+        if attempts >= VERIFY_FINDING_MAX_ATTEMPTS:
+            return {"allowed": False, "reason": "per_intent",
+                    "attempts": attempts, "total": 0}
+        total = await _verify_attempt_total_count(ctx, fid)
+        if total >= VERIFY_FINDING_MAX_ATTEMPTS:
+            return {"allowed": False, "reason": "global",
+                    "attempts": attempts, "total": total}
+        per_n = attempts + 1
+        total_n = total + 1
+        try:
+            cache = ctx.extra.setdefault("_verify_attempts", {})
+            cache[_verify_attempt_key(ctx.task_id, ctx.intent_id, fid)] = per_n
+            cache[_verify_attempt_global_key(ctx.task_id, fid)] = total_n
+        except Exception:
+            pass
+        try:
+            await _write_verify_attempt_counters(ctx, fid, per_n, total_n)
+        except Exception:
+            pass
+        return {"allowed": True, "reason": "", "attempts": per_n, "total": total_n}
+
+    lock = getattr(ctx.store, "_write_lock", None)
+    if lock is not None and getattr(ctx.store, "db", None) is not None:
+        if getattr(lock, "inside", False):
+            # 调用方已持有 store 写锁（非重入）：直接执行，避免自锁。
+            return await _reserve()
+        async with lock:
+            return await _reserve()
+    return await _reserve()
+
+
+def _verify_negative_reopen_rejection(
+        finding_id: int, state: str, gate: dict[str, Any]) -> str:
+    """否定终态下缺少“否定之后的新证据”时的可执行拒绝提示。"""
+    fid = int(finding_id or 0)
+    neg_at = str(gate.get("negated_at") or "")
+    neg_src = str(gate.get("negated_at_source") or "")
+    exchange_ids = list(gate.get("exchange_ids") or [])
+    newer = list(gate.get("newer_ids") or [])
+    older = list(gate.get("older_ids") or [])
+    invalid = list(gate.get("invalid_ids") or [])
+    lines = [
+        f"已否定，不要重复验证：finding #{fid} 已是 {state}（终态），"
+        "本次 result=verified 已被拒绝，未写入任何状态、未记 proof gap。",
+    ]
+    if neg_at:
+        lines.append(
+            f"最近一次否定时间：{neg_at}（来源：{neg_src or '未知'}）；"
+            "要以 verified 重开，evidence_exchange_ids 必须指向 ts 严格晚于该时间的 exchange。")
+    else:
+        lines.append(
+            "无法确定最近一次否定时间（缺少可解析的 `复核发现 #<id>：not_reproduced` activity，"
+            "且 findings.updated_at / created_at 不可用），按“无新证据”处理，拒绝重开。")
+    if not exchange_ids:
+        lines.append("本次未提供 evidence_exchange_ids（新证据）。")
+    else:
+        if older:
+            lines.append(
+                f"旧证据（exchange ts 不晚于否定时间或无法解析）："
+                f"{', '.join('#' + str(x) for x in older[:8])}。")
+        if invalid:
+            lines.append(
+                f"无效证据（exchange 不存在或不属于本任务）："
+                f"{', '.join('#' + str(x) for x in invalid[:8])}。")
+        if not newer:
+            lines.append("本次提供的 evidence_exchange_ids 中没有任何一条是否定之后新产生的 exchange。")
+    lines.append(
+        "请提供新 exchange（evidence_exchange_ids，且该 exchange 的 ts 必须晚于最近否定时间）"
+        "或另建新 finding/人工复核；通过新证据门槛后仍需走原有 "
+        "positive/negative/oracle/proof_level/evidence_quotes 证明门禁，不会放宽。")
+    return "\n".join(lines)
 
 
 def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
@@ -2113,6 +2308,19 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                             f"finding {_bad_txt}；这些 finding 不能作为“已取得能力”的证明。"
                             "请先用独立复核将其升级为 verified，或把该能力改记为 required；"
                             "不要把未确认结论写进能力账本。")
+                # 绑定真实 proof 元数据（ProofObject id / proof_level / verified_at），
+                # 便于后续反证、迁移与审计；只有存在真实 finding 时才写，不伪造。
+                with contextlib.suppress(Exception):
+                    from qsight.core import capability_ledger as _cl_meta
+
+                    _meta = await _cl_meta.proving_proof_meta(
+                        ctx.store, ctx.task_id, _pids)
+                    _proofs = [_meta[f] for f in _pids if f in _meta]
+                    if _proofs:
+                        _cap_payload["proving_proofs"] = _proofs
+                        _cap_payload["proof_ids"] = [
+                            str(m.get("proof_id") or "") for m in _proofs
+                            if str(m.get("proof_id") or "").strip()]
             async with ctx.write_lock:
                 cid = await ctx.store.add_node(
                     ctx.task_id, "fact", str(summary)[:300], detail=str(detail)[:4000],
@@ -2776,24 +2984,40 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
         if str(result) == "verified":
             _cur_state = await _verify_finding_state(ctx, _fid_now)
             if _cur_state in _VERIFY_FINDING_NEGATIVE_STATES:
-                return (f"已否定，不要重复验证：finding #{_fid_now} 已是 {_cur_state}（终态），"
-                        "本次 result=verified 已被拒绝，未写入任何状态、未记 proof gap。\n"
-                        "该 finding 已否定/丢弃，不要再用同一意图重复 verify_finding(verified)。"
-                        "如确有新的可复核证据，请另走新 finding（report_finding，附新的请求/响应"
-                        "与复现证据）或转人工复核；否则请停止复核并转向报告/收尾。")
+                # 否定终态重开：只认“否定之后新产生的 exchange”作为新证据。
+                # 门槛不过时不写状态、不记 proof gap、不占验证额度；过了仍走原证明门禁。
+                from qsight.core import proof_gate as _pg_fresh
+
+                _ev_gate = await _pg_fresh.new_evidence_after_negative(
+                    ctx.store, ctx.task_id, _fid_now, evidence_exchange_ids,
+                    current_state=_cur_state)
+                if not _ev_gate.get("has_new_evidence"):
+                    return _verify_negative_reopen_rejection(
+                        _fid_now, _cur_state, _ev_gate)
             # 同一 intent+finding 的 verified 尝试次数硬上限：达到上限后本次调用
             # 不再执行、不再写状态，避免 proof gap 无限循环。
             async with ctx.write_lock:
-                _attempts = await _verify_attempt_count(ctx, _fid_now)
-                if _attempts >= VERIFY_FINDING_MAX_ATTEMPTS:
-                    return (f"已停止复核：本意图 #{_iid_now} 对 finding #{_fid_now} 的 "
+                _reserved = await _reserve_verify_attempt(ctx, _fid_now)
+                if not _reserved.get("allowed"):
+                    _attempts = int(_reserved.get("attempts") or 0)
+                    if _reserved.get("reason") == "per_intent":
+                        return (f"已停止复核：本意图 #{_iid_now} 对 finding #{_fid_now} 的 "
+                                f"verify_finding(verified) 尝试已达硬上限 "
+                                f"{VERIFY_FINDING_MAX_ATTEMPTS} 次，本次不再执行、不再记录 proof gap。\n"
+                                f"不要继续重试同一 finding 的 verified 结论：同一意图+同一 finding 最多验证 "
+                                f"{VERIFY_FINDING_MAX_ATTEMPTS} 次。请保留现有结论并转向报告/收尾；"
+                                "如确有新证据，请另走新 finding 或人工复核；"
+                                "若确认应否定，可直接 result=not_reproduced/suspect 结束复核。")
+                    # 跨意图全局硬上限：换意图也不能把同一 finding 重新打开继续刷。
+                    return (f"已停止复核：finding #{_fid_now} 在本任务内的跨意图全局 "
                             f"verify_finding(verified) 尝试已达硬上限 "
-                            f"{VERIFY_FINDING_MAX_ATTEMPTS} 次，本次不再执行、不再记录 proof gap。\n"
-                            f"不要继续重试同一 finding 的 verified 结论：同一意图+同一 finding 最多验证 "
+                            f"{VERIFY_FINDING_MAX_ATTEMPTS} 次"
+                            f"（本意图 #{_iid_now} 已用 {_attempts} 次），"
+                            "本次不再执行、不再记录 proof gap。\n"
+                            f"不要换意图继续重试同一 finding：同一 finding 在 task 内所有意图合计最多验证 "
                             f"{VERIFY_FINDING_MAX_ATTEMPTS} 次。请保留现有结论并转向报告/收尾；"
                             "如确有新证据，请另走新 finding 或人工复核；"
                             "若确认应否定，可直接 result=not_reproduced/suspect 结束复核。")
-                await _bump_verify_attempt(ctx, _fid_now)
         if str(result or "").strip().lower() in (
                 "not_reproduced", "refuted", "false_positive", "false-positive", "discarded"):
             with contextlib.suppress(Exception):

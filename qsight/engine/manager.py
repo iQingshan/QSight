@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -918,14 +919,21 @@ class Manager:
         finally:
             self._tasks.pop(rt.task_id, None)
 
-    async def delete(self, task_id: str) -> None:
-        """停止并删除任务相关数据（工作区一并清理）。"""
+    async def delete(self, task_id: str, *, runs_dir: Path | str | None = None) -> None:
+        """停止并删除任务相关数据（工作区一并清理）。
+
+        删除前把关键可审计数据（task/findings/activity/llm/tool/proofs、
+        quality/telemetry/scorecard）归档到 ``data/bench/runs/<task_id>.json``；
+        归档失败**不阻止删除**，但会写 warning 日志与 ``task.delete.archive_failed``
+        审计记录。归档在 stop() 之后、DELETE 之前执行，确保抓到的是终态数据。
+        """
         import shutil
 
         with contextlib.suppress(Exception):
             await self.stop(task_id)
         self._runners.pop(task_id, None)
         store = self.store
+        await self._archive_before_delete(task_id, runs_dir=runs_dir)
         for sql in (
             "DELETE FROM exploration_anchors WHERE task_id=?",
             "DELETE FROM exploration_edges WHERE task_id=?",
@@ -943,6 +951,39 @@ class Manager:
             await store._exec(sql, (task_id,))
         with contextlib.suppress(Exception):
             shutil.rmtree(self.settings.workspace_dir / task_id, ignore_errors=True)
+
+    async def _archive_before_delete(self, task_id: str, *,
+                                     runs_dir: Path | str | None = None) -> dict:
+        """Archive a delete-time snapshot; never raises, logs+audits failure."""
+        from qsight.core.run_scorecard import archive_task_snapshot
+
+        target: Path
+        if runs_dir is not None:
+            target = Path(runs_dir)
+        else:
+            data_dir = getattr(self.settings, "data_dir", None) or Path("data")
+            target = Path(data_dir) / "bench" / "runs"
+        try:
+            res = await archive_task_snapshot(
+                self.store, task_id, runs_dir=target, reason="delete")
+        except Exception as exc:  # noqa: BLE001 - archive must never block delete
+            res = {"ok": False, "task_id": task_id, "path": "", "error":
+                   f"{type(exc).__name__}: {exc}"}
+        if res.get("ok"):
+            log.info("任务 %s 删除前已归档快照：%s（%s bytes）",
+                     task_id, res.get("path"), res.get("bytes"))
+            with contextlib.suppress(Exception):
+                await self.store.audit("task.delete.archive", {
+                    "task_id": task_id, "path": res.get("path"),
+                    "bytes": res.get("bytes"), "ok": True})
+        else:
+            log.warning("任务 %s 删除前归档失败（继续删除）：%s",
+                        task_id, res.get("error"))
+            with contextlib.suppress(Exception):
+                await self.store.audit("task.delete.archive_failed", {
+                    "task_id": task_id, "path": res.get("path"),
+                    "error": str(res.get("error") or "")[:600], "ok": False})
+        return res
 
     async def continue_task(self, task_id: str, message: str = "") -> dict:
         """任务结束后继续（追加提示 → 回到 plan）。"""

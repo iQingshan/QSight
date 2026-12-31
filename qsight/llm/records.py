@@ -1,8 +1,13 @@
 """LLM 调用记录（v0.7）。
 
-每次真正调用模型都写一行 `llm_records`：谁调的（role/purpose）、用哪个模型、
+每次真正调用模型都写一行 `llm_records`：谁调的（role/role_detail/purpose）、用哪个模型、
 耗时、token、成败、请求/响应摘录。`/api/llm/records*` 与可观测页面都读这张表，
 因此"模型到底做了什么"是可审计的，而不是只留在日志里。
+
+`role` 保持粗粒度调用方（worker/planner/retester/...）不变，兼容历史 KPI；
+`role_detail` 记录 worker 内的真实子角色（verifier/chain_owner/source_auditor/
+exploit_builder/browser_client 等），用于更细粒度的成本归因。旧数据的
+`role_detail` 为空字符串，仍按 `role` 正常参与统计。
 
 设计约束：
 - 记录失败绝不影响主流程（best effort，写库异常吞掉并记 audit）。
@@ -100,16 +105,18 @@ async def record(store: Any, *, task_id: str = "", role: str = "", purpose: str 
                  reply_chars: int = 0, prompt_tokens: int = 0, completion_tokens: int = 0,
                  latency_ms: int = 0, ok: bool = True, error: str = "",
                  request: str = "", response: str = "", intent_id: int = 0,
-                 finish_reason: str = "", max_tokens: int = 0) -> int:
+                 finish_reason: str = "", max_tokens: int = 0,
+                 role_detail: str = "") -> int:
     if store is None:
         return 0
     try:
         cur = await store.db.execute(
-            "INSERT INTO llm_records(ts,task_id,intent_id,role,purpose,provider,model,"
+            "INSERT INTO llm_records(ts,task_id,intent_id,role,role_detail,purpose,provider,model,"
             "prompt_chars,reply_chars,prompt_tokens,completion_tokens,latency_ms,ok,error,"
             "request,response,finish_reason,max_tokens) "
-            "VALUES(strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (task_id, int(intent_id or 0), role, purpose, provider, model, int(prompt_chars),
+            "VALUES(strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (task_id, int(intent_id or 0), role, str(role_detail or "")[:64], purpose,
+             provider, model, int(prompt_chars),
              int(reply_chars), int(prompt_tokens), int(completion_tokens), int(latency_ms),
              1 if ok else 0, (error or "")[:500], request[:EXCERPT], response[:EXCERPT],
              (finish_reason or "")[:32], int(max_tokens or 0)),
@@ -154,7 +161,8 @@ def is_upstream_error(exc: BaseException) -> bool:
 
 
 async def call_model(model: Any, messages: Any, store: Any = None, *, task_id: str = "",
-                     role: str = "", purpose: str = "", meta: dict | None = None,
+                     role: str = "", role_detail: str = "", purpose: str = "",
+                     meta: dict | None = None,
                      timeout_s: float | None = None, intent_id: int = 0) -> Any:
     """调用模型并落记录。返回值与 `model.ainvoke` 一致；异常原样抛出（但先记录）。
 
@@ -202,7 +210,8 @@ async def call_model(model: Any, messages: Any, store: Any = None, *, task_id: s
                 "400", "invalid_request", "context length"))
             if non_retry:
                 retryable = False
-            await record(store, task_id=task_id, intent_id=intent_id, role=role, purpose=purpose, provider=provider,
+            await record(store, task_id=task_id, intent_id=intent_id, role=role,
+                         role_detail=role_detail, purpose=purpose, provider=provider,
                          model=name, prompt_chars=len(req),
                          latency_ms=int((time.perf_counter() - t0) * 1000), ok=False,
                          error=f"{err_name}: {exc}", request=req)
@@ -222,7 +231,8 @@ async def call_model(model: Any, messages: Any, store: Any = None, *, task_id: s
     pt, ct = _usage(resp)
     reply = str(getattr(resp, "content", "") or "")
     rm = getattr(resp, "response_metadata", None) or {}
-    await record(store, task_id=task_id, intent_id=intent_id, role=role, purpose=purpose,
+    await record(store, task_id=task_id, intent_id=intent_id, role=role,
+                 role_detail=role_detail, purpose=purpose,
                  provider=provider,
                  model=name, prompt_chars=len(req), reply_chars=len(reply),
                  prompt_tokens=pt, completion_tokens=ct,
@@ -304,7 +314,8 @@ def _tool_calls_of(chunk: Any) -> list[dict]:
 
 
 async def stream_model(model: Any, messages: Any, store: Any = None, *, task_id: str = "",
-                       role: str = "", purpose: str = "", meta: dict | None = None,
+                       role: str = "", role_detail: str = "", purpose: str = "",
+                       meta: dict | None = None,
                        timeout_s: float | None = None, intent_id: int = 0,
                        on_delta: Any = None) -> Any:
     """流式调用模型并落一条 llm_records；返回聚合后的 AIMessageChunk。
@@ -336,6 +347,7 @@ async def stream_model(model: Any, messages: Any, store: Any = None, *, task_id:
     # 没有 astream 的测试桩/旧模型：回落到 call_model，一次性吐全文。
     if not callable(getattr(model, "astream", None)):
         resp = await call_model(model, messages, store, task_id=task_id, role=role,
+                                role_detail=role_detail,
                                 purpose=purpose, meta=meta, timeout_s=timeout_s,
                                 intent_id=intent_id)
         txt = _chunk_text(resp)
@@ -366,6 +378,7 @@ async def stream_model(model: Any, messages: Any, store: Any = None, *, task_id:
         raise
     except Exception as exc:
         await record(store, task_id=task_id, intent_id=int(intent_id or 0), role=role,
+                     role_detail=role_detail,
                      purpose=purpose, provider=provider, model=name,
                      prompt_chars=len(req), reply_chars=len("".join(parts)),
                      latency_ms=int((time.perf_counter() - t0) * 1000), ok=False,
@@ -386,6 +399,7 @@ async def stream_model(model: Any, messages: Any, store: Any = None, *, task_id:
     rm = getattr(agg, "response_metadata", None) or {}
     finish_reason = str(rm.get("finish_reason") or "")
     await record(store, task_id=task_id, intent_id=int(intent_id or 0), role=role,
+                 role_detail=role_detail,
                  purpose=purpose, provider=provider, model=name,
                  prompt_chars=len(req), reply_chars=len(reply),
                  prompt_tokens=pt, completion_tokens=ct,
@@ -397,7 +411,8 @@ async def stream_model(model: Any, messages: Any, store: Any = None, *, task_id:
 # --------------------------------------------------------------------------- #
 # 读
 # --------------------------------------------------------------------------- #
-async def list_records(store: Any, *, task_id: str = "", role: str = "", model: str = "",
+async def list_records(store: Any, *, task_id: str = "", role: str = "",
+                       role_detail: str = "", model: str = "",
                        ok: int | None = None, limit: int = 100, offset: int = 0) -> list[dict]:
     sql = "SELECT * FROM llm_records WHERE 1=1"
     args: list[Any] = []
@@ -407,6 +422,9 @@ async def list_records(store: Any, *, task_id: str = "", role: str = "", model: 
     if role:
         sql += " AND role=?"
         args.append(role)
+    if role_detail:
+        sql += " AND COALESCE(role_detail,'')=?"
+        args.append(role_detail)
     if model:
         sql += " AND model=?"
         args.append(model)
@@ -456,6 +474,35 @@ async def by_role(store: Any, *, task_id: str = "") -> list[dict]:
         sql += " WHERE task_id=?"
         args.append(task_id)
     sql += " GROUP BY role ORDER BY calls DESC"
+    return [dict(r) for r in await store._fetchall(sql, args)]
+
+
+async def role_cost_breakdown(store: Any, task_id: str = "", *, role: str = "") -> list[dict]:
+    """只读成本分组：按 ``role, role_detail`` 汇总 calls/tokens/平均 prompt/延迟。
+
+    - 旧数据的 ``role_detail`` 为空（NULL 或 ''），归为 ``role_detail=''`` 分组，
+      仍能被统计；不改变 ``role`` 字段原有含义。
+    - ``task_id`` 可位置或关键字传入；留空统计全部任务。
+    - ``role`` 可选，只统计某个粗粒度调用方（如 ``worker``）。
+    """
+    sql = ("SELECT COALESCE(role,'') AS role, COALESCE(role_detail,'') AS role_detail, "
+           "COUNT(*) AS calls, SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END) AS failures, "
+           "COALESCE(SUM(COALESCE(prompt_tokens,0)),0) AS prompt_tokens, "
+           "COALESCE(SUM(COALESCE(completion_tokens,0)),0) AS completion_tokens, "
+           "COALESCE(SUM(COALESCE(prompt_tokens,0)+COALESCE(completion_tokens,0)),0) AS tokens, "
+           "COALESCE(CAST(AVG(COALESCE(prompt_tokens,0)) AS INTEGER),0) AS avg_prompt_tokens, "
+           "COALESCE(CAST(AVG(COALESCE(prompt_chars,0)) AS INTEGER),0) AS avg_prompt_chars, "
+           "COALESCE(CAST(AVG(COALESCE(latency_ms,0)) AS INTEGER),0) AS avg_ms, "
+           "COALESCE(MAX(latency_ms),0) AS max_ms FROM llm_records WHERE 1=1")
+    args: list[Any] = []
+    if task_id:
+        sql += " AND task_id=?"
+        args.append(task_id)
+    if role:
+        sql += " AND role=?"
+        args.append(role)
+    sql += (" GROUP BY COALESCE(role,''), COALESCE(role_detail,'')"
+            " ORDER BY calls DESC, role, role_detail")
     return [dict(r) for r in await store._fetchall(sql, args)]
 
 

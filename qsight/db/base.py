@@ -385,6 +385,8 @@ class StoreBase:
         for name, sql in {
             "finish_reason": "ALTER TABLE llm_records ADD COLUMN finish_reason TEXT NOT NULL DEFAULT ''",
             "max_tokens": "ALTER TABLE llm_records ADD COLUMN max_tokens INTEGER NOT NULL DEFAULT 0",
+            # 成本归因：worker 真实子角色（verifier/chain_owner/...）；旧库幂等补列。
+            "role_detail": "ALTER TABLE llm_records ADD COLUMN role_detail TEXT NOT NULL DEFAULT ''",
         }.items():
             if name not in lcols:
                 await self.db.execute(sql)
@@ -613,6 +615,13 @@ class StoreBase:
         await self.db.execute(
             "INSERT OR IGNORE INTO schema_migrations(name,applied_at) VALUES(?,?)",
             ("013_chat_v2_sidecar", now()))
+        # 成本归因：按 role+role_detail 聚合的成本查询走这条索引；列已在上面补齐。
+        await self.db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_llm_role_detail"
+            " ON llm_records(task_id, role, role_detail)")
+        await self.db.execute(
+            "INSERT OR IGNORE INTO schema_migrations(name,applied_at) VALUES(?,?)",
+            ("014_llm_role_detail", now()))
         # 时间格式统一：把老库里 SQLite datetime('now') 写出的无时区 UTC 字符串
         # 一次性规范成带 +00:00 的 ISO-8601，避免同一列空格/T 混排导致排序错位。
         # 只改写严格的 YYYY-MM-DD HH:MM:SS(.fff) 形态；幂等。
