@@ -240,7 +240,7 @@
 - **理由**：项目为通用授权渗透测试而诞生；目标专用捷径会过拟合基准、污染通用行为、泄露测试目标，并让分数不可迁移。适配器可以知道题集格式，通用运行时不能知道“今天考哪道题”。
 - **本轮清理**：移除 `credential_inference.py` 的 `Tide@2026` 兜底；移除 `contradiction.py` 的 `TideSec\s*-\s*登录` 特化；清理 `credential_reuse.py`、`planner_context.py`、`bench/quality_board.py` 的目标/任务示例注释；新增 `tests/test_generic_runtime_hygiene.py` 静态守护。历史一次性整改脚本 `finding_repair.py` 仍含固定任务 ID，但不在运行路径，后续移到维护工具并参数化。
 
-> D1–D39 的实施状态（已落地/部分/未做及原因）见 [docs/366-DESIGN_DECISIONS实施状态审计.md](docs/366-DESIGN_DECISIONS实施状态审计.md)。
+> D1–D40 的实施状态（已落地/部分/未做及原因）见 [docs/366-DESIGN_DECISIONS实施状态审计.md](docs/366-DESIGN_DECISIONS实施状态审计.md)。
 
 ### D39. 验证意图走独立通道，不占探索/利用的 worker 槽
 
@@ -261,3 +261,27 @@
   4. **端点锁顺序**：验证分支先拿 lane 槽，再取端点锁。替代方案：沿用旧顺序（先端点锁再等槽，验证排队时会握住端点锁）；验证使用独立端点锁（会放松同一端点互斥）。理由：不阻塞探索同端点，同时保留端点互斥的质量保护。
   5. **LLM 总并发**：`llm_max_concurrency` 仍全局共享，不新开验证 LLM 池；LLM retester 原有 `_SEM=2` 保持不动。替代方案：把 LLM 并发也分 lane/预留；提高 `llm_max_concurrency`；把 retester 并入验证 lane。理由：先解决 worker 槽位挤占，避免为了“独立”悄悄提高网关总压力；后续有排队数据再单独设计 LLM 预算。
   6. **默认与生效**：默认开启、每任务可配、`new_task` 生效、`verify_lane_enabled=false` 回退；不预先从 `worker_count` 里划走固定槽。替代方案：默认关闭等人工开启；从 `worker_count` 静态预留 2 个验证槽（探索总量反降）；常开不可回退。理由：默认保留完整探索容量，同时给验证独立通道；灰度/回退成本低。
+
+### D40. 合并/反证必须保持极性、类别与证据作用域；误伤恢复只认 Proof 证书
+
+- **决定**：把“合并去重”“反证审计”“误伤修复”三层职责分开，并加以下硬约束：
+  - **自动合并（`finding_merge`）**：
+    - 正/负结论不自动合并；负向 canonical 不得吞并 verified finding；
+    - CSRF 独立成类，不再并入 reset/takeover 簇；即使上游 vulnclass 写成通用 auth/broken，只要标题/根因明确是 CSRF，也按 CSRF 处理；
+    - canonical 选择按“显式上报 > 已验证且有 proof > 其余”，并参考 proof 等级、severity、证据量；不再用 `pending[0]`；
+    - store 合并时，两条行验证等级相同则保留 canonical 自己的 `verify_note` / proof 绑定，不再让 impact_state 或更长引文把子项的 proof_id 覆盖到 canonical 上。
+  - **反证审计（`contradiction`）**：
+    - 负向 refuter 必须有**自己的**负向复核事件；合并继承来的 `not_reproduced`/`discarded` 与旧文案不算独立反证；其新鲜度用自有复核时间，不用被合并刷新过的 `updated_at`；
+    - 已知不同漏洞族的负向证据不能互相否决（`other` 视为通配）；`endpoint_missing` 仍只按目标主端点；
+    - `endpoint_missing` 必须绑定到 404 紧邻的请求路径（URL/路径 token）；仅在 ±120 字符窗口里提到目标端点、或全文提到 `#id`，不再算同一次 404 的证明；合并子项同样受此约束；
+    - `reset_no_persistence` 只对重置/接管类声明生效；声明类别只看标题/根因/vulnclass，不看 `repro`（复现命令可能恰含 `new_password=`，但不代表 finding 在声明“重置持久化”）；
+    - `takeover_unproven` 只绑定 finding 自己声明的 `username+重置后密码`（或显式 `credential_id`）；旧密码凭据的失败登录不再否定“重置为新密码后接管”；独立验证摘要明确写出认证后页面（dashboard/后台/退出登录/用户管理等）时，视为已有认证后证据；验证前更新的凭据不用于事后否决；
+    - `[修复] ...` 与 `[已并入 #N]` 这类维护标记不参与“反证词/目标提及”匹配，避免修复记录自我触发反证；
+  - **误伤修复（`finding_proof_restore`）**：
+    - 只按操作员显式清单恢复；必须先对该 finding 的 ProofObject 做 `offline_verify(require_verified=True)` 且整条证书链 `verify_chain` 通过，不修改证书链、不伪造证书；
+    - 默认 dry-run 在临时副本执行；`--apply` 写前做 SQLite online backup；幂等；
+    - 同步修正 claims、fact_state、被误暂停的依赖意图，并写 activity + decision receipt；
+    - 只恢复有证书且被误伤的 finding；无证书的合并子项只能重置为 `candidate`，不得恢复成 verified。
+- **替代方案**：关闭自动合并（失去去重、证据分散）；只保留最新 finding（丢历史证据）；放宽 proof gate 让“看起来像”的 finding 直接 verified（不安全）；继续用 `updated_at` 当新鲜度（已被本次事故证明会误杀）；用全局 ±120 字符窗口绑定端点（会跨句误绑正对照）；恢复全部否定 finding（会把 `#1` 蜜罐固定回显、`#15` 未证明 CSRF 也洗白）；直接手改 SQL（无备份、无审计票据）；把修复写成运行时自动“平反”（容易与后续新反证打架）。
+- **理由**：本次事故不是“验证太慢”，而是合并与反证传播把旧负证据错误地变成了对真实漏洞的否定。漏洞类别/极性/请求路径是三条不同的归属维度，任何一个用宽松匹配都会把“同端点/同页面”误当成“同一结论”。恢复必须有独立证书与审计链，否则只是用另一次人工改写掩盖误判。
+- **风险/边界**：反证仍是规则系统，不是形式化证明；`other` 仍是通配，可能漏掉部分跨类别反证，也可能在极端文案下误绑；证书只证明“当时复现”，不保证目标后来没变；修复脚本是维护工具，需显式指定 task/finding，不进入运行时自动路径；服务需重启加载新逻辑，历史任务已发生的误伤只能通过该修复脚本按证书恢复。

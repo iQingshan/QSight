@@ -833,12 +833,18 @@ class FindingsRepo(StoreBase):
                     "candidate": 1, "unverified": 1}.get(st, 0)
 
         _canon_id = int(canonical_id)
+        # When both rows are at the same verification tier, keep the
+        # canonical's own verification note/proof binding.  Ranking impact or
+        # quote length ahead of this let a merged child overwrite the
+        # canonical's proof_id/verify_note (real task: #19's note replaced
+        # #13's after a report merged them); the certificate chain then looked
+        # like it belonged to the wrong finding even though both were verified.
         source = max(rows, key=lambda r: (
             _verify_rank(r),
+            1 if int(r.get("id") or 0) == _canon_id else 0,
             max(0, min(4, int(r.get("proof_level") or 0))),
             _finding_rank(str(r.get("impact_state") or ""), _IMPACT_ORDER),
             len(str(r.get("evidence_quotes") or "").strip()),
-            1 if int(r.get("id") or 0) == _canon_id else 0,
         ))
         verify_state = str(source.get("verify_state") or "").strip().lower()
         if verify_state == "verified":

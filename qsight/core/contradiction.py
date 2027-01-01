@@ -36,7 +36,7 @@ import contextlib
 import json
 import re
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from qsight.core import oracle_quality as _oq
 from qsight.db.rows import _finding_class_family, _finding_endpoint_paths
@@ -172,6 +172,14 @@ _POST_AUTH_QUOTE_RE = re.compile(
     r"login\s+success|dashboard|管理后台|后台管理|admin\s*(?:panel|page|console|dashboard)|"
     r"退出登录|logout|Set-Cookie|token\s*[=:]|欢迎[，, ]?\s*admin|用户管理|系统设置|"
     r"\"(?:role|roles|is_admin|admin)\"\s*:", re.I)
+#: Stronger marker for a *verifier summary* (`verify_note`): the summary must
+#: cite an authenticated page/feature, not merely assert "登录成功".  This
+#: catches verified retests whose proof quotes happened to select the reset
+#: page while the verifier's own conclusion names the post-auth page.
+_POST_AUTH_PAGE_RE = re.compile(
+    r"dashboard|管理后台|后台管理|admin\s*(?:panel|page|console|dashboard)|"
+    r"退出登录|logout|用户管理|系统设置|欢迎[，, ]?\s*admin|已登录后台|"
+    r"(?:logged[ -]?in|authenticated)\s+(?:page|dashboard|console)", re.I)
 
 _PARENT_RE = re.compile(r"\[已并入 #(\d+)\]")
 _APPEND_SPLIT_RE = re.compile(
@@ -223,6 +231,19 @@ def _norm_ep(value: Any) -> str:
     return s
 
 
+def _endpoint_in_text(key: str, low: str) -> bool:
+    """Token-aware endpoint match.
+
+    A plain substring check made ``/password_reset`` match
+    ``/password_reset.php`` and let a 404 on a *different* route refute the
+    target.  Require a path boundary after the normalized endpoint (``/`` is
+    allowed so ``/files`` matches ``/files/``).
+    """
+    if not key:
+        return False
+    return bool(re.search(re.escape(key) + r"(?![A-Za-z0-9_.-])", low))
+
+
 def _endpoint_keys(row: dict[str, Any]) -> set[str]:
     keys: set[str] = set()
     for raw in (row.get("endpoint"),):
@@ -258,9 +279,25 @@ def _mentions_id(text: str, rid: int) -> bool:
     return bool(_mention_re(rid).search(str(text or "")))
 
 
+_REPAIR_LINE_RE = re.compile(r"\n?\[修复\][^\n]*")
+_PARENT_MARK_RE = re.compile(r"\[已并入 #\d+\]")
+
+
+def _without_audit_noise(text: str) -> str:
+    """Remove repair/parent markers before looking for a refuting mention.
+
+    A merged child's ``[已并入 #N]`` marker and the repair trail's
+    ``[修复] ...`` line are bookkeeping, not an explicit "finding #N is
+    wrong" statement.  Counting them made a *verified* child refute its own
+    canonical through the word "反证" in the repair line.
+    """
+    text = _REPAIR_LINE_RE.sub("", str(text or ""))
+    return _PARENT_MARK_RE.sub("", text)
+
+
 def _mention_refutes(text: str, rid: int) -> bool:
     """Explicit ``#rid`` mention plus a negative verdict near it (any field)."""
-    blob = str(text or "")
+    blob = _without_audit_noise(text)
     if not blob or not rid:
         return False
     for m in _mention_re(rid).finditer(blob):
@@ -282,9 +319,86 @@ def _near_scope(text: str, match: re.Match[str], tkeys: set[str], rid: int) -> b
         return True
     low = window.lower()
     for key in tkeys:
-        if key and key in low:
+        if _endpoint_in_text(str(key or ""), low):
             return True
     return False
+
+
+_URL_TOKEN_RE = re.compile(r"https?://[^\s\"'<>()]+", re.I)
+_PATH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)")
+
+
+def _path_mentions(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, normalized path) for URLs and bare request paths."""
+    out: list[tuple[int, int, str]] = []
+    covered: list[tuple[int, int]] = []
+    for m in _URL_TOKEN_RE.finditer(text):
+        covered.append((m.start(), m.end()))
+        with contextlib.suppress(Exception):
+            path = _norm_ep(urlsplit(m.group(0)).path or "/")
+            if path:
+                out.append((m.start(), m.end(), path))
+    for m in _PATH_TOKEN_RE.finditer(text):
+        if any(a <= m.start() < b for a, b in covered):
+            continue
+        path = _norm_ep(m.group(1))
+        if path:
+            out.append((m.start(), m.end(), path))
+    out.sort()
+    return out
+
+
+def _endpoint_scope(text: str, match: re.Match[str], ep_keys: set[str], rid: int) -> bool:
+    """Tie a 404 verdict to the *request path it actually reports*.
+
+    Earlier `_near_scope` accepted any target endpoint appearing anywhere in a
+    +/-120 char window.  In real task evidence a negative control read
+    ``GET /reset_password?username=admin -> 404 Not Found ... oracle:
+    /password_reset.php 与 /forgot 同 handler``; the nearby positive comparison
+    made `/forgot` look like the 404 target, so unrelated `/forgot` SQLi
+    findings were discarded.  Use the closest path mention before the 404 (or
+    immediately after it when the sentence is "404 on /path").
+    """
+    keys = {_norm_ep(k) for k in ep_keys if _norm_ep(k)}
+    if not keys:
+        return False
+    mentions = _path_mentions(text)
+    before = [x for x in mentions if x[1] <= match.start()]
+    after = [x for x in mentions if x[0] >= match.end()]
+    if before and match.start() - before[-1][1] <= 120:
+        # A nearby path exists: it is the subject of this 404, even if another
+        # target path appears later in the same window as a positive comparison.
+        return before[-1][2] in keys
+    if after and after[0][0] - match.end() <= 80:
+        return after[0][2] in keys
+    # No path is tied to the 404: accept only an explicit target id right next
+    # to the verdict ("finding #13 -> 404").
+    lo = max(0, match.start() - 60)
+    hi = min(len(text), match.end() + 60)
+    return bool(rid and _mentions_id(_without_audit_noise(text[lo:hi]), rid))
+
+
+def _family_of(row: dict[str, Any]) -> str:
+    """Stable vulnerability family used to avoid cross-class refutation."""
+    try:
+        return str(_finding_class_family(
+            str(row.get("vulnclass") or ""), str(row.get("title") or ""),
+            str(row.get("root_cause") or "")) or "other").lower()
+    except Exception:  # noqa: BLE001
+        return "other"
+
+
+def _families_conflict(target_family: str, refuter_family: str) -> bool:
+    """Known different families must not refute each other.
+
+    ``other`` is allowed as a wildcard because a human/verifier negative probe
+    often has no vulnclass (e.g. "endpoint returns 404").  Known classes such
+    as csrf vs sql_injection / sensitive_field_exposure are incompatible.
+    """
+    return bool(target_family and refuter_family
+                and target_family != "other" and refuter_family != "other"
+                and target_family != refuter_family)
 
 
 def _fields_of(row: dict[str, Any]) -> dict[str, str]:
@@ -304,7 +418,11 @@ def target_kinds_for(row: dict[str, Any]) -> set[str]:
     title = str(row.get("title") or "")
     rc = str(row.get("root_cause") or "")
     vc = str(row.get("vulnclass") or "")
-    meta = f"{title}\n{rc}\n{vc}\n{row.get('repro') or ''}"
+    # Claim metadata only: `repro` is an HTTP sample and routinely contains
+    # `new_password=...` even for a pure SQLi finding.  Letting it decide the
+    # claim class made "SQLi on /forgot" eligible for reset-not-persisted
+    # refutation by a positive reset finding's own negative control.
+    meta = f"{title}\n{rc}\n{vc}"
     fam = _finding_class_family(vc, title, rc)
     kinds = {"endpoint_missing", "generic_refute"}
     if _RCE_META_RE.search(meta) or fam == "command_injection":
@@ -360,10 +478,20 @@ def _collect_hits(
                     continue
                 if kind == "generic_refute":
                     # "误报/不成立" alone is not enough: must name the target
-                    # finding (or be a merged child of it).
-                    ok = is_child or mentioned
+                    # finding next to the verdict.  A merged child's bare
+                    # "反证/误报" (or a repair marker) is not enough; the
+                    # explicit `#id` check below handles real target mentions.
+                    ok = False
                 elif kind == "endpoint_missing":
-                    ok = is_child or mentioned or _near_scope(text, m, ep_keys, rid)
+                    # A 404 only proves the endpoint is missing when it is
+                    # near the target's *primary* endpoint (or names the
+                    # target finding next to the 404).  A passing mention of
+                    # "finding #13" in a different finding's evidence must not
+                    # let an unrelated `/reset_password -> 404` refute it.
+                    # This holds for merged children too: a child materialized
+                    # from a different claim (e.g. CSRF) can carry its own
+                    # negative controls for other routes.
+                    ok = _endpoint_scope(text, m, ep_keys, rid)
                 elif field == "evidence":
                     ok = is_child or mentioned or _near_scope(text, m, tkeys, rid)
                 else:
@@ -382,7 +510,7 @@ def _collect_hits(
             for m in _ENDPOINT_MISSING_TITLE_RE.finditer(title):
                 if not _context_ok(title, m.start()):
                     continue
-                if mentioned or _near_scope(title, m, ep_keys, rid):
+                if _endpoint_scope(title, m, ep_keys, rid):
                     _add(kind, "title", m.group(0))
                     break
         if kind == "reset_no_persistence" and not seen_kind:
@@ -524,13 +652,8 @@ def _login_attempts(exchanges: list[dict[str, Any]] | None) -> list[dict[str, An
 def _associated_credential_ids(row: dict[str, Any],
                                credentials: list[dict[str, Any]] | None) -> list[int]:
     """Credentials bound to a takeover claim (id mention / literal creds / claimed user)."""
-    blob = "\n".join(str(row.get(k) or "") for k in (
-        "title", "root_cause", "evidence", "evidence_quotes", "verify_note", "repro",
-        "counterevidence"))
-    explicit: set[int] = set()
-    for pat in (r"credential_id\s*[=:]\s*(\d+)", r"credential\s*#\s*(\d+)",
-                r"credentials?\s*#\s*(\d+)", r"凭据\s*#\s*(\d+)"):
-        explicit |= {int(x) for x in re.findall(pat, blob, re.I)}
+    blob = _credential_blob(row)
+    explicit = _explicit_credential_ids(row)
     claimed_users: set[str] = set()
     for m in re.finditer(r"username\s*[=:]\s*([A-Za-z0-9_.@\-]{1,64})", blob, re.I):
         claimed_users.add(m.group(1).lower())
@@ -560,6 +683,61 @@ def _associated_credential_ids(row: dict[str, Any],
     return out
 
 
+def _credential_blob(row: dict[str, Any]) -> str:
+    return "\n".join(str(row.get(k) or "") for k in (
+        "title", "root_cause", "evidence", "evidence_quotes", "verify_note", "repro",
+        "counterevidence"))
+
+
+def _explicit_credential_ids(row: dict[str, Any]) -> set[int]:
+    blob = _credential_blob(row)
+    out: set[int] = set()
+    for pat in (r"credential_id\s*[=:]\s*(\d+)", r"credential\s*#\s*(\d+)",
+                r"credentials?\s*#\s*(\d+)", r"凭据\s*#\s*(\d+)"):
+        out |= {int(x) for x in re.findall(pat, blob, re.I)}
+    return out
+
+
+def _claimed_reset_pairs(row: dict[str, Any]) -> set[tuple[str, str]]:
+    """(username, password) pairs the finding itself says were used for reset.
+
+    Only the primary evidence (before auto-merge appendices) counts: appended
+    old findings may mention other accounts/passwords and must not widen which
+    failed logins can refute this claim.  ``verify_note`` is included because
+    the independent retester often records the replay request there.
+    """
+    primary = _APPEND_SPLIT_RE.split(str(row.get("evidence") or ""))[0]
+    blob = "\n".join((
+        str(row.get("title") or ""), str(row.get("root_cause") or ""),
+        primary, str(row.get("verify_note") or ""),
+    ))
+    pairs: set[tuple[str, str]] = set()
+
+    def _add(u: str, p: str) -> None:
+        u = str(u or "").strip().lower()
+        p = str(p or "").strip()
+        if u and p:
+            pairs.add((u, p))
+
+    # username=...&new_password=... / JSON-ish username:... password:...
+    for m in re.finditer(
+            r"(?:username|user|account|email)\s*[=:]\s*([A-Za-z0-9_.@%\-]+)"
+            r"[^\n&]{0,160}?(?:new_password|password|passwd|pwd)\s*[=:]\s*"
+            r"([^\s&,，;；\"'<>]+)", blob, re.I):
+        _add(unquote(m.group(1)), unquote(m.group(2)))
+    # new_password=...&username=...
+    for m in re.finditer(
+            r"(?:new_password|password|passwd|pwd)\s*[=:]\s*"
+            r"([^\s&,，;；\"'<>]+)[^\n&]{0,160}?"
+            r"(?:username|user|account|email)\s*[=:]\s*([A-Za-z0-9_.@%\-]+)",
+            blob, re.I):
+        _add(unquote(m.group(2)), unquote(m.group(1)))
+    # "(admin/QsightPwn2026!)" style pair.
+    for m in re.finditer(r"\(([A-Za-z0-9_.@\-]{2,40})\s*/\s*([^\s)]{4,80})\)", blob):
+        _add(m.group(1), m.group(2))
+    return pairs
+
+
 def _takeover_hits(row: dict[str, Any], credentials: list[dict[str, Any]] | None,
                    exchanges: list[dict[str, Any]] | None,
                    verified_ts: str) -> list[dict[str, Any]]:
@@ -581,7 +759,26 @@ def _takeover_hits(row: dict[str, Any], credentials: list[dict[str, Any]] | None
         return []
     cred_list = [c for c in (credentials or []) if isinstance(c, dict)]
     cred_by_id = {int(c.get("id") or 0): c for c in cred_list}
+    explicit_ids = _explicit_credential_ids(row)
+    claimed_pairs = _claimed_reset_pairs(row)
     assoc_ids = _associated_credential_ids(row, cred_list)
+    if claimed_pairs:
+        # A failed login with a *different* password must not refute "reset
+        # changed the password to P and login as P succeeded".  Bind only the
+        # credential(s) for the claimed account+password, or explicitly named
+        # credential ids.  (Real task: old-password creds for zhangwei were
+        # treated as refutation of a verified reset to Test88888.)
+        _claimed_users = {u for u, _ in claimed_pairs}
+        _claimed_pwds = {p for _, p in claimed_pairs}
+        assoc_ids = [
+            i for i in assoc_ids
+            if i in explicit_ids or (
+                str((cred_by_id.get(i) or {}).get("username") or "").lower()
+                in _claimed_users
+                and str((cred_by_id.get(i) or {}).get("password") or "")
+                in _claimed_pwds
+            )
+        ]
     assoc = [cred_by_id[i] for i in assoc_ids if i in cred_by_id]
     # A claim can legitimately be backed by more than one credential row (e.g.
     # one verified main-app admin session plus a later candidate copy against
@@ -633,8 +830,11 @@ def _takeover_hits(row: dict[str, Any], credentials: list[dict[str, Any]] | None
 
     if not hits:
         quotes = str(row.get("evidence_quotes") or "")
+        note = str(row.get("verify_note") or "")
         valid_linked = any(_cred_is_valid(c) for c in assoc)
-        if not valid_linked and not _POST_AUTH_QUOTE_RE.search(quotes):
+        has_post_auth = bool(_POST_AUTH_QUOTE_RE.search(quotes) or
+                             _POST_AUTH_PAGE_RE.search(note))
+        if not valid_linked and not has_post_auth:
             hits.append({
                 "id": 0, "kind": "takeover_unproven", "field": "proof_quotes",
                 "match": ("声称登录/接管成功，但 proof quotes 只有重置响应，"
@@ -678,6 +878,7 @@ def plan_contradictions(
             tk = tk & set(kinds)
         if not tk:
             continue
+        target_family = _family_of(r)
         _primary = _norm_ep(r.get("endpoint"))
         primary_keys = {_primary} if _primary else set(tkeys)
         ev = review_events.get(rid)
@@ -715,10 +916,26 @@ def plan_contradictions(
             is_child = oid in child_ids
             if ost == "merged" and not is_child:
                 continue
+            ostate = str(o.get("verify_state") or "").strip().lower()
             # A discarded row is not reliable refutation evidence.
-            if str(o.get("verify_state") or "").strip().lower() == "discarded":
+            if ostate == "discarded":
                 continue
-            o_ts = str(o.get("updated_at") or o.get("created_at") or "")
+            # A negative verdict counts only when the refuter reached that
+            # verdict on its own review.  Rows that merely inherited a
+            # negative state/notes from a merge (e.g. a CSRF finding that
+            # absorbed an old failed reset finding) are not independent
+            # refutation evidence.  For such reviewed negatives the freshness
+            # clock is the review time, not `updated_at` (which a later merge
+            # may bump even though the negative evidence is old).
+            o_ev = review_events.get(oid)
+            o_ev_state = str(o_ev[0] or "").strip().lower() if o_ev else ""
+            o_ev_ts = str(o_ev[1] or "") if o_ev else ""
+            if ostate in NEGATIVE_STATES:
+                if o_ev_state not in NEGATIVE_STATES:
+                    continue
+                o_ts = o_ev_ts or str(o.get("updated_at") or o.get("created_at") or "")
+            else:
+                o_ts = str(o.get("updated_at") or o.get("created_at") or "")
             # Only evidence newer than the target's latest successful
             # verification may refute it (independent re-verify wins).
             if verified_ts and o_ts and o_ts < verified_ts:
@@ -727,9 +944,17 @@ def plan_contradictions(
             all_text = "\n".join(fields.values())
             mentioned = _mentions_id(all_text, rid)
             row_scope = bool(is_child or mentioned or (tkeys & _endpoint_keys(o)))
+            cross_family = _families_conflict(target_family, _family_of(o))
             for h in _collect_hits(target, fields, kinds=tk, oid=oid,
                                    is_child=is_child, row_scope=row_scope,
                                    mentioned=mentioned, primary_keys=primary_keys):
+                # A CSRF/CSRF-ish negative finding must not negate an SQLi or
+                # takeover chain just because both live on the same page.
+                # endpoint_missing is already scoped to the primary endpoint
+                # and generic_refute requires an explicit refuting mention.
+                if cross_family and str(h.get("kind") or "") not in (
+                        "endpoint_missing", "generic_refute"):
+                    continue
                 h["source"] = "merged_child" if is_child else "finding"
                 hits.append(h)
 

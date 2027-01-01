@@ -13,6 +13,12 @@ import json
 import re
 from typing import Any
 
+from qsight.db.rows import finding_is_auto_candidate
+
+
+_NEGATIVE_STATES = {"not_reproduced", "discarded"}
+_SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+
 
 _CLASS_PATTERNS = {
     # Do NOT classify any SQL statement (`UPDATE users ...`) as SQLi: a
@@ -26,6 +32,12 @@ _CLASS_PATTERNS = {
     "rce": re.compile(r"\brce\b|命令执行|命令注入|任意代码|webshell|ping\s+注入", re.I),
     "info": re.compile(r"敏感信息|信息泄露|明文|默认密码|用户枚举|账号枚举|响应泄露.*密码|泄露.*字段", re.I),
     "reset": re.compile(r"密码重置|重置密码|找回密码|forgot|password\s+reset|reset\s+password", re.I),
+    # CSRF is a distinct claim (state-changing action lacks anti-CSRF) from
+    # "the reset endpoint itself is broken".  Keep it separate so a CSRF
+    # finding cannot absorb or inherit an old reset/takeover verdict.
+    "csrf": re.compile(
+        r"\bcsrf\b|跨站请求伪造|无\s*csrf\s*token|缺少\s*csrf|没有\s*csrf|"
+        r"csrf\s*token\s*(?:校验|验证)?\s*(?:缺失|未校验|无)", re.I),
     "upload": re.compile(r"上传|upload", re.I),
 }
 
@@ -35,7 +47,11 @@ def _classes(text: str) -> set[str]:
     return {k for k, rx in _CLASS_PATTERNS.items() if rx.search(text)}
 
 
-_STRONG_CLASSES = {"sqli", "ssrf", "rce", "upload", "reset"}
+_STRONG_CLASSES = {"sqli", "ssrf", "rce", "upload", "reset", "csrf"}
+
+
+def _is_negative(row: dict[str, Any]) -> bool:
+    return str(row.get("verify_state") or "").strip().lower() in _NEGATIVE_STATES
 
 
 def _primary_class(row: dict[str, Any]) -> str:
@@ -56,6 +72,13 @@ def _primary_class(row: dict[str, Any]) -> str:
         return "rce"
     if vc in ("file_upload", "upload", "unrestricted_upload"):
         return "upload"
+    if vc in ("csrf", "cross_site_request_forgery"):
+        return "csrf"
+    # A CSRF claim is distinct even when an upstream reporter used a generic
+    # auth/reset vulnclass: the anti-CSRF angle must not be folded into the
+    # reset/takeover cluster.
+    if _CLASS_PATTERNS["csrf"].search(text):
+        return "csrf"
     if vc in ("unauthorized_password_reset", "broken_authentication",
               "broken_access_control", "unauthorized_access"):
         return "reset" if _CLASS_PATTERNS["reset"].search(text) else "other"
@@ -64,7 +87,7 @@ def _primary_class(row: dict[str, Any]) -> str:
         return "info"
     if vc in ("business_logic",):
         return "other"
-    for _cls in ("sqli", "rce", "ssrf", "upload", "reset", "info"):
+    for _cls in ("sqli", "csrf", "rce", "ssrf", "upload", "reset", "info"):
         if _CLASS_PATTERNS[_cls].search(text):
             return _cls
     return "other"
@@ -72,6 +95,12 @@ def _primary_class(row: dict[str, Any]) -> str:
 
 def _compatible(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """Never collapse different root causes just because they share an endpoint."""
+    # Positive and negative conclusions are different claims about the same
+    # root cause.  Auto-merge must never let a negative canonical absorb a
+    # verified positive finding (or vice versa); only an explicit re-verify
+    # path may change a finding's polarity.
+    if _is_negative(a) != _is_negative(b):
+        return False
     ta = " ".join(str(a.get(k) or "") for k in ("title", "root_cause", "vulnclass"))
     tb = " ".join(str(b.get(k) or "") for k in ("title", "root_cause", "vulnclass"))
     ca, cb = _classes(ta), _classes(tb)
@@ -83,6 +112,26 @@ def _compatible(a: dict[str, Any], b: dict[str, Any]) -> bool:
     if pa == "other" and pb == "other":
         return bool(ca & cb) or (not ca and not cb)
     return False
+
+
+def _canonical_key(row: dict[str, Any]) -> tuple:
+    """Prefer explicit + independently verified findings as canonical.
+
+    Mirrors the canonical ranking already used by the report path: explicit
+    findings outrank auto candidates, and among them a proof-backed verified
+    row outranks an unverified one.  The old code used the cluster's first id,
+    which let an older negative row swallow newer verified findings.
+    """
+    state = str(row.get("verify_state") or "").strip().lower()
+    proof = max(0, min(4, int(row.get("proof_level") or 0)))
+    quotes = bool(str(row.get("evidence_quotes") or "").strip())
+    verified = 1 if state == "verified" and proof > 0 and quotes else 0
+    explicit = 0 if finding_is_auto_candidate(row) else 1
+    negative = 1 if _is_negative(row) else 0
+    sev = _SEVERITY_ORDER.get(str(row.get("severity") or "").strip().lower(), 0)
+    evidence_len = len(str(row.get("evidence") or "").strip())
+    return (explicit, verified, negative, proof, sev, evidence_len,
+            -int(row.get("id") or 0))
 
 
 async def _cancel_derived_intents(store: Any, task_id: str, canonical: int,
@@ -127,8 +176,7 @@ async def merge_clusters(store: Any, task_id: str) -> dict[str, Any]:
     rows = []
     with contextlib.suppress(Exception):
         rows = [dict(r) for r in await store._fetchall(
-            "SELECT id,title,severity,verify_state,impact_state,root_cause,vulnclass,"
-            "endpoint FROM findings WHERE task_id=? "
+            "SELECT * FROM findings WHERE task_id=? "
             "AND COALESCE(status,'')<>'merged' ORDER BY id", (task_id,)) or []]
     if len(rows) < 2:
         return {"merged": 0, "clusters": []}
@@ -141,7 +189,14 @@ async def merge_clusters(store: Any, task_id: str) -> dict[str, Any]:
         # still has to merge.  The old all-or-nothing check blocked that.
         pending = list(dict.fromkeys(int(x) for x in (c.get("finding_ids") or []) if int(x)))
         preferred = int(c.get("representative_id") or 0)
-        pending.sort(key=lambda x: (0 if x == preferred else 1, x))
+
+        def _sort_key(fid: int) -> tuple:
+            key = _canonical_key(by_id.get(fid) or {})
+            # `_canonical_key` ends with -id; insert the cluster's preferred
+            # representative as a tie-breaker immediately before it.
+            return key[:-1] + (1 if fid == preferred else 0, key[-1])
+
+        pending.sort(key=_sort_key, reverse=True)
         while pending:
             rep = pending[0]
             group = [rep] + [d for d in pending[1:]
