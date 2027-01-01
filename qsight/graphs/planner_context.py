@@ -1149,6 +1149,46 @@ async def assets_and_creds(store: Any, task_id: str, *, limit: int = 8) -> str:
             parts.append("## 范围内未测资产（覆盖率缺口）\n"
                          + "\n".join(f"- `{x}`" for x in items[:limit])
                          + "\n这些资产还没有任何意图锚定过 —— 优先从它们派单。")
+    # 根域/通配符任务：给 planner 一条明确可选的资产测绘入口。外部查询只在
+    # worker 真正调用 asset_search 工具时发生；这里只提示，不自动发请求。
+    with contextlib.suppress(Exception):
+        _trow = await store._fetchone("SELECT scope FROM tasks WHERE id=?", (task_id,))
+        _scope = json.loads(((_trow or {}).get("scope") if isinstance(_trow, dict)
+                             else (_trow["scope"] if _trow is not None else "[]")) or "[]")
+        _domain_scope = False
+        for _entry in _scope or []:
+            _s = str(_entry or "").strip().lower()
+            if _s.startswith("*."):
+                _domain_scope = True
+                break
+            if not _s or "://" in _s or "/" in _s or ":" in _s:
+                continue
+            try:
+                import ipaddress as _ipaddr
+                _ipaddr.ip_address(_s)
+                continue
+            except Exception:  # noqa: BLE001 - not an IP: treat domain-like entries
+                pass
+            if "." in _s:
+                _domain_scope = True
+                break
+        _used = await store._fetchone(
+            "SELECT 1 x FROM tool_runs WHERE task_id=? AND tool='asset_search' LIMIT 1",
+            (task_id,))
+        if _used is None:
+            _used = await store._fetchone(
+                "SELECT 1 x FROM activity WHERE task_id=?"
+                " AND (title='asset_search' OR title='外部测绘导入资产') LIMIT 1",
+                (task_id,))
+        if _domain_scope and _used is None:
+            parts.append(
+                "## 外部资产测绘（工具可用，尚未执行）\n"
+                "本任务 scope 是根域/通配符；在逐个探测前，可先派一条意图："
+                "`资产测绘：用 asset_search 收集 scope 根域的资产并入库`"
+                "（摘要含“资产测绘/信息收集/测绘”会自动绑定 asset_search 工具）。"
+                "worker 调用 asset_search 后会按根域查询已配置的 FOFA/Hunter/Quake，"
+                "过滤范围外/无效/重复资产，把有效资产直接写入本任务资产表并唤醒后续测试；"
+                "无需手动预览或导入。")
     with contextlib.suppress(Exception):
         creds = await store.list_credentials(task_id, limit=5)
         if creds:

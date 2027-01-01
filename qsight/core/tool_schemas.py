@@ -691,3 +691,24 @@ class BlindExtractArgs(BaseModel):
     follow_redirects: bool = Field(default=False, description="是否跟随 3xx（默认否）")
     evidence_max_chars: int = Field(default=400, ge=120, le=4000,
                                     description="每候选 observation 快照上限")
+
+
+class AssetSearchArgs(BaseModel):
+    """按任务 scope 调用 FOFA/Hunter/Quake 做资产测绘并自动导入有效资产。"""
+
+    providers: list[str] = Field(
+        default_factory=list,
+        description="可选：fofa / hunter / quake 子集；留空=用设置里已启用的 provider",
+    )
+    raw_query: str = Field(
+        default="",
+        description="可选：自定义原始查询；留空按 scope 根域自动生成（如 domain=\"xx.com\"）",
+    )
+    query_template: str = Field(
+        default="",
+        description="可选查询模板，{domain} 代表根域；留空用各 provider 默认模板",
+    )
+    max_results: int = Field(
+        default=0, ge=0, le=500,
+        description="最多处理多少条/单 provider；0=使用设置默认值",
+    )

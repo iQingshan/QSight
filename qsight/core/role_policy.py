@@ -61,7 +61,7 @@ COMMON_SAFE_TOOLS: tuple[str, ...] = (
     "traffic_get", "node_detail", "evidence_search", "search_experience",
     "search_all_worker_traces", "goal_list", "goal_update", "goal_todo",
     "read_file", "grep_file", "web_search", "web_fetch", "fetch_output",
-    "invalidate_fact", "discard_finding", "verify_finding", "run_oracle",
+    "invalidate_fact", "discard_finding", "verify_finding", "run_oracle", "asset_search",
 )
 
 #: Core worker tools that contain the "do the thing" surface.  Only roles that

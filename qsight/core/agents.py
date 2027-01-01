@@ -40,7 +40,7 @@ T_WORKER = ["http_request", "probe_many", "http_scan", "tcp_probe", "sqlmap_scan
             # 绑定模型根本看不到它们（1782 次调用里 0 次）。
             "rev_template",
             # 对照矩阵（docs/216 P0-B）：越权/IDOR/布尔注入的唯一高效打法
-            "probe_matrix", "run_authz_experiment", "recon_fusion", "campaign_v2_batch",
+            "probe_matrix", "run_authz_experiment", "recon_fusion", "asset_search", "campaign_v2_batch",
             # Oracle Lab 硬门禁（docs/337 P0-3）：盲 oracle 必须先做正/负重复对照
             "run_oracle",
             # Python 原生能力工具箱（core/toolkit.py，单一注册表）
@@ -82,6 +82,9 @@ T_WORKER_ALWAYS = ["traffic_search", "get_trace_handle"]
 #: 意图里出现这些词 → 追加对应工具（只做"相关性放行"，不做类型判定）
 TOOL_HINTS: dict[str, tuple[str, ...]] = {
     "http_request": ("http", "请求", "get", "post", "接口", "页面", "url", "响应", "路径"),
+    "asset_search": ("资产测绘", "资产发现", "资产收集", "信息收集", "测绘", "fofa", "hunter",
+                     "quake", "quark", "子域", "子域名", "根域", "全域", "域名资产", "资产搜索",
+                     "外部资产", "asset_search"),
     "probe_many": ("批量", "一次", "多条", "多个", "一组", "枚举", "爆破", "扫", "逐个",
                    "路径", "字典", "对比", "diff", "注入", "payload", "越权", "参数值"),
     "http_scan": ("扫描", "注入", "xss", "越权", "遍历", "探测", "scan"),
@@ -302,7 +305,7 @@ _NEW_CAP_TOOLS = {
 # 非 profile 常驻、仅按提示词命中的工具：probe_api 只在接口/字段类意图里值得付 schema；
 # 结论复核/推翻/丢弃三件套也按关键词放行（否则 T_WORKER 里配了、worker 实际仍拿不到）。
 _HINT_ONLY_TOOLS = _NEW_CAP_TOOLS | {
-    "probe_api", "invalidate_fact", "verify_finding", "discard_finding"}
+    "probe_api", "invalidate_fact", "verify_finding", "discard_finding", "asset_search"}
 
 
 def profile_for(summary: str) -> str:

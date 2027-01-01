@@ -569,3 +569,14 @@
 - **替代方案**：让 agent 自助申请/自动生成 grant（会绕过“仅操作员显式授予”的安全边界）；继续只暴露 API/DB 没有页面（用户明确指出审批 UI 缺失）；把 `allow_mass` 默认勾选（危险）；仅显示原始 safety JSON（难以操作）；为审批新增一套独立 API（重复后端能力）。
 - **理由**：安全围栏的默认拒绝已经生效，但操作员缺少直观的 scoped grant 入口；把已有 API 做成带确认和风险提示的 UI，可以在不降低安全门槛的前提下让合法的高危验证继续推进。
 - **风险/边界**：UI 只做客户端校验，最终仍由服务端 `grant_approval` 校验范围/配额；`object_ids` 在 `allow_mass=false` 时是警告而非硬性必填（某些 bash hash 场景合法为空）；任务列表最多 200 条；`granted_by` 固定 operator 因 `/api/me` 仍是占位；未做真实浏览器点击级完整回归（tsc + 结构/页面加载验证），且 agent 端 grant 工具仍缺失，属于下一轮。
+
+### D68. 资产测绘改为“任务运行期工具”，撤掉独立页面与手动预览导入
+
+- **决定**：
+  - 按用户反馈，资产测绘不再作为独立 `/asset-search` 页面和导航入口；删除 `AssetSearchCenter` / `AssetSearchPanel` 与任务详情资产 tab 的“外部测绘”手动面板。Provider 凭据与全局参数留在设置组 `asset_search`（只写密钥），底层 `/api/asset-search/*` 的 preview/import 端点保留作为服务/管理接口，但不再作为主要用户路径。
+  - 新增 worker 工具 `asset_search`（`qsight/core/tools.py` + `tool_schemas.AssetSearchArgs`）：任务运行时由 planner/worker 选择调用；服务入口 `asset_search.collect_assets` 一步完成检索 → 过滤（仅保留 `in_scope=true` 且非 dropped 的条目；范围外/无效丢弃）→ 自动导入（含已存在资产的 provenance 合并）→ 写资产表/资产图/activity/audit/wake_bus。`asset_search` 只返回摘要，不向用户索要手工勾选。
+  - 工具注册：`agents.T_WORKER` 白名单 + `TOOL_HINTS`（资产测绘/测绘/fofa/hunter/quake/子域/根域/全域/信息收集等）+ `_HINT_ONLY_TOOLS`；`roles.tools_for` 给 coverage_manager / chain_owner；`role_policy.COMMON_SAFE_TOOLS` 允许。`planner_context.assets_and_creds` 对根域/通配符且尚未执行过 asset_search 的任务注入一条可派单提示，建议先派“资产测绘：用 asset_search…”，直到 `tool_runs` 出现 asset_search 后消失。
+  - 用户可见结果：资产表（任务详情“资产”tab，使用 `/api/assets?limit=1000` 全量视图，而非 summary 的 200 条截断）出现新增 host/root_domain/service；资产图与 provenance 同步；后续轮次继续全域测试。真实 FOFA 测试见 D65；本轮另直接构建 worker 工具并实际调用 `asset_search(providers=['fofa'], max_results=5)`，成功返回“获取 5 条、重复 5 条合并”的摘要（此任务 B 之前已导入 91 条），证明工具接线可执行。
+- **替代方案**：保留独立页面 + 手动预览（用户明确否定，认为不是“任务运行选择”）；让任务启动时无条件自动查外部引擎（未经任务内选择、且第三方外发需要显式触发）；只加 planner 提示不注册真实工具（不可执行）；worker 工具自动把范围外/重复资产也写库（污染资产/越界）；在 tool 内只返回 preview 让 worker 再手工调用 import（多一步，不符合用户“其余计入资产”）。
+- **理由**：用户要的是“任务运行时可调用的工具”，测绘完成后自动过滤无效资产并入库继续测试；独立页面和手动勾选是错误的产品形态。一步式 `collect_assets` 保留安全过滤（scope 重校验、去重、provenance 合并、审计），同时把动作放回任务执行流。
+- **风险/边界**：是否调用由模型决定；已用真实任务验证：planner 首轮生成“资产测绘：用 asset_search 收集 *.shfuyi.com.cn 根域资产并入库”意图，修复 stale payload lease 后 worker 调用 asset_search，FOFA 检索 92 条、范围外丢弃 0、重复 1、自动导入 91 条并写 fact #305，随后继续全域测试（任务资产最终 199 后人工停止）；但不同模型/目标下是否总会选择仍需观察。Hunter/Quake 仍只有 mock 测试；`asset_search` 把有效资产写入本地资产表，不直接产生 verified finding，后续仍需常规验证；provider 配置 UI 退化为设置组 + 管理 API，暂未在设置页提供 provider 级查询模板编辑；`web/lib/types.ts` 中仍有旧的资产测绘类型未清理（仅类型、不影响构建）；全量本地回归 **216 passed**，`tsc` 与 `next build` 通过，`web/out` 已重建并移除 `/asset-search` 路由。

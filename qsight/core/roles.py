@@ -40,7 +40,7 @@ ROLES: dict[str, dict[str, Any]] = {
                   "identity_action", "identity_matrix",
                   "verify_http", "verify_ssrf", "verify_session", "verify_takeover",
                   "verify_business", "verify_timing", "verify_evm",
-                  "verify_sqli"),
+                  "verify_sqli", "asset_search"),
     },
     "source_auditor": {
         "name": "源码审计",
@@ -124,7 +124,7 @@ ROLES: dict[str, dict[str, Any]] = {
                   # classified as coverage_manager (覆盖/入口/矩阵/身份对照).  These
                   # tools must be on the role surface or the runtime role guard
                   # rejects every campaign_v2_batch call (12/12 observed).
-                  "campaign_v2_batch", "run_authz_experiment"),
+                  "campaign_v2_batch", "run_authz_experiment", "asset_search"),
     },
     "worker": {"name": "执行者", "prompt": "", "tools": ()},
 }

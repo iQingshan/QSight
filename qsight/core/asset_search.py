@@ -1700,9 +1700,57 @@ async def _record_import_run(store: Any, task_id: str, *, preview_id: str, ts: s
     return run_id
 
 
+async def collect_assets(
+    store: Any,
+    settings: Any,
+    task_id: str,
+    *,
+    providers: Any = None,
+    raw_query: str = "",
+    query_template: str = "",
+    max_results: Any = None,
+) -> dict[str, Any]:
+    """任务运行时的一步式资产测绘：检索 → scope/重复过滤 → 自动导入。
+
+    这是 worker ``asset_search`` 工具的后端入口：调用方不需要先预览再手动勾选。
+    所有 ``in_scope`` 条目（含已存在资产，用于合并 provenance）交给
+    :func:`import_assets`，由后者再次做 scope 校验、去重与批量入库；越界/无效
+    条目不会写入资产表。返回 ``{"ok", "preview", "import", "counts", "errors"}``。
+    """
+    preview = await preview_assets(
+        store, settings, task_id,
+        providers=providers, raw_query=raw_query,
+        query_template=query_template, max_results=max_results,
+    )
+    items = [
+        it for it in (preview.get("items") or [])
+        if isinstance(it, dict) and it.get("in_scope") is True and not it.get("dropped")
+    ]
+    imported: dict[str, Any] = {}
+    if items:
+        imported = await import_assets(
+            store, settings, task_id, items,
+            preview_id=str(preview.get("preview_id") or ""),
+        )
+    errors = list(preview.get("errors") or [])
+    if imported.get("errors"):
+        errors.extend(imported.get("errors") or [])
+    ok = bool(preview.get("ok") or imported.get("ok"))
+    return {
+        "ok": ok,
+        "task_id": task_id,
+        "preview": preview,
+        "import": imported,
+        "counts": preview.get("counts") or {},
+        "providers": preview.get("providers") or [],
+        "root_domains": preview.get("root_domains") or [],
+        "errors": errors,
+    }
+
+
 __all__ = [
     "PREVIEW_KEY_PREFIX", "RUNS_KEY_PREFIX", "SETTINGS_PROVIDERS_KEY", "Target",
-    "ProviderConfigError", "build_query_plan", "derive_targets", "evaluate_scope",
+    "ProviderConfigError", "build_query_plan", "collect_assets", "derive_targets", "evaluate_scope",
     "import_assets", "list_providers", "list_runs", "load_provider_configs",
     "policy_for", "preview_assets", "provider_status", "root_domain_for_host",
     "test_provider", "update_provider_config", "utc_now",

@@ -14,7 +14,6 @@ import WorldModelPanel from "@/components/WorldModelPanel";
 import SightOverview from "@/components/SightOverview";
 import ThreeGraphWorkspace from "@/components/ThreeGraphWorkspace";
 import QuestionBoard from "@/components/QuestionBoard";
-import AssetSearchPanel from "@/components/AssetSearchPanel";
 
 type Tab = "graphs" | "overview" | "world" | "activity" | "questions" | "graph" | "findings" | "coverage" | "agents" | "facts" | "assets" | "traffic" | "approvals" | "files" | "traces";
 
@@ -125,7 +124,6 @@ export default function TaskDetail({ id }: { id: string }) {
   const [files, setFiles] = useState<{ name: string; path: string; is_dir: boolean; size: number }[]>([]);
   const [dir, setDir] = useState("");
   const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
-  const [assetSearchOpen, setAssetSearchOpen] = useState(false);
   const [err, setErr] = useState("");
   const [traces, setTraces] = useState<any[]>([]);
   const [traffic, setTraffic] = useState<any>(null);
@@ -925,21 +923,9 @@ export default function TaskDetail({ id }: { id: string }) {
 
       {tab === "assets" && (
         <div className="stack">
-          <Card
-            title={`资产（${assets.length}）`}
-            extra={
-              <button
-                type="button"
-                className={assetSearchOpen ? "primary" : "ghost"}
-                onClick={() => setAssetSearchOpen((v) => !v)}
-                title="通过 FOFA / Hunter / Quake 检索 *.scope 资产，预览 scope 过滤后导入本任务"
-              >
-                <Icon name="search" size={13} /> {assetSearchOpen ? "收起外部测绘" : "外部测绘"}
-              </button>
-            }
-          >
+          <Card title={`资产（${assets.length}）`}>
             {assets.length === 0 ? (
-              <Empty icon="server" title="暂无资产" hint="scope 种子资产与 worker 发现的资产都会出现在这里；也可以点右上角“外部测绘”从 FOFA / Hunter / Quake 导入。" />
+              <Empty icon="server" title="暂无资产" hint="scope 种子资产、worker 发现的资产与任务运行中 asset_search 工具导入的资产都会出现在这里。" />
             ) : (
               <table className="table">
                 <thead><tr><th>类型</th><th>值</th><th>URL</th><th>最近出现</th></tr></thead>
@@ -956,16 +942,6 @@ export default function TaskDetail({ id }: { id: string }) {
               </table>
             )}
           </Card>
-          {assetSearchOpen ? (
-            <AssetSearchPanel
-              taskId={id}
-              onImported={() => {
-                loadTask();
-                api.assets(id, 1000).then((r) => setAssets((r.items || []) as any)).catch(() => {});
-                push("ok", "外部测绘资产已导入，正在刷新资产表");
-              }}
-            />
-          ) : null}
         </div>
       )}
 

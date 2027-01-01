@@ -50,7 +50,7 @@ from qsight.core.egress_policy import EgressDenied, denial_text, task_egress_dec
 from qsight.core.scan import scan_param
 from qsight.core.terminal import ScopeViolation
 from qsight.core.tool_schemas import (
-    AddIntentArgs, ApprovalArgs, BashArgs, BrowseArgs, BrowserArgs, CompanyScopeArgs, ConstraintsArgs,
+    AddIntentArgs, ApprovalArgs, AssetSearchArgs, BashArgs, BrowseArgs, BrowserArgs, CompanyScopeArgs, ConstraintsArgs,
     CredentialArgs, CredentialRuleArgs, DiscardFindingArgs, DiscoverArgs, ExpandDigestArgs, ExploitSearchArgs,
     GetTraceHandleArgs, GoalMetArgs, GraphOverviewArgs, GraphqlArgs, HarvestArgs, HttpRequestArgs, HttpScanArgs,
     InsertAssetsArgs, IntelArgs, InvalidateFactArgs, KillWorkArgs, ListAssetsArgs,
@@ -409,7 +409,7 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
                          "verify_evm", "verify_sqli", "evm_rpc", "keccak256", "waf_mutate", "source_audit",
                          "android_profile", "agent_target_start", "agent_target_records",
                          "agent_target_respond", "agent_target_stop", "goal_list",
-                         "goal_update", "goal_todo"):
+                         "goal_update", "goal_todo", "asset_search"):
                 with contextlib.suppress(Exception):
                     await ctx.store.record_tool_run(
                         ctx.task_id, ctx.intent_id, _name, True,
@@ -2070,6 +2070,63 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                 f"{st.get('endpoints', 0)} 入口 / {st.get('operations', 0)} 操作 / "
                 f"{st.get('params', 0)} 参数；已写入世界模型 task.recon_fusion；"
                 "下一步可用 run_authz_experiment 执行新生成的 source_operation 实验卡。")
+
+    async def asset_search(providers: list[str] | None = None, raw_query: str = "",
+                           query_template: str = "", max_results: int = 0) -> str:
+        """**外部资产测绘工具**：按任务 scope 根域查询 FOFA/Hunter/Quake，自动过滤无效/范围外/重复资产并把有效资产写入本任务资产表，随后继续全域测试。"""
+        from qsight.core import asset_search as _as
+
+        settings = getattr(ctx, "settings", None)
+        if settings is None:
+            return ("ERROR: 资产测绘需要应用设置（providers/密钥配置）；"
+                    "请确认任务 runner 已注入 settings。")
+        try:
+            res = await _as.collect_assets(
+                ctx.store, settings, ctx.task_id,
+                providers=providers or None,
+                raw_query=str(raw_query or ""),
+                query_template=str(query_template or ""),
+                max_results=(int(max_results) if int(max_results or 0) > 0 else None),
+            )
+        except Exception as exc:  # noqa: BLE001 - tool must report, not crash worker
+            return f"ERROR: 资产测绘失败：{type(exc).__name__}: {str(exc)[:300]}"
+        pv = res.get("preview") or {}
+        imp = res.get("import") or {}
+        counts = res.get("counts") or {}
+        errors = list(res.get("errors") or [])
+        if not res.get("ok"):
+            detail = "；".join(
+                f"{e.get('provider') or '?'}: {str(e.get('error') or e.get('code') or '')[:180]}"
+                for e in errors[:4] if isinstance(e, dict)
+            )
+            return ("ERROR: 外部资产测绘未取得可用结果。请检查已配置的引擎密钥/查询"
+                    + (f"（{detail}）" if detail else "。"))
+        roots = res.get("root_domains") or []
+        providers_used = res.get("providers") or pv.get("providers") or []
+        queries = pv.get("queries") or []
+        lines = ["## 外部资产测绘完成（自动过滤并导入）"]
+        if roots:
+            lines.append("- 根域：" + "、".join(str(x) for x in roots[:4]))
+        if providers_used:
+            lines.append("- 引擎：" + "、".join(str(x) for x in providers_used[:6]))
+        if queries:
+            lines.append("- 查询：" + "；".join(
+                f"{q.get('provider')}: {str(q.get('query') or '')[:100]}"
+                for q in queries[:4] if isinstance(q, dict)))
+        lines.append(
+            f"- 检索：获取 {int(counts.get('fetched') or 0)} 条，范围内 {int(counts.get('in_scope') or 0)} 条，"
+            f"范围外/无效丢弃 {int(counts.get('dropped') or 0)} 条，重复 {int(counts.get('duplicates') or 0)} 条")
+        if imp:
+            lines.append(
+                f"- 入库：新增 {int(imp.get('imported') or 0)} 个资产，"
+                f"已存在/合并 {int(imp.get('duplicates') or 0)} 个，"
+                f"越界/无效跳过 {int(imp.get('out_of_scope') or 0) + int(imp.get('invalid') or 0)} 个")
+        if errors:
+            lines.append("- 部分引擎错误：" + "；".join(
+                f"{e.get('provider') or '?'}: {str(e.get('error') or '')[:100]}"
+                for e in errors[:3] if isinstance(e, dict)))
+        lines.append("有效资产已进入本任务资产表；继续用 `list_assets` 查看新资产，并在新增 host/服务上推进全域测试（不要重复测绘）。")
+        return "\n".join(lines)
 
     async def _batch(urls: list[str], method: str, body: str,
                      headers: dict[str, str] | None, timeout_s: int,
@@ -3881,6 +3938,12 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                               "source map 或直接文本，抽取入口/方法/参数/鉴权，写入世界模型并"
                               "生成对应 authz 实验卡。", ReconFusionArgs,
               recon_fusion, read_only=True),
+        _tool("asset_search",
+              "**外部资产测绘工具**：当任务 scope 是根域/通配符（如 *.example.com）或需要补全"
+              "全域资产时调用。自动按根域查询已配置的 FOFA/Hunter/Quake，过滤范围外/无效/重复"
+              "资产，把有效资产写入本任务资产表（含 host/root_domain/service/来源），随后继续"
+              "全域渗透测试；无需先预览或手动导入。providers 可留空用已启用引擎。",
+              AssetSearchArgs, asset_search, read_only=False),
         _tool("campaign_v2_batch", "**执行 Campaign V2 批量任务**：当前 intent 绑定的 baseline/authz 批量矩阵；"
                                     "一次调用完成整批，不要逐端点手打。", CampaignV2BatchArgs,
               campaign_v2_batch, read_only=True),

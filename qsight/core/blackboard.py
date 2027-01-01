@@ -336,7 +336,13 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
                     _cap = int(_lane_caps.get(_lane, 0) or 0)
                     if _cap <= 0 or int(_active_lanes.get(_lane) or 0) >= _cap:
                         continue
-                if float(p.get("lease_until") or 0) > now:      # 别人正在跑
+                # For control-plane intents the claim rows are authoritative;
+                # the payload lease is only a mirror.  A stale mirror left by
+                # an interrupted/requeued attempt must not hide an open intent
+                # forever (observed: asset_search intent created by planner,
+                # open with no claim rows but payload lease_until in future).
+                if (not _cp_managed(p)
+                        and float(p.get("lease_until") or 0) > now):  # 别人正在跑
                     continue
                 if not await satisfied(store, task_id, list(p.get("requires") or [])):
                     continue
