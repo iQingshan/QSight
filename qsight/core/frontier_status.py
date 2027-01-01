@@ -62,6 +62,14 @@ def build_status(settings: Any = None) -> dict[str, Any]:
         flags={"pull_drain_enabled": drain,
                "pull_drain_max": int(_flag(settings, "pull_drain_max", 2) or 0)},
         detail="灰度：worker 完成后可续领；仍保留 LangGraph superstep fan-in 屏障。")
+    verify_on = bool(_flag(settings, "verify_lane_enabled", True))
+    add("verify_lane", module="qsight.core.scheduling_lanes",
+        entrypoint="graphs/task.py work / plan / refill / drain", ready=True,
+        mode="on" if verify_on else "off",
+        flags={"verify_lane_enabled": verify_on,
+               "verify_lane_concurrency": int(_flag(settings, "verify_lane_concurrency", 2) or 0),
+               "verify_lane_per_host": int(_flag(settings, "verify_lane_per_host", 2) or 0)},
+        detail="verifier/critic/oracle_engineer 走独立信号量 + 独立 host 闸门；不占 primary worker 槽，安全门禁不变。")
 
     # ---- governance / context ----
     add("tool_guard", module="qsight.core.tool_guard", entrypoint="_instrument / sidecar / MCP",

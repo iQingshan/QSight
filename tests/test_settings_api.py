@@ -87,7 +87,7 @@ async def test_schema_endpoint_contract(env_file):
     groups = payload["groups"]
     assert groups and {g["tab"] for g in groups} == {"runtime", "security", "oast"}
     fields = {f["key"]: f for g in groups for f in g["fields"]}
-    assert len(fields) == 97
+    assert len(fields) == 100
     assert fields["oast_relay_api_key"]["secret"] is True
     assert fields["oast_relay_api_key"]["value"] == ""
     assert fields["oast_relay_api_key"]["configured"] is False

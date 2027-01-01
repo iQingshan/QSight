@@ -56,7 +56,7 @@ def _settings() -> Settings:
 
 def test_schema_covers_legacy_and_required_new_fields():
     keys = {s.key for s in SETTING_SPECS}
-    assert len(keys) == len(SETTING_SPECS) == 97
+    assert len(keys) == len(SETTING_SPECS) == 100
     assert keys == set(EDITABLE)
     assert LEGACY_EDITABLE <= keys
     assert REQUIRED_NEW <= keys

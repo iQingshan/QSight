@@ -240,4 +240,17 @@
 - **理由**：项目为通用授权渗透测试而诞生；目标专用捷径会过拟合基准、污染通用行为、泄露测试目标，并让分数不可迁移。适配器可以知道题集格式，通用运行时不能知道“今天考哪道题”。
 - **本轮清理**：移除 `credential_inference.py` 的 `Tide@2026` 兜底；移除 `contradiction.py` 的 `TideSec\s*-\s*登录` 特化；清理 `credential_reuse.py`、`planner_context.py`、`bench/quality_board.py` 的目标/任务示例注释；新增 `tests/test_generic_runtime_hygiene.py` 静态守护。历史一次性整改脚本 `finding_repair.py` 仍含固定任务 ID，但不在运行路径，后续移到维护工具并参数化。
 
-> D1–D38 的实施状态（已落地/部分/未做及原因）见 [docs/366-DESIGN_DECISIONS实施状态审计.md](docs/366-DESIGN_DECISIONS实施状态审计.md)。
+> D1–D39 的实施状态（已落地/部分/未做及原因）见 [docs/366-DESIGN_DECISIONS实施状态审计.md](docs/366-DESIGN_DECISIONS实施状态审计.md)。
+
+### D39. 验证意图走独立通道，不占探索/利用的 worker 槽
+
+- **决定**：在任务图内把验证类意图（`roles.infer_role` 判为 `verifier`/`critic`/`oracle_engineer`，或 payload 显式 `lane=verify`）分到独立 verify lane：
+  - 独立全局信号量 `verify_lane_concurrency`（默认 2，按 primary 容量收紧）；
+  - 独立每主机闸门 `verify_lane_per_host`（默认 2），与 `max_inflight_per_host` 分开计数；
+  - primary 的 `worker_count` 容量不变；plan/refill/drain 的容量计算改为 `primary + verify`，并在 claim 层用 `lane_limits` 防止超领；
+  - 一轮 planner 计划里的验证意图超过验证容量时，多出的意图留在 `open`，下一轮/refill 再领，不挤占探索名额；
+  - 验证分支先拿通道槽再取端点锁，排队等验证槽时不会握着端点锁阻塞探索；
+  - 安全门禁、scope、审批、端点互斥、LLM 总并发仍共享；LLM retester 本来就有独立的 `_SEM=2`，不走 worker 槽。
+- **替代方案**：所有意图共用一个 `worker_count`（旧行为）；从 `worker_count` 静态划出 N 个槽给验证（会减少探索总量）；验证无限并发/完全异步（可能打爆 host 与 LLM 网关）；只靠 planner 提示降低验证优先级；为验证单独起进程/外部队列（当前规模过重）。
+- **理由**：验证是“证明/复核”而不是“扩面”，其节奏不应挤占探索/利用；独立 lane 既保留探索容量，又给验证明确上限。分类复用 worker 实际使用的 `roles.infer_role`，避免调度角色与实际执行角色不一致；不按目标/基准名分类。
+- **风险/边界**：总 worker 并发上限变为 `primary + verify`；`llm_max_concurrency` 仍是共享总闸，验证可能需要等 LLM；host 负载最多增加验证通道的 `per_host`；验证意图超过容量时会被延后而非丢弃（仍 open）。默认开启；设为 `verify_lane_enabled=false` 可回退旧共享槽行为；通道在 Task 图构建时创建，故为 `new_task` 生效。

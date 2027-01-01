@@ -22,6 +22,7 @@ import contextlib
 import re
 import json
 import time
+from collections.abc import Mapping
 from typing import Any, Iterable
 
 #: 默认优先级（planner 投递时可用）
@@ -166,11 +167,15 @@ async def satisfied(store: Any, task_id: str, requires: list[str]) -> bool:
 
 async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
                 lease_s: int = LEASE_S,
-                exclude_ids: Iterable[int] | None = None) -> list[dict]:
+                exclude_ids: Iterable[int] | None = None,
+                lane_limits: Mapping[str, int] | None = None) -> list[dict]:
     """原子地领 n 条：依赖已满足 + 租约空闲 + 优先级最高。
 
     ``exclude_ids``：本次不要领取的节点（pull-drain 用来排除本轮 plan 里
     尚未 start 的分支，以及本 worker 已处理过的意图，避免重复执行）。
+    ``lane_limits``：可选的分通道并发上限（``primary``/``verify``）。验证意图
+    走独立通道后，refill/drain 不能用探索名额去领超过验证通道容量的意图；
+    限制在 claim 内与 running 计数一起检查，避免先领后塞。
     """
     limit = max(1, min(MAX_CLAIM, int(limit or 1)))
     now = time.time()
@@ -179,6 +184,11 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
     for _x in (exclude_ids or ()):
         with contextlib.suppress(Exception):
             excluded.add(int(_x))
+    _lane_caps: dict[str, int] = {}
+    if lane_limits is not None:
+        for _lk, _lv in lane_limits.items():
+            with contextlib.suppress(Exception):
+                _lane_caps[str(_lk)] = max(0, int(_lv or 0))
     # Compute the auth circuit state BEFORE taking the write lock: analyze()
     # reads credentials/exchanges and world_state, and any write it performs
     # must not run under the non-reentrant store write lock (self-deadlock
@@ -206,6 +216,17 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
             # root can otherwise fan out to 5 concurrent file-read intents
             # before enforce_cap gets a chance to pause open ones.
             _active_cls: dict[str, int] = {}
+            _lane_mod = None
+            _active_lanes: dict[str, int] = {}
+            if _lane_caps:
+                from qsight.core import scheduling_lanes as _lane_mod
+                _run_lanes = await store._fetchall(
+                    "SELECT summary, payload FROM exploration_nodes WHERE task_id=? "
+                    "AND kind='intent' AND state='running'", (task_id,)) or []
+                for _rr in _run_lanes:
+                    _rd = dict(_rr)
+                    _lane = _lane_mod.classify_lane(str(_rd.get("summary") or ""), _p(_rd))
+                    _active_lanes[_lane] = int(_active_lanes.get(_lane) or 0) + 1
             with contextlib.suppress(Exception):
                 from qsight.core.exploration_quota import primary_class as _pc
                 _run = await store._fetchall(
@@ -222,6 +243,12 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
                 if int(r["id"]) in excluded:
                     continue
                 p = _p(dict(r))
+                _lane = ""
+                if _lane_caps and _lane_mod is not None:
+                    _lane = _lane_mod.classify_lane(str(r["summary"] or ""), p)
+                    _cap = int(_lane_caps.get(_lane, 0) or 0)
+                    if _cap <= 0 or int(_active_lanes.get(_lane) or 0) >= _cap:
+                        continue
                 if float(p.get("lease_until") or 0) > now:      # 别人正在跑
                     continue
                 if not await satisfied(store, task_id, list(p.get("requires") or [])):
@@ -259,6 +286,8 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
                 await store.db.commit()
                 claimed.append({"id": int(r["id"]), "summary": str(r["summary"] or ""),
                                 "detail": str(r["detail"] or ""), "payload": p})
+                if _lane:
+                    _active_lanes[_lane] = int(_active_lanes.get(_lane) or 0) + 1
                 if _cand_cls:
                     _active_cls[_cand_cls] = int(_active_cls.get(_cand_cls) or 0) + 1
     return claimed

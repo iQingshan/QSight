@@ -43,6 +43,7 @@ from qsight.core.runtime_hints import add_hint as add_runtime_hint  # noqa: E402
 from qsight.core.runtime_hints import take_hints as _take_hints  # noqa: E402
 from qsight.graphs import planner_context as _pc  # noqa: E402
 from qsight.core import state_keys as _sk
+from qsight.core import scheduling_lanes as _lanes
 from qsight.core import hooks as _hooks
 from qsight.core import terminal_semantics as _tsem
 from qsight.graphs import finding_pipeline as _fp
@@ -193,15 +194,19 @@ async def _pull_drain_extra(
                     break
         running = await _drain_running_count(store, task_id)
         conc = 1
+        lane_limits = None
         with contextlib.suppress(Exception):
-            conc = await effective_worker_count(store, task_id, settings)
+            _primary = await effective_worker_count(store, task_id, settings)
+            conc = _lanes.total_capacity(_primary, settings)
+            lane_limits = _lanes.lane_limits(_primary, settings)
         if running >= max(1, int(conc)):
             break
         gen_before = _wb.generation(task_id)
         got: list[dict[str, Any]] = []
         with contextlib.suppress(Exception):
             got = await _bb.claim(
-                store, task_id, "pull-drain", limit=1, exclude_ids=exclude)
+                store, task_id, "pull-drain", limit=1, exclude_ids=exclude,
+                lane_limits=lane_limits)
         if not got:
             if waited or wait_s <= 0 or not _wb.enabled(settings):
                 break
@@ -4701,11 +4706,34 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 _paused_ids = set(_rb_plan["paused"])
                 plan_items = [i for i in plan_items
                               if int(i.get("id") or 0) not in _paused_ids]
-        _target = await effective_worker_count(store, task_id, settings)
+        _primary_target = await effective_worker_count(store, task_id, settings)
+        _verify_cap = (_lanes.verify_lane_capacity(_primary_target, settings)
+                       if _lanes.verify_lane_enabled(settings) else 0)
+        _target = _lanes.total_capacity(_primary_target, settings)
+        # 验证通道有独立上限：本轮计划里超出验证容量的 verifier 意图先留在 open，
+        # 不把探索/利用名额挤掉；下一轮/refill 再由验证通道领取。
+        if _verify_cap > 0:
+            _capped: list[dict[str, Any]] = []
+            _seen_verify = 0
+            for _it in plan_items:
+                _it_p = _it.get("payload") if isinstance(_it.get("payload"), dict) else {}
+                if (_lanes.classify_lane(str(_it.get("summary") or ""), _it_p)
+                        == _lanes.LANE_VERIFY):
+                    if _seen_verify >= _verify_cap:
+                        continue
+                    _seen_verify += 1
+                _capped.append(_it)
+            plan_items = _capped
         if not done and len(plan_items) < _target:
             with contextlib.suppress(Exception):
                 _have = {int(i.get("id") or 0) for i in plan_items}
                 _picked = 0
+                _plan_verify = sum(
+                    1 for _it in plan_items
+                    if _lanes.classify_lane(
+                        str(_it.get("summary") or ""),
+                        _it.get("payload") if isinstance(_it.get("payload"), dict) else {})
+                    == _lanes.LANE_VERIFY)
                 # **意图 TTL（docs/119 P1-A）**：挂太久的 open 意图不再补派。
                 # 为什么：生成速度（一轮 4–6 条）恒快于消化速度（1–2 条），
                 # 队列只增不减（实测 362 条 open），而早期意图指向的目标可能早就变了。
@@ -4735,10 +4763,23 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                     _bid = int(_r["id"] or 0)
                     if not _bid or _bid in _have:
                         continue
+                    try:
+                        _row_payload = json.loads(_r["payload"] or "{}")
+                    except Exception:
+                        _row_payload = {}
+                    if not isinstance(_row_payload, dict):
+                        _row_payload = {}
+                    _row_lane = _lanes.classify_lane(
+                        str(_r["summary"] or ""), _row_payload)
+                    if (_verify_cap > 0 and _row_lane == _lanes.LANE_VERIFY
+                            and _plan_verify >= _verify_cap):
+                        continue
                     plan_items.append({"id": _bid,
                                        "summary": str(_r["summary"] or "")[:300],
                                        "asset_ids": []})
                     _have.add(_bid)
+                    if _row_lane == _lanes.LANE_VERIFY:
+                        _plan_verify += 1
                     _picked += 1
                     if len(plan_items) >= _target:
                         break
@@ -5011,10 +5052,13 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                     "SELECT COUNT(*) c FROM exploration_nodes WHERE task_id=?"
                     " AND kind='intent' AND state='running'", (task_id,))
                 _running_now = int((_run_row["c"] if _run_row else 0) or 0)
-            _conc_refill = await effective_worker_count(store, task_id, settings)
+            _primary_refill = await effective_worker_count(store, task_id, settings)
+            _conc_refill = _lanes.total_capacity(_primary_refill, settings)
+            _lane_limits_refill = _lanes.lane_limits(_primary_refill, settings)
             _want = min(_bb.MAX_CLAIM, max(0, max(1, _conc_refill) - _running_now))
             got = (await _bb.claim(store, task_id, f"refill{int(state.get('round', 0))}",
-                                   limit=_want)) if _want > 0 else []
+                                   limit=_want, lane_limits=_lane_limits_refill)
+                   if _want > 0 else [])
             # 最后一道过滤：claim 之后若还有门禁不允许的（例如并发/旧数据），立刻暂停
             # 并丢弃，不让它进入 work。正常情况上门禁已把它们 pause，claim 领不到。
             if got and _gate_refill.get("enforced"):
@@ -5626,6 +5670,10 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
 
     _host_gate = TargetConcurrencyGate(
         int(getattr(settings, "max_inflight_per_host", 0) or 0))
+    # 验证通道：独立信号量 + 独立 host 闸门；不占 primary worker 槽。
+    _verify_slot_box: dict[str, Any] = {}
+    _verify_host_gate = TargetConcurrencyGate(
+        int(getattr(settings, "verify_lane_per_host", 2) or 0))
 
     def _worker_slot(n: int = 0) -> Any:
         want = max(1, int(n or _max_conc))
@@ -5634,6 +5682,18 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             sem = asyncio.Semaphore(want)
             _slot_box["sem"] = sem
             _slot_box["n"] = want
+        return sem
+
+    def _verify_slot(primary: int = 0) -> Any:
+        """验证通道的全局信号量；关闭通道时返回 None（调用方回退 primary）。"""
+        want = _lanes.verify_lane_capacity(primary or _max_conc, settings)
+        if want <= 0:
+            return None
+        sem = _verify_slot_box.get("sem")
+        if sem is None or _verify_slot_box.get("n") != want:
+            sem = asyncio.Semaphore(want)
+            _verify_slot_box["sem"] = sem
+            _verify_slot_box["n"] = want
         return sem
 
     async def _run_one(payload: dict[str, Any]) -> dict[str, Any]:
@@ -5680,10 +5740,28 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         sub = worker_factory(iid)
         _conc_now = await effective_worker_count(store, task_id, settings)
         _host_key = await intent_host(store, task_id, intent, payload)
+        # 验证意图走独立 lane：独立信号量 + 独立 host 闸门，不占 primary 槽。
+        # 分类复用 worker 同一套 roles.infer_role，避免调度与实际角色不一致。
+        _intent_payload = intent.get("payload")
+        if not isinstance(_intent_payload, dict):
+            _intent_payload = ((payload or {}).get("payload")
+                               if isinstance(payload, dict) else {}) or {}
+        _lane = _lanes.classify_lane(str(intent.get("summary") or ""), _intent_payload)
+        _verify_lane = (_lane == _lanes.LANE_VERIFY
+                        and _lanes.verify_lane_enabled(settings))
+        _slot_sem = _verify_slot(_conc_now) if _verify_lane else _worker_slot(_conc_now)
+        _lane_host_gate = _verify_host_gate if _verify_lane else _host_gate
+        if _verify_lane and _slot_sem is None:      # 防御：通道关闭/容量 0 回落 primary
+            _verify_lane = False
+            _slot_sem = _worker_slot(_conc_now)
+            _lane_host_gate = _host_gate
+        _host_sem = _lane_host_gate.semaphore_for(_host_key)
         # plan 直发路径不经过 blackboard.claim：在 work 入口补一道端点互斥。
         # 已被 claim 加锁的（payload._endpoint_lock）不重复加锁，由 finish_intent 释放。
+        # 锁在拿到 host/通道槽之后再取：验证分支排队等验证槽时不会握着端点锁，
+        # 从而不阻塞探索分支对同一端点的执行。
         _ep_target, _ep_method, _ep_identity = intent_endpoint(intent, payload)
-        _ep_key, _ep_held, _ep_release = "", False, None
+        _ep_key, _ep_held, _ep_release, _ep_try = "", False, None, None
         _pre_lock = str((intent.get("payload") or {}).get("_endpoint_lock") or "")
         if iid and not _pre_lock and _ep_target:
             from qsight.core.wave_scheduler import (
@@ -5693,30 +5771,35 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             if _ep_target.startswith("/") and _host_key:
                 _ep_target = f"{_host_key}{_ep_target}"
             _ep_key = _elk(_ep_target, _ep_method, _ep_identity)
-            _ep_held = await _ep_try(store, task_id, iid, _ep_key, ttl_s=900.0)
-            if not _ep_held:
-                with contextlib.suppress(Exception):
-                    from qsight.core import blackboard as _bb_ep
-
-                    await _bb_ep.release(store, iid, state="open",
-                                         reason="endpoint_busy_defer")
-                with contextlib.suppress(Exception):
-                    await store.add_activity(
-                        task_id, iid, 0, "system", "端点互斥延后",
-                        f"{_ep_method} {_ep_target} 正被其它意图占用 → 本意图退回 open，"
-                        "稍后由黑板重新领取（不并发重放同一端点）", kind="system")
-                return {"results": []}
-        _host_sem = _host_gate.semaphore_for(_host_key)
         _host_held = False
+        _slot_held = False
         try:
             # 先拿目标槽、再拿全局槽：不让一个 host 的排队 worker 占用全局名额，
             # 否则其它目标会被这个 host 饿死。
             if _host_sem is not None:
                 await _host_sem.acquire()
                 _host_held = True
-            async with _worker_slot(_conc_now):
-                return await sub.ainvoke(payload)
+            if _slot_sem is not None:
+                await _slot_sem.acquire()
+                _slot_held = True
+            if iid and not _pre_lock and _ep_target and _ep_try is not None:
+                _ep_held = await _ep_try(store, task_id, iid, _ep_key, ttl_s=900.0)
+                if not _ep_held:
+                    with contextlib.suppress(Exception):
+                        from qsight.core import blackboard as _bb_ep
+
+                        await _bb_ep.release(store, iid, state="open",
+                                             reason="endpoint_busy_defer")
+                    with contextlib.suppress(Exception):
+                        await store.add_activity(
+                            task_id, iid, 0, "system", "端点互斥延后",
+                            f"{_ep_method} {_ep_target} 正被其它意图占用 → 本意图退回 open，"
+                            "稍后由黑板重新领取（不并发重放同一端点）", kind="system")
+                    return {"results": []}
+            return await sub.ainvoke(payload)
         finally:
+            if _slot_held and _slot_sem is not None:
+                _slot_sem.release()
             if _host_held and _host_sem is not None:
                 _host_sem.release()
             if _ep_held and _ep_key and _ep_release is not None:

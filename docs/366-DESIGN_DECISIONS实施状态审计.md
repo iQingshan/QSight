@@ -1,14 +1,14 @@
 # docs/366 · DESIGN_DECISIONS 实施状态审计
 
 > 日期：2027-01-01  
-> 对应：[DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md) D1–D38  
+> 对应：[DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md) D1–D39  
 > 口径：**✅ 已落地** = 有代码/测试/真实接线；**🟡 部分落地** = 主路径已实现但存在明确未完成项；**⏸ 未做** = 本轮只记录方向，未实现。  
 > 说明：`DESIGN_DECISIONS.md` 是决策日志，不等于“全部功能已完成清单”。本审计把“决定”与“实现状态”分开，避免把灰度原型写成已完成。
 
 ## 1. 总览
 
-- 决策总数：**38**（D1–D38）
-- ✅ 已落地：**24**
+- 决策总数：**39**（D1–D39）
+- ✅ 已落地：**25**
 - 🟡 部分落地：**13**
 - ⏸ 未做：**1**（D8）
 - 本轮新增执行结论：**D38 通用运行时禁止目标/基准特化**，并清理了 2 处目标专用运行时逻辑和若干目标/任务特定注释。
@@ -30,7 +30,7 @@
 | D11 | 安全边界不为 benchmark 让路 | ✅ | 未为了 XBOW/TSecBench 放宽 scope、审批、safety fence；严格证据门禁默认关而不是对 benchmark 开 |
 | D12 | MCP/外部编排优先，A2A/computer-use 暂缓 | 🟡 | MCP 只读工具、REST API、Python SDK 已落地；**A2A、computer-use 未做（按决定暂缓）** |
 | D13 | 强规划/强验证 + 便宜执行；成本归因 | ✅ | 既有 `model_routing.py`、`role_detail`、RunScorecard 已在；本轮未改模型路由策略，只接入状态总览 |
-| D14 | 根目录维护决策日志 | ✅ | D1–D38 持续记录，含替代方案与理由 |
+| D14 | 根目录维护决策日志 | ✅ | D1–D39 持续记录，含替代方案与理由 |
 | D15 | RunScorecard proof-backed 主口径；time-to-verified 事件源 | ✅ | 前一提交已落地并测试；真实任务复算 414s |
 | D16 | 全局验证配额 + 否定后新证据 | ✅ | 前一提交已落地并测试（`test_verify_loop` 等） |
 | D17 | 能力账本 fail-closed | ✅ | 前一提交已落地（proof_level/quotes/Proof 元数据绑定） |
@@ -38,7 +38,7 @@
 | D19 | 高风险路线图项先评估再灰度，不盲落 | ✅ | 本轮按灰度落地；未验证项保留为开关/后续 |
 | D20 | 不假装已跑 XBOW，不写一次性刷分脚本 | ✅ | 本轮仍未下载/运行 XBOW；fixture 标 synthetic；文档与状态均如实标注 |
 | D21 | 证据分级：文章/一手/官方/推断分开 | ✅ | docs/364 的核对方式与结论保留 |
-| D22 | 每项能力独立开关、默认安全 | ✅ | 15 个新设置；97 项 schema；默认策略已生效 |
+| D22 | 每项能力独立开关、默认安全 | ✅ | 18 个新设置；100 项 schema；默认策略已生效 |
 | D23 | pull-drain 只做 work 内续领 | 🟡 | 已实现原型与测试；**fan-in 未消除**，默认关，checkpoint 重放窗口仍在 |
 | D24 | 进程内 wake bus，DB 权威 | ✅ | `wake_bus.py`、runner/blackboard 接线与测试 |
 | D25 | shared todo 只读投影 | ✅ | `shared_todo.py` + planner 注入 + 测试 |
@@ -53,8 +53,9 @@
 | D34 | recipe registry 是引用层 | ✅ | 11 recipes/21 缺口；XSS、modern-web 标 partial |
 | D35 | skill sidecar + 可选 HMAC；记忆证据闸门；离线优化不自动上线 | 🟡 | sidecar/advisory/审计/隔离、verified-only 治理、GEPA/DSPy 请求与 eval 契约已实现；**36 个存量技能未 bootstrap**；**RAG 直写 `add_knowledge` 旁路仍在**；**未实际运行 GEPA/DSPy** |
 | D36 | 多主机只读 campaign + 长程 shadow，不接第二调度 | ✅ | campaign/shadow 已实现并测试；**有意不做调度接管**；跨 shard 横向边来源字段仍有限 |
-| D37 | API/MCP/SDK 只读为主、入口收紧、设置入 schema | ✅ | 23 条 frontier 路由、8 个新只读 MCP 工具、SDK、路径限制、97 项 settings |
+| D37 | API/MCP/SDK 只读为主、入口收紧、设置入 schema | ✅ | 23 条 frontier 路由、8 个新只读 MCP 工具、SDK、路径限制、100 项 settings |
 | D38 | 通用运行时禁止目标/基准特化；XBOW 隔离在 bench | ✅ | 移除 Tide@2026 兜底、TideSec 登录页特化、清理目标 IP 注释；新增 `test_generic_runtime_hygiene.py`；运行时无 XBOW 分支（`frontier_status` 展示文案除外） |
+| D39 | 验证意图独立通道，不占探索/利用 worker 槽 | ✅ | `scheduling_lanes.py`、独立 verify 信号量/host 闸门、lane-aware plan/refill/drain、`lane_limits` claim、排队不持端点锁；默认开、可回退；测试 4 项 |
 
 ## 3. “没做”的清单与原因
 
@@ -106,7 +107,7 @@ QSight 的 `bench`/`flag` 是产品既有的 CTF/平台模式（TSecBench 等）
 ## 5. 验证
 
 - 通用性测试与受影响回归：`test_generic_runtime_hygiene.py`、`test_contradiction.py`、`test_credential_hygiene.py`、`test_verify_session.py`、`test_verify_takeover.py` → **88 passed**。
-- 清理后的全量回归：**646 passed**（`python -m pytest tests -q`，109.13s）。
+- 清理后的全量回归：**646 passed**；D39 验证通道加入后 **650 passed**（`python -m pytest tests -q`，99.38s）。
 - 运行时目标/基准卫生扫描：`qsight/` 无 Tide@2026/TideSec/122.51.19.64/Bk@2024/DbBak-DoNotUse；core/graphs/engine/db/api 无 XBOW 引用（仅 `frontier_status.py` 展示文案）。
 - 说明：此审计只改通用运行时卫生与文档，**没有重启服务**，避免打断正在运行的新任务 `t_1a2d0c77ba7`；下次重启后清理生效。
 

@@ -230,6 +230,24 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         effect_note="Task 图构建时创建按 host 的信号量；已有任务不回溯。",
     ),
     _spec(
+        "verify_lane_enabled", group="scheduling", label="验证意图独立通道", type="bool",
+        description="verifier/critic/oracle_engineer 意图使用独立信号量与 host 闸门，不占探索/利用的 worker 槽。",
+        effect="new_task",
+        effect_note="Task 图构建时创建通道；已有任务不回溯。仍走端点互斥与全部安全门禁。",
+    ),
+    _spec(
+        "verify_lane_concurrency", group="scheduling", label="验证通道全局并发", type="int",
+        description="验证通道最多同时跑几条；按 worker_count 收紧，不会超过主通道容量。",
+        effect="new_task", min=1, max=8, step=1, unit="条",
+        effect_note="Task 图构建时创建；已有任务不回溯。",
+    ),
+    _spec(
+        "verify_lane_per_host", group="scheduling", label="验证通道每主机并发", type="int",
+        description="验证通道在同一 host 上的独立在途上限；0=不限制。与 max_inflight_per_host 分开计数。",
+        effect="new_task", min=0, max=32, step=1, unit="个",
+        effect_note="Task 图构建时创建；已有任务不回溯。",
+    ),
+    _spec(
         "worker_count", group="scheduling", label="默认每任务并发意图", type="int",
         description="新建任务的默认 max_workers；单任务可在创建请求里覆盖。",
         effect="new_task", min=1, max=16, step=1, unit="个",
@@ -690,7 +708,7 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
 )
 
 #: 设置页默认只展示这些“关键项”；其余统一归入高级配置，可由“显示全部配置”展开。
-#: 后端校验/API 仍支持全部 97 项，不删减能力，只收敛默认界面。
+#: 后端校验/API 仍支持全部 100 项，不删减能力，只收敛默认界面。
 _BASIC_KEYS = frozenset({
     # 预算（用户最常调整）
     "task_token_budget", "task_max_llm_calls", "task_budget_hard", "task_timeout_s",

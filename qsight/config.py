@@ -71,6 +71,14 @@ class Settings(BaseSettings):
     #: 默认 4：单目标任务不再被 2 路压住，同时仍给多目标任务留出轮转空间；
     #: 多目标/多任务按目标数调整，0 表示交由 worker_count 控制。
     max_inflight_per_host: int = 4
+    # ---- 验证意图独立通道（D39）----
+    #: verifier/critic/oracle_engineer 意图使用独立信号量 + 独立 host 闸门，
+    #: 不占探索/利用的 worker_count 槽；仍走端点互斥与全部安全门禁。
+    verify_lane_enabled: bool = True
+    #: 验证通道的全局并发上限（会按 primary 容量收紧，不会超过 worker_count）。
+    verify_lane_concurrency: int = 2
+    #: 验证通道每 host 的独立在途上限；与 max_inflight_per_host 分开计数。
+    verify_lane_per_host: int = 2
     #: 规划者并行路数：>1 时用**不同提问角度**同时问几次，合并去重后一起派。
     #: 实测（真实态势，13k prompt tokens）：
     #:   1 路 → 42.8s / 4 条意图；2 路 → 40.0s / 7 条；3 路 → 25.8s / 11 条，重复率 0%。
