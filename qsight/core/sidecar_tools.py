@@ -435,16 +435,43 @@ def build_sidecar_tools(ctx: SidecarContext) -> list[BaseTool]:
             worker="sidecar", workdir=str(getattr(settings, "workspace_dir", "") or "."),
             intent_id=0, bash_enabled=False,
         )
+        # task-25：sidecar 的 probe_http 是独立 HTTP 入口。统一走 tool_guard
+        # （真实 safety_fence + 角色策略 + 台账），失败才回退旧的手工 preflight，
+        # 绝不因为 guard 异常而放宽安全边界。
+        _guard = None
         try:
-            sf = await _safety_fence.preflight(
-                tctx, "http_request",
-                {"url": target, "method": verb, "body": body, "headers": headers or {}},
-                role="worker")
-        except Exception as exc:                           # noqa: BLE001
-            sf = _safety_fence.fail_closed(tctx, "http_request",
-                                           {"url": target, "method": verb}, exc)
-        if not sf.allowed:
-            return sf.message or "[已拦·安全围栏] 该探测被安全围栏拦截。"
+            from qsight.core import tool_guard as _tg_sidecar
+
+            _guard = await _tg_sidecar.admit(
+                tctx, "probe_http",
+                {"url": target, "method": verb, "body": body or "",
+                 "headers": headers or {}},
+                role="worker", apply_existing=True, policy_tool="http_request")
+        except Exception:  # noqa: BLE001
+            _guard = None
+        if _guard is not None:
+            if not _guard.allowed:
+                return _guard.message or "[已拦·安全围栏] 该探测被安全围栏拦截。"
+        else:
+            try:
+                sf = await _safety_fence.preflight(
+                    tctx, "http_request",
+                    {"url": target, "method": verb, "body": body, "headers": headers or {}},
+                    role="worker")
+            except Exception as exc:  # noqa: BLE001
+                sf = _safety_fence.fail_closed(tctx, "http_request",
+                                               {"url": target, "method": verb}, exc)
+            if not sf.allowed:
+                return sf.message or "[已拦·安全围栏] 该探测被安全围栏拦截。"
+
+        async def _note_guard(ok: bool, err: str = "", ms: int = 0) -> None:
+            if _guard is None:
+                return
+            with contextlib.suppress(Exception):
+                from qsight.core import tool_guard as _tg_sidecar_note
+
+                await _tg_sidecar_note.note_result(
+                    tctx, _guard, ms=ms, ok=ok, error=err)
 
         t0 = time.monotonic()
         try:
@@ -463,6 +490,7 @@ def build_sidecar_tools(ctx: SidecarContext) -> list[BaseTool]:
                 status = int(resp.status_code or 0)
                 resp_headers = {str(k): str(v) for k, v in resp.headers.items()}
         except Exception as exc:                           # noqa: BLE001
+            await _note_guard(False, f"{type(exc).__name__}: {str(exc)[:120]}")
             return f"ERROR: 探测失败（未落证据）：{type(exc).__name__}: {str(exc)[:300]}"
         ms = int((time.monotonic() - t0) * 1000)
         truncated = total > len(raw)
@@ -473,6 +501,7 @@ def build_sidecar_tools(ctx: SidecarContext) -> list[BaseTool]:
                 req_headers=_raw_headers(headers or {}),
                 resp_headers=_raw_headers(resp_headers), intent_id=0)
         except Exception as exc:                           # noqa: BLE001
+            await _note_guard(False, f"exchange_persist_failed: {type(exc).__name__}", ms)
             return f"ERROR: 探测完成但流量落库失败：{type(exc).__name__}: {str(exc)[:200]}"
         req_payload = {
             "method": verb, "url": target, "headers": _mask_headers(headers or {}),
@@ -490,6 +519,7 @@ def build_sidecar_tools(ctx: SidecarContext) -> list[BaseTool]:
                 finding_id=ctx.finding_id, call_id=ctx.current_call_id, tool="probe_http",
                 request_payload=req_payload, response_payload=resp_payload)
             evidence_id = int(ev.get("id") or 0)
+        await _note_guard(True, "", ms)
         body_fenced = fence(raw_text or "（空响应）",
                             source=f"exchange:{eid}:response", limit=5000).text
         return (f"probe_http -> HTTP {status}（{total}B，{ms}ms） exchange#{eid}"

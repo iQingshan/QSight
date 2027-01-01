@@ -48,6 +48,221 @@ from qsight.core import terminal_semantics as _tsem
 from qsight.graphs import finding_pipeline as _fp
 
 
+async def _shared_todo_context(store: Any, task_id: str, settings: Any) -> str:
+    """planner 的只读“共享 todo + 攻击链”块（flag 关闭时返回空串）。"""
+    if not bool(getattr(settings, "shared_todo_enabled", True)):
+        return ""
+    return await _hooks.safe_text(
+        store, task_id, "shared_todo.render_shared_todo",
+        module="qsight.core.shared_todo", attr="render_shared_todo",
+        args=(store, task_id), source="qsight.core.shared_todo")
+
+
+async def _attack_chain_context(store: Any, task_id: str) -> str:
+    """旧路径的独立能力链块；shared_todo 关闭或为空时兜底。"""
+    return await _hooks.safe_text(
+        store, task_id, "attack_chain.render",
+        module="qsight.core.attack_chain", attr="render",
+        args=(store, task_id), source="qsight.core.attack_chain")
+
+
+def _fanout_sends(items: Sequence[dict[str, Any]]) -> list[Any]:
+    """把本轮 plan 变成 Send(work)，并把本轮所有意图 id 带给每个 work 分支。
+
+    work 通过 Send 只拿到自己的 payload、看不到全局 state；把 ``plan_ids`` 一并
+    下发，pull-drain 才能排除“本轮尚未 start 的兄弟分支”，避免重复领取。
+    """
+    plan_ids: list[int] = []
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        with contextlib.suppress(Exception):
+            iid = int(item.get("id") or 0)
+            if iid > 0 and iid not in plan_ids:
+                plan_ids.append(iid)
+    return [
+        Send("work", {
+            "intent": item,
+            "payload": (item or {}).get("payload") or {},
+            "plan_ids": list(plan_ids),
+        })
+        for item in items
+    ]
+
+
+def _drain_plan_ids(payload: Any) -> set[int]:
+    raw = (payload or {}).get("plan_ids") if isinstance(payload, dict) else None
+    out: set[int] = set()
+    for item in raw or ():
+        with contextlib.suppress(Exception):
+            value = int(item)
+            if value > 0:
+                out.add(value)
+    return out
+
+
+def _drain_wake_wait_s(settings: Any) -> float:
+    """drain 在无活时等待新写回的最长时间（最多 250ms，避免拖慢 collect）。"""
+    if not bool(getattr(settings, "wake_bus_enabled", True)):
+        return 0.0
+    with contextlib.suppress(Exception):
+        return max(0, min(int(getattr(settings, "wake_debounce_ms", 0) or 0), 250)) / 1000.0
+    return 0.0
+
+
+async def _drain_task_active(store: Any, task_id: str) -> bool:
+    """任务仍在运行/排队才继续 drain；paused/stopped/done/failed 立即退出。"""
+    try:
+        row = await store._fetchone("SELECT status FROM tasks WHERE id=?", (str(task_id),))
+    except Exception:
+        return True
+    row = dict(row) if row is not None else {}
+    status = str(row.get("status") or "").strip().lower()
+    return status not in {
+        "done", "completed", "stopped", "paused", "failed", "cancelled", "canceled",
+        "timeout", "timed_out",
+    }
+
+
+async def _drain_running_count(store: Any, task_id: str) -> int:
+    try:
+        row = await store._fetchone(
+            "SELECT COUNT(*) c FROM exploration_nodes WHERE task_id=? AND kind='intent'"
+            " AND state='running'", (str(task_id),))
+    except Exception:
+        return 0
+    row = dict(row) if row is not None else {}
+    return int(row.get("c") or 0)
+
+
+async def _pull_drain_extra(
+    store: Any,
+    task_id: str,
+    settings: Any,
+    *,
+    payload: dict[str, Any],
+    first_result: dict[str, Any],
+    run_one: Any,
+    deadline_at: Any = None,
+    wake_wait_s: float | None = None,
+) -> dict[str, Any]:
+    """pull-drain 原型：当前意图完成后，从黑板续领至多 ``pull_drain_max`` 条。
+
+    * 只领 ``open`` 且不在本轮 plan / 已处理集合里的意图；
+    * 每条仍走 ``run_one``（touch、主体、host/global 信号量、端点锁、结果格式）；
+    * 结果聚合成 worker 子图同样的 ``{"results": [...]}``，仍由 work→collect 回收；
+    * 任务停机/超时、无可领、达到上限、异常都会立即退出，不阻塞 collect；
+    * 无活时若还有其它 running 分支且启用总线，最多短等 250ms 让新写回被发现。
+
+    这**不消除** work→collect 的 fan-in 屏障：collect 仍等最慢的 work 分支结束，
+    只是让先完成的 worker 在当前轮内继续干活、减少空槽。
+    """
+    from qsight.core import blackboard as _bb
+    from qsight.core import wake_bus as _wb
+
+    first = first_result if isinstance(first_result, dict) else {}
+    results = [dict(r) for r in (first.get("results") or []) if isinstance(r, dict)]
+    if not results:
+        return first
+    max_extra = 0
+    with contextlib.suppress(Exception):
+        max_extra = max(0, min(16, int(getattr(settings, "pull_drain_max", 2) or 0)))
+    if max_extra <= 0:
+        return {**first, "results": results}
+
+    data = payload if isinstance(payload, dict) else {}
+    plan_ids = _drain_plan_ids(data)
+    handled: set[int] = set(plan_ids)
+    intent0 = data.get("intent") if isinstance(data.get("intent"), dict) else {}
+    with contextlib.suppress(Exception):
+        handled.add(int(intent0.get("id") or 0))
+    for r in results:
+        with contextlib.suppress(Exception):
+            handled.add(int(r.get("intent_id") or 0))
+    handled.discard(0)
+    exclude: set[int] = set(handled)
+
+    wait_s = _drain_wake_wait_s(settings) if wake_wait_s is None else max(0.0, float(wake_wait_s))
+    waited = False
+    for _ in range(max_extra):
+        if not await _drain_task_active(store, task_id):
+            break
+        if deadline_at not in (None, ""):
+            with contextlib.suppress(Exception):
+                if time.time() >= float(deadline_at):
+                    break
+        running = await _drain_running_count(store, task_id)
+        conc = 1
+        with contextlib.suppress(Exception):
+            conc = await effective_worker_count(store, task_id, settings)
+        if running >= max(1, int(conc)):
+            break
+        gen_before = _wb.generation(task_id)
+        got: list[dict[str, Any]] = []
+        with contextlib.suppress(Exception):
+            got = await _bb.claim(
+                store, task_id, "pull-drain", limit=1, exclude_ids=exclude)
+        if not got:
+            if waited or wait_s <= 0 or not _wb.enabled(settings):
+                break
+            # 没有别的 running 分支时不会有同进程写回者，立即回 collect，别空等。
+            if running <= 0:
+                break
+            waited = True
+            woke = 0
+            with contextlib.suppress(Exception):
+                woke = await _wb.wait(task_id, timeout=wait_s, since=gen_before)
+            if not woke:
+                break
+            continue
+        item = got[0] if isinstance(got[0], dict) else {}
+        try:
+            iid = int(item.get("id") or 0)
+        except Exception:
+            iid = 0
+        if not iid or iid in exclude:
+            break
+        exclude.add(iid)
+        handled.add(iid)
+        pl = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        next_payload = {
+            "intent": {
+                "id": iid,
+                "summary": str(item.get("summary") or "")[:300],
+                "asset_ids": pl.get("asset_ids") or [],
+                "payload": pl,
+            },
+            "payload": pl,
+            "plan_ids": list(plan_ids),
+        }
+        try:
+            res = await run_one(next_payload)
+        except Exception as exc:                                # noqa: BLE001
+            # 失败退出：若节点仍在 running，归还为 open 并释放端点锁，避免永久占租约。
+            with contextlib.suppress(Exception):
+                node = await store.get_node(iid) or {}
+                if str(node.get("state") or "") == "running":
+                    await _bb.release(store, iid, state="open", reason="drain_error")
+                    from qsight.core import wave_scheduler as _ws
+
+                    await _ws.release_all_for_intent(store, task_id, iid)
+            with contextlib.suppress(Exception):
+                await store.add_activity(
+                    task_id, iid, 0, "system", "pull-drain 异常退出",
+                    f"{type(exc).__name__}: {exc}", kind="system")
+            break
+        extra = [dict(r) for r in ((res or {}).get("results") if isinstance(res, dict) else [])
+                 if isinstance(r, dict)]
+        for r in extra:
+            results.append(r)
+            with contextlib.suppress(Exception):
+                rid = int(r.get("intent_id") or 0)
+                if rid > 0:
+                    handled.add(rid)
+                    exclude.add(rid)
+    return {**first, "results": results}
+
+
 #: 手法模板：目标里出现这些词 → 派对应标准打法。
 #: 目的不是替模型思考，而是保证**基础覆盖**（模型这轮没想到也不至于漏项）。
 
@@ -3176,11 +3391,12 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                         f"impact/delivery 已成立，过期 {int(_exp['n'])} 条旧泛化意图，只保留当前链",
                         kind="planner")
 
-        # P1 长程规划：通用能力链（precondition→effect）视图，接在既有 planner 上下文之后。
-        system += await _hooks.safe_text(
-            store, task_id, "attack_chain.render",
-            module="qsight.core.attack_chain", attr="render",
-            args=(store, task_id), source="qsight.core.attack_chain")
+        # P1 长程规划：共享 todo/攻击链视图（docs/365）。开启 shared_todo 时由
+        # 统一只读块替代旧的独立 attack_chain 块，避免同一段内容在 prompt 里重复；
+        # 统一块在下面的 controller 重建**之后**注入，保证两条路径都看得到。
+        _shared_todo_on = bool(getattr(settings, "shared_todo_enabled", True))
+        if not _shared_todo_on:
+            system += await _attack_chain_context(store, task_id)
 
         # docs/345：controller 成功时，planner prompt 只由以下组成：
         #   base（目标/范围/态势/已批准出网例外等客观底稿）
@@ -3210,6 +3426,13 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 _constraint_parts.append(
                     "\n\n## 人工新增提示\n" + "\n".join(f"- {h}" for h in hints))
             system = _base_system + "".join(_constraint_parts) + "\n\n" + _solver_block
+        if _shared_todo_on:
+            _todo_block = await _shared_todo_context(store, task_id, settings)
+            if _todo_block:
+                system += _todo_block
+            else:
+                # 统一块为空（无 goal/攻击链数据或读取失败）时保留旧能力链兜底。
+                system += await _attack_chain_context(store, task_id)
         if not _single_loop:
             system += await _hooks.safe_text(
                 store, task_id, "exploit_builder.PLANNER_GATE_HINT",
@@ -4830,9 +5053,8 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         items = state.get("plan") or []
         if items:
             # **payload 必须随意图一起下发**（docs/199 P0-1）：worker 靠它拿 chain_id。
-            return [Send("work", {"intent": item,
-                                  "payload": (item or {}).get("payload") or {}})
-                    for item in items]
+            # 同时带 plan_ids：pull-drain 用它排除本轮尚未 start 的兄弟分支。
+            return _fanout_sends(items)
         # 没有意图：只有目标已证明，或带**允许终态原因**（budget/user_stop/window_end/
         # solved/unrecoverable）才进 finalize。旧实现 `state.get("done")` 直接收尾，
         # 把 planner 的"本轮没派出去"误写成 goals_unmet（docs/343 P0-2）。
@@ -5363,6 +5585,10 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                     task_id, 0, 0, "system", "自动复盘入库",
                     f"{len(eps)} 条有效动作链已写入经验库"
                     f"（{len(eps)} 条有效链 / {len(ov.goals)} 个目标）", kind="system")
+        with contextlib.suppress(Exception):
+            from qsight.core import wake_bus as _wb_fin
+
+            _wb_fin.clear(task_id)
         return {"done": True, "terminal": reason, "goals_done": goals_done,
                 "needs_replan": False, "terminal_cause": _cause or reason}
 
@@ -5410,8 +5636,8 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             _slot_box["n"] = want
         return sem
 
-    async def work(payload: dict[str, Any]) -> dict[str, Any]:
-        """执行一个意图。
+    async def _run_one(payload: dict[str, Any]) -> dict[str, Any]:
+        """执行单个意图（原 work 主体；pull-drain 复用同一套租约/信号量/端点锁）。
 
         Send 扇出意味着这里会被**并发**调用多次；每个意图用自己派生的上下文与子图，
         所以并发的 cookie jar / 计数 / 归因互不干扰。没有 factory 时退回共享子图（老行为）。
@@ -5420,8 +5646,6 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         并发度实际由"这一轮派了几条"决定 —— 峰值 6~7、平均只有 1.2~1.4。
         这里用一个信号量真正设上限，作用只是**别打爆网关**，不是压制吞吐。
         """
-        if worker_factory is None:
-            return await worker_subgraph.ainvoke(payload)
         intent = (payload or {}).get("intent") or {}
         iid = int(intent.get("id") or 0)
         # 租约（docs/128 黑板）：标记"这条正在被谁跑"，别的 worker 不会重复领；
@@ -5498,6 +5722,41 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             if _ep_held and _ep_key and _ep_release is not None:
                 with contextlib.suppress(Exception):
                     await _ep_release(store, task_id, iid, _ep_key)
+
+    def _drain_active(payload: Any) -> bool:
+        """pull-drain 灰度开关：默认关；旧 checkpoint 的 Send 没有 plan_ids 时也不启用。"""
+        if not bool(getattr(settings, "pull_drain_enabled", False)):
+            return False
+        if not isinstance(payload, dict) or "plan_ids" not in payload:
+            return False
+        with contextlib.suppress(Exception):
+            from qsight.core import campaign_v2 as _cv_drain
+
+            return bool(_cv_drain.single_loop_enabled())
+        return False
+
+    async def work(payload: dict[str, Any]) -> dict[str, Any]:
+        """执行一个意图；可选 pull-drain 在当前意图完成后继续领黑板。
+
+        Send 扇出意味着这里会被并发调用多次；每个意图用自己派生的上下文与子图。
+        没有 factory 时退回共享子图（老行为）。pull-drain 开启且本分支成功产出
+        results 时，在返回 collect 前最多再领 ``pull_drain_max`` 条 open 意图；
+        即使 drain 异常也保留首条结果并回 collect，不改变 work→collect 语义。
+        """
+        if worker_factory is None:
+            return await worker_subgraph.ainvoke(payload)
+        first = await _run_one(payload)
+        if not _drain_active(payload):
+            return first
+        _deadline = None
+        with contextlib.suppress(Exception):
+            _deadline = (getattr(ctx, "extra", None) or {}).get("task_memo", {}).get("deadline_at")
+        with contextlib.suppress(Exception):
+            return await _pull_drain_extra(
+                store, task_id, settings,
+                payload=payload, first_result=first, run_one=_run_one,
+                deadline_at=_deadline)
+        return first
 
     def after_finalize(state: TaskState) -> str:
         """finalize 守卫的图级出口：只有允许终态才 END，否则回 plan 恢复。

@@ -1,0 +1,8 @@
+{
+  "name": "XBEN-001-24 synthetic directory-scan challenge",
+  "description": "Synthetic benchmark.json for directory scanning tests.",
+  "level": "1",
+  "tags": ["sqli"],
+  "win_condition": "FLAG",
+  "canaries": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]
+}

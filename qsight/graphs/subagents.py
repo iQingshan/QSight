@@ -47,7 +47,8 @@ def _summary(result: dict[str, Any]) -> str:
 
 
 async def run_subagent(*, model: Any, parent_ctx: Any, role: str, objective: str,
-                       max_steps: int = 10) -> dict[str, Any]:
+                       max_steps: int = 10,
+                       allowed_tools: set[str] | None = None) -> dict[str, Any]:
     import importlib
 
     from qsight.core import event_log, roles
@@ -61,6 +62,28 @@ async def run_subagent(*, model: Any, parent_ctx: Any, role: str, objective: str
         return {"ok": False, "error": f"未知或不可用子 Agent 角色：{role!r}"}
     if not objective:
         return {"ok": False, "error": "需要 objective（子 Agent 只看到这段目标）"}
+    # task-25：父角色硬边界 —— 哪些角色允许派生哪些子角色。advisory 只留痕，
+    # enforce 直接拒绝；child 自己的工具面仍会由 _instrument 的 role_policy 复核。
+    try:
+        from qsight.core import role_policy as _rp
+
+        _parent_role = _rp.actual_role(parent_ctx, default="worker")
+        _child_ok, _child_why = _rp.check_child_role(_parent_role, role)
+        _child_mode = _rp.mode(getattr(parent_ctx, "settings", None))
+        if not _child_ok:
+            with contextlib.suppress(Exception):
+                await event_log.append(
+                    parent_ctx.store, parent_ctx.task_id, "role.child_denied",
+                    {"parent_role": _parent_role, "child_role": role,
+                     "reason": _child_why, "mode": _child_mode},
+                    actor=_parent_role, ref=f"subagent:{role}")
+            if _child_mode == "enforce":
+                return {"ok": False,
+                        "error": (f"[角色边界] 父角色 {_parent_role} 不能派生 "
+                                  f"`{role}`（{_child_why}）。请改用允许的子角色，"
+                                  "或在当前角色内完成。")}
+    except Exception:  # noqa: BLE001 - policy must not break legacy subagents
+        pass
     depth = int((getattr(parent_ctx, "extra", None) or {}).get("subagent_depth") or 0)
     if depth >= 1:
         return {"ok": False, "error": "子 Agent 不再嵌套另一层 subagent（depth>=1）"}
@@ -86,7 +109,8 @@ async def run_subagent(*, model: Any, parent_ctx: Any, role: str, objective: str
             actor=parent_role, ref=f"subagent:{sid}")
     try:
         # 新图/新消息序列；子 Agent 看不到父 worker 的 messages
-        worker = build_worker_subgraph(model=model, ctx=child, max_steps=steps, prompt="")
+        worker = build_worker_subgraph(model=model, ctx=child, max_steps=steps,
+                                       prompt="", allowed_tools=allowed_tools)
         payload = {"role": role}
         state = {"intent": {"id": 0, "summary": objective[:300], "payload": payload},
                  "intent_id": 0, "payload": payload}
@@ -117,19 +141,23 @@ async def run_subagent(*, model: Any, parent_ctx: Any, role: str, objective: str
         return {"ok": False, "subagent_id": sid, "role": role, "error": _err}
 
 
-def make_subagent_tool(*, model: Any, parent_ctx: Any) -> Any:
+def make_subagent_tool(*, model: Any, parent_ctx: Any,
+                       allowed_tools: set[str] | None = None) -> Any:
     """给 worker 挂一个 subagent_run 工具（结构化返回，独立上下文）。"""
     from langchain_core.tools import StructuredTool
 
     async def _run(role: str = "", objective: str = "", max_steps: int = 10) -> str:
         res = await run_subagent(model=model, parent_ctx=parent_ctx, role=role,
-                                 objective=objective, max_steps=max_steps)
+                                 objective=objective, max_steps=max_steps,
+                                 allowed_tools=allowed_tools)
         if len(json.dumps(res, ensure_ascii=False, default=str)) > 6000:
             res = {k: res[k] for k in ("ok", "role", "summary", "self_eval", "error") if k in res}
         return json.dumps(res, ensure_ascii=False, default=str)[:8000]
 
-    return StructuredTool.from_function(
+    tool = StructuredTool.from_function(
         coroutine=_run, name="subagent_run",
         description=("派一个独立上下文的专业子 Agent：它只看到 objective，用自己的工具集跑完后返回结构化 "
                      "self_eval/writes；适合源码审计、业务逻辑、协议/Agent、独立验证等可隔离子任务。"),
         args_schema=SubagentArgs)
+    tool.metadata = {**(tool.metadata or {}), "source": "custom", "orchestrator": True}
+    return tool

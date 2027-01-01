@@ -256,35 +256,76 @@ async def assessment_completion_gate(store: Any, task_id: str) -> tuple[bool, st
     with contextlib.suppress(Exception):
         task = await store.get_task(task_id) or {}
     if not is_assessment_task(task):
+        # Non-assessment tasks normally return early (legacy semantics).  When
+        # the opt-in hardening flags are on, still enforce them here because
+        # task.collect/finalize call this gate whenever ``goals_done`` is true.
+        # Flags off => zero change for existing general/bench tasks.
+        _ngate = await _pg.proof_cert_gate(store, task_id)
+        if _ngate.strict_goal:
+            _sg_ok, _sg_why = await _pg.strict_goal_evidence_gate(store, task_id)
+            if not _sg_ok:
+                return (False, _sg_why)
+        if _ngate.active:
+            try:
+                _nrows = [dict(r) for r in await store._fetchall(
+                    "SELECT id, severity, verify_state, proof_level,"
+                    " COALESCE(evidence_quotes,'') evidence_quotes,"
+                    " COALESCE(traffic_refs,'[]') traffic_refs"
+                    " FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'"
+                    " ORDER BY id", (task_id,))]
+            except Exception as exc:                           # noqa: BLE001
+                return (False, f"完成门禁加固：读取 findings 失败（{type(exc).__name__}）")
+            bad: list[str] = []
+            for _r in _nrows:
+                if not _pg.verified_with_proof(_r):
+                    continue
+                _ok, _why = await _ngate.check(_r)
+                if not _ok:
+                    bad.append(f"#{int(_r.get('id') or 0)} {_why}")
+            if bad:
+                return (False, "完成门禁加固：verified+proof finding 缺少可离线验证的 "
+                               "ProofObject 或完整证据快照，暂不得 goals_proven/done："
+                               + "；".join(bad[:6]))
         return True, ""
+    # strict_goal_evidence (default off): proven goals must carry evidence whose
+    # text is target-relevant.  This runs here so collect/finalize/check_completion
+    # all see the same verdict for assessment tasks.
+    _sg_ok, _sg_why = await _pg.strict_goal_evidence_gate(store, task_id)
+    if not _sg_ok:
+        return (False, _sg_why)
+    _cert_gate = await _pg.proof_cert_gate(store, task_id)
     try:
         rows = [dict(r) for r in await store._fetchall(
             "SELECT id, title, severity, verify_state, impact_state, proof_level,"
-            " COALESCE(evidence_quotes,'') evidence_quotes, COALESCE(report,'') report"
+            " COALESCE(evidence_quotes,'') evidence_quotes,"
+            " COALESCE(traffic_refs,'[]') traffic_refs, COALESCE(report,'') report"
             " FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'"
             " ORDER BY id", (task_id,))]
     except Exception as exc:                                # noqa: BLE001
         return (False, f"评估完成门禁：读取 findings 失败（{type(exc).__name__}）")
     hot = [r for r in rows
            if str(r.get("severity") or "").strip().lower() in _HIGH_MEDIUM]
-    blocked: list[dict[str, Any]] = []
+    blocked: list[tuple[dict[str, Any], str]] = []
+    confirmed: list[dict[str, Any]] = []
     for r in hot:
-        if _pg.verified_with_proof(r):
+        _ok, _why = await _cert_gate.check(r)
+        if _ok:
+            confirmed.append(r)
             continue
         state = str(r.get("verify_state") or "candidate").strip().lower()
         if state in _NEGATIVE_VERIFY_STATES:
             continue
-        blocked.append(r)
+        blocked.append((r, _why))
     if blocked:
         detail = "、".join(
             f"#{int(r['id'])} {str(r.get('severity') or '').lower()}/"
             f"{str(r.get('verify_state') or 'candidate')}"
-            for r in blocked[:8])
+            + (f"（{why}）" if why else "")
+            for r, why in blocked[:8])
         return (False,
                 "评估完成门禁：高/中危 finding 尚未 verified+proof，"
                 f"不得 goals_proven/done：{detail}；"
                 "需独立复核为 verified 且 proof_level>=3、evidence_quotes 非空")
-    confirmed = [r for r in hot if _pg.verified_with_proof(r)]
     if confirmed:
         # 评估成功标准（assessment 模板）：高/中危 finding 必须有报告。
         # 之前只有 findall 的 evidence_for 调 assessment_report_gate，普通评估
@@ -343,24 +384,32 @@ async def assessment_success_status(store: Any, task_id: str) -> dict[str, Any]:
     try:
         rows = [dict(r) for r in await store._fetchall(
             "SELECT id, severity, verify_state, proof_level,"
-            " COALESCE(evidence_quotes,'') evidence_quotes, COALESCE(report,'') report"
+            " COALESCE(evidence_quotes,'') evidence_quotes,"
+            " COALESCE(traffic_refs,'[]') traffic_refs, COALESCE(report,'') report"
             " FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'"
             " ORDER BY id", (task_id,))]
     except Exception:                                        # noqa: BLE001
         rows = []
+    _cert_gate = await _pg.proof_cert_gate(store, task_id)
     hot = [r for r in rows
            if str(r.get("severity") or "").strip().lower() in _HIGH_MEDIUM]
     negative_ids = [int(r["id"]) for r in rows
                     if str(r.get("verify_state") or "").strip().lower() in _NEGATIVE_VERIFY_STATES]
     missing_report_ids = [int(r["id"]) for r in hot
                           if not str(r.get("report") or "").strip()]
-    candidates = [r for r in rows
-                  if not _pg.verified_with_proof(r)
-                  and str(r.get("verify_state") or "candidate").strip().lower()
-                  not in _NEGATIVE_VERIFY_STATES]
+    candidates: list[dict[str, Any]] = []
+    confirmed_hot: list[dict[str, Any]] = []
+    for _r in rows:
+        _ok = await _cert_gate.ok(_r)
+        if _ok:
+            if str(_r.get("severity") or "").strip().lower() in _HIGH_MEDIUM:
+                confirmed_hot.append(_r)
+            continue
+        if str(_r.get("verify_state") or "candidate").strip().lower() \
+                not in _NEGATIVE_VERIFY_STATES:
+            candidates.append(_r)
     hot_candidates = [r for r in candidates
                       if str(r.get("severity") or "").strip().lower() in _HIGH_MEDIUM]
-    confirmed_hot = [r for r in hot if _pg.verified_with_proof(r)]
     try:
         report_ok, report_why = await assessment_report_gate(store, task_id)
     except Exception as exc:                                 # noqa: BLE001
@@ -437,6 +486,17 @@ async def evidence_for(store: Any, task_id: str, kind: str) -> tuple[bool, str]:
         _proof_findings = await _og.proof_backed_findings(store, task_id, limit=50)
     except Exception:                                        # noqa: BLE001
         _proof_findings = []
+    # require_proof_cert / evidence_snapshot_required (default off): findings
+    # without an offline-valid ProofObject / intact snapshots cannot count as
+    # proof for any evidence kind below.
+    if _proof_findings:
+        try:
+            _proof_findings = await _pg.filter_proof_backed_findings(
+                store, task_id, _proof_findings)
+        except Exception:                                    # noqa: BLE001
+            # Fail-closed: if flag evaluation/gate loading breaks, do not let
+            # unvalidated findings count as proof.
+            _proof_findings = []
     try:
         _proof_objects = await _og.validated_proof_objects(store, task_id, limit=8)
     except Exception:                                        # noqa: BLE001
@@ -771,6 +831,19 @@ async def check_completion(ctx: Any, *, allow_stop: bool = True) -> bool:
                     ctx.task_id, 0, 0, "system", "评估完成门禁未通过，暂不收口",
                     f"{_g_why} —— 继续验证高/中危 finding，或补齐任务报告的"
                     "“未发现高/中危”声明与覆盖/缺口",
+                    kind="system")
+        return False
+    # strict_goal_evidence (default off): proven goals need target-relevant proof.
+    _sg_ok, _sg_why = await _pg.strict_goal_evidence_gate(ctx.store, ctx.task_id)
+    if not _sg_ok:
+        _flag = "strict_goal_evidence_noted"
+        tmemo = (getattr(ctx, "extra", None) or {}).get("task_memo")
+        if isinstance(tmemo, dict) and not tmemo.get(_flag):
+            tmemo[_flag] = 1
+            with contextlib.suppress(Exception):
+                await ctx.store.add_activity(
+                    ctx.task_id, 0, 0, "system", "严格目标证据门禁未通过，暂不收口",
+                    f"{_sg_why} —— 证明文本必须与目标相关；请补充目标相关证据",
                     kind="system")
         return False
     # Goal pass-line: auth surfaces (registration/login/session) must be

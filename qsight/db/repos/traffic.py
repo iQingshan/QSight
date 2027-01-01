@@ -31,17 +31,36 @@ class TrafficRepo(StoreBase):
         from urllib.parse import urlsplit
 
         parts = urlsplit(url)
+        ts = now()
         async with self._write_lock:
             cur = await self.db.execute(
                 "INSERT INTO exchanges(task_id,ts,method,host,path,url,status,req_body,resp_body,"
                 "resp_len,request_sig,intent_id,req_headers,resp_headers)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (task_id, now(), method.upper(), parts.hostname or "", parts.path or "/",
+                (task_id, ts, method.upper(), parts.hostname or "", parts.path or "/",
                  url, status, req_body[:100_000], resp_body[:200_000], len(resp_body),
                  (request_sig or "")[:64], int(intent_id or 0),
                  str(req_headers or "")[:8_000], str(resp_headers or "")[:8_000]))
             await self.db.commit()
             eid = int(cur.lastrowid or 0)
+            # Immutable evidence snapshot (content-addressed) is captured from the
+            # *full* pre-truncation payload, so later edits/deletes of the live
+            # exchange row cannot change what was proven.  Best-effort at write
+            # time: a capture failure is audited and later fails closed in
+            # ``verify_refs(require_snapshot=True)``; it never blocks the exchange.
+            with contextlib.suppress(Exception):
+                from qsight.core import evidence_snapshot as _es_tr
+
+                if _es_tr.setting_enabled(self, "evidence_snapshot_enabled", True):
+                    _snap_res = await _es_tr.capture_exchange(
+                        self, task_id, eid, method=method.upper(), url=url, status=status,
+                        req_headers=req_headers, resp_headers=resp_headers,
+                        req_body=req_body, resp_body=resp_body,
+                        intent_id=int(intent_id or 0), ts=ts)
+                    if eid and not _snap_res.get("ok"):
+                        await self.audit("evidence.snapshot.failed", {
+                            "task_id": task_id, "exchange_id": eid,
+                            "error": str(_snap_res.get("error") or "")[:300]})
             with contextlib.suppress(Exception):
                 from qsight.core import evidence_integrity as _ei_tr
                 _cid = _ei_tr.current_call_id()

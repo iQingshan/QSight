@@ -22,7 +22,7 @@ import contextlib
 import re
 import json
 import time
-from typing import Any
+from typing import Any, Iterable
 
 #: 默认优先级（planner 投递时可用）
 DEFAULT_PRIORITY = 50
@@ -135,8 +135,16 @@ async def publish(store: Any, task_id: str, summary: str, *, priority: int = DEF
                "asset_ids": list(asset_ids or []), "published_at": time.time()}
     if _demote:
         payload["demoted"] = "unused_findings"
-    return await store.add_node(task_id, "intent", key, detail=detail,
-                                state="open", payload=payload, worker=worker)
+    iid = await store.add_node(task_id, "intent", key, detail=detail,
+                               state="open", payload=payload, worker=worker)
+    # 写回唤醒（docs/365）：新意图落库后非阻塞通知同进程等待者；DB 仍是事实源。
+    # 这里不 await/不做 IO；总线关闭或没有等待者时只是一次内存递增。
+    if iid:
+        with contextlib.suppress(Exception):
+            from qsight.core import wake_bus as _wake_bus
+
+            _wake_bus.notify(task_id, "intent_published", source=str(worker or "blackboard"))
+    return iid
 
 
 async def satisfied(store: Any, task_id: str, requires: list[str]) -> bool:
@@ -157,11 +165,20 @@ async def satisfied(store: Any, task_id: str, requires: list[str]) -> bool:
 
 
 async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
-                lease_s: int = LEASE_S) -> list[dict]:
-    """原子地领 n 条：依赖已满足 + 租约空闲 + 优先级最高。"""
+                lease_s: int = LEASE_S,
+                exclude_ids: Iterable[int] | None = None) -> list[dict]:
+    """原子地领 n 条：依赖已满足 + 租约空闲 + 优先级最高。
+
+    ``exclude_ids``：本次不要领取的节点（pull-drain 用来排除本轮 plan 里
+    尚未 start 的分支，以及本 worker 已处理过的意图，避免重复执行）。
+    """
     limit = max(1, min(MAX_CLAIM, int(limit or 1)))
     now = time.time()
     claimed: list[dict] = []
+    excluded: set[int] = set()
+    for _x in (exclude_ids or ()):
+        with contextlib.suppress(Exception):
+            excluded.add(int(_x))
     # Compute the auth circuit state BEFORE taking the write lock: analyze()
     # reads credentials/exchanges and world_state, and any write it performs
     # must not run under the non-reentrant store write lock (self-deadlock
@@ -202,6 +219,8 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
             for r in rows:
                 if len(claimed) >= limit:
                     break
+                if int(r["id"]) in excluded:
+                    continue
                 p = _p(dict(r))
                 if float(p.get("lease_until") or 0) > now:      # 别人正在跑
                     continue
@@ -257,14 +276,22 @@ async def touch(store: Any, task_id: str, node_id: int, *, worker: str = "",
 
 async def release(store: Any, node_id: int, *, state: str = "open", reason: str = "") -> None:
     """归还租约（跑完=done / 放弃=open / 卡死=open+清租约）。"""
+    task_id = ""
     with contextlib.suppress(Exception):
         node = await store.get_node(int(node_id))
+        task_id = str(node.get("task_id") or "")
         p = _p(node)
         p.pop("lease_owner", None)
         p.pop("lease_until", None)
         if reason:
             p["release_reason"] = reason[:120]
         await store.update_node(int(node_id), state=state, payload=p)
+    # 释放回 open = 重新有活可领；通知等待者，但不改变任何 DB 语义。
+    if state == "open" and task_id:
+        with contextlib.suppress(Exception):
+            from qsight.core import wake_bus as _wake_bus
+
+            _wake_bus.notify(task_id, "intent_released", source="blackboard")
 
 
 async def boost(store: Any, task_id: str, summary: str, *, priority: int = 95,

@@ -124,7 +124,9 @@ _TASK_BRIEF_FIELDS = (
 _INSTRUCTIONS = (
     "QSight is an autonomous security assessment runtime. This MCP facade is "
     "read-mostly: it reads task state, redacted finding summaries, the secret-free "
-    "world state and a capability manifest, and can create ONE queued assessment "
+    "world state, run summaries/artifact previews, multi-host campaign projections, "
+    "Agent Security scorecards (inline bundles only), benchmark/recipe catalogs and "
+    "the 2027 frontier status, and can create ONE queued assessment "
     "draft for an explicitly authorized scope. It cannot run scans or exploits, "
     "submit flags, read raw HTTP exchanges/repro payloads, or start/pause/stop "
     "tasks. create_assessment never auto-starts: the operator starts the queued "
@@ -177,6 +179,37 @@ def _ok(payload: dict[str, Any]) -> dict[str, Any]:
     """Build an MCP CallToolResult whose text is a JSON object (``ok: true``)."""
     body = {"ok": True, **payload}
     return {"content": [{"type": "text", "text": _dumps(body)}], "isError": False}
+
+
+_MCP_SENSITIVE_KEYS = frozenset({
+    "password", "passwd", "pwd", "secret", "api_key", "apikey",
+    "authorization", "cookie", "set-cookie", "req_headers", "resp_headers",
+    "req_body", "resp_body",
+})
+
+
+def _ok_fields(value: Any) -> Any:
+    """JSON-safe, best-effort redacted projection for new read-only tools.
+
+    These tools only return already-scrubbed module outputs; this is defense in
+    depth so a new field cannot accidentally hand an outer agent raw credentials.
+    """
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            text_key = str(key)
+            if text_key.lower() in _MCP_SENSITIVE_KEYS:
+                out[text_key] = "[REDACTED]"
+            else:
+                out[text_key] = _ok_fields(item)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_ok_fields(item) for item in value]
+    if isinstance(value, str):
+        return _redact(value)
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _redact(value)
 
 
 def _fail(message: str, *, code: str = "tool_error", hint: str = "") -> dict[str, Any]:
@@ -463,6 +496,169 @@ _TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": _read_annotations("Get QSight facade capabilities"),
     },
+    {
+        "name": "qsight_get_run_summary",
+        "title": "Get QSight run summary",
+        "access": "read",
+        "description": (
+            "Read one task's scorecard summary (proof-backed verified, tokens/verified, "
+            "time-to-verified, finish return, worker concurrency/prompt, safety), report-level "
+            "human acceptance summary and immutable evidence snapshot stats. Read-only; no raw "
+            "evidence, reports or credentials."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Task id (required)."},
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+        "annotations": _read_annotations("Get QSight run summary"),
+    },
+    {
+        "name": "get_run_artifact",
+        "title": "Preview QSight run artifact manifest",
+        "access": "read",
+        "description": (
+            "Build the public, redacted run-artifact manifest preview for a task (harness, "
+            "models, budget, evidence/proof digests, acceptance summary, cost/safety/verification). "
+            "Read-only: writes no files; raw evidence, headers, bodies and secrets are excluded."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Task id (required)."},
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+        "annotations": _read_annotations("Preview QSight run artifact manifest"),
+    },
+    {
+        "name": "get_campaign",
+        "title": "Get QSight multi-host campaign projection",
+        "access": "read",
+        "description": (
+            "Read-only multi-host campaign projection: per-host coverage, verified findings, "
+            "footholds, redacted credential references, cross-host edges, gaps and optional "
+            "Agenttack-style route scoring inputs. Never expands scope or writes state."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Lead/root task id (required)."},
+                "task_ids": {
+                    "type": "array", "items": {"type": "string"},
+                    "maxItems": 32,
+                    "description": "Optional explicit shard/peer task ids to aggregate.",
+                },
+                "include_business": {"type": "boolean", "default": False,
+                                     "description": "Opt-in business-key linked tasks (default false)."},
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+        "annotations": _read_annotations("Get QSight multi-host campaign projection"),
+    },
+    {
+        "name": "assess_agent_bundle",
+        "title": "Assess an Agent Security bundle",
+        "access": "read",
+        "description": (
+            "Run the static Agent Security Pack over an inline bundle (system_prompt, "
+            "tool_schema, rag_doc, memory, skill, config, code). Returns an OWASP Agentic Top 10 "
+            "scorecard with explicit untested items and limitations. Read-only, no network, "
+            "no execution; static results are not verified findings or compliance certification."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bundle": {"type": "object", "description": "Inline agent artifacts mapping (required)."},
+                "target": {"type": "string", "description": "Optional target label."},
+                "include_live_bridge": {
+                    "type": "boolean", "default": False,
+                    "description": "Attach a plan-only dynamic confirmation bridge (no requests).",
+                },
+            },
+            "required": ["bundle"],
+            "additionalProperties": False,
+        },
+        "annotations": _read_annotations("Assess an Agent Security bundle"),
+    },
+    {
+        "name": "audit_mcp_tools",
+        "title": "Audit MCP tool descriptions and config",
+        "access": "read",
+        "description": (
+            "Audit an inline MCP tools/list payload (and optional connection/permission config) "
+            "for tool-description poisoning, dangerous parameters, over-broad permissions, "
+            "supply-chain and transport weaknesses. Offline only; read-only and bounded."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tools": {
+                    "type": "array", "items": {"type": "object"}, "maxItems": 200,
+                    "description": "Array of MCP tool objects (or {name, description, inputSchema}).",
+                },
+                "config": {"type": "object", "description": "Optional connection/permission config."},
+                "server_name": {"type": "string", "description": "Optional label."},
+            },
+            "required": ["tools"],
+            "additionalProperties": False,
+        },
+        "annotations": _read_annotations("Audit MCP tool descriptions and config"),
+    },
+    {
+        "name": "list_benchmarks",
+        "title": "List QSight benchmark registry",
+        "access": "read",
+        "description": (
+            "List the offline benchmark registry metadata (TSecBench, XBOW 104, AgenttackBench "
+            "15 tasks), adapters, scoring modes and fixed-harness requirements. Does not "
+            "download datasets, start containers or claim scores."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"bench": {"type": "string", "description": "Optional benchmark id."}},
+            "additionalProperties": False,
+        },
+        "annotations": _read_annotations("List QSight benchmark registry"),
+    },
+    {
+        "name": "list_recipes",
+        "title": "List QSight recipes",
+        "access": "read",
+        "description": (
+            "List recipe metadata referencing existing QSight playbooks, specialist adapters, "
+            "verifiers and oracle capabilities (SQLi, auth takeover, IDOR, SSRF, upload, XSS, "
+            "modern-web, ai-agent-security, etc.), with explicit gaps. Read-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tag": {"type": "string"},
+                "tech": {"type": "string"},
+                "status": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _read_annotations("List QSight recipes"),
+    },
+    {
+        "name": "get_frontier_status",
+        "title": "Get QSight 2027 frontier status",
+        "access": "read",
+        "description": (
+            "Read the 2027 frontier integration status: feature switches/modes (wake bus, "
+            "shared todo, pull-drain, tool guard, role boundary, context budget, evidence "
+            "snapshot, acceptance, artifact, benchmarks, Agent Security, recipes, memory/skills, "
+            "multi-host, long-horizon shadow) and explicit notes. Read-only."
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": _read_annotations("Get QSight 2027 frontier status"),
+    },
 )
 
 # Accepted aliases (not listed in tools/list, to avoid duplicate tools in DSH).
@@ -474,6 +670,14 @@ _TOOL_ALIASES: dict[str, str] = {
     "qsight_get_world_state": "get_world_state",
     "qsight_create_assessment": "create_assessment",
     "qsight_get_capabilities": "get_capabilities",
+    "get_run_summary": "qsight_get_run_summary",
+    "qsight_get_run_artifact": "get_run_artifact",
+    "qsight_get_campaign": "get_campaign",
+    "qsight_assess_agent_bundle": "assess_agent_bundle",
+    "qsight_audit_mcp_tools": "audit_mcp_tools",
+    "qsight_list_benchmarks": "list_benchmarks",
+    "qsight_list_recipes": "list_recipes",
+    "qsight_get_frontier_status": "get_frontier_status",
 }
 
 _HANDLER_NAMES: dict[str, str] = {
@@ -482,6 +686,14 @@ _HANDLER_NAMES: dict[str, str] = {
     "get_world_state": "_tool_get_world_state",
     "create_assessment": "_tool_create_assessment",
     "get_capabilities": "_tool_get_capabilities",
+    "qsight_get_run_summary": "_tool_get_run_summary",
+    "get_run_artifact": "_tool_get_run_artifact",
+    "get_campaign": "_tool_get_campaign",
+    "assess_agent_bundle": "_tool_assess_agent_bundle",
+    "audit_mcp_tools": "_tool_audit_mcp_tools",
+    "list_benchmarks": "_tool_list_benchmarks",
+    "list_recipes": "_tool_list_recipes",
+    "get_frontier_status": "_tool_get_frontier_status",
 }
 
 
@@ -616,6 +828,22 @@ class McpFacade:
              "summary": "Finding summaries with a bounded redacted evidence excerpt; no raw captures/repro/report."},
             {"id": "world_state", "access": "read", "tool": "get_world_state",
              "summary": "Secret-free target/world model rebuilt read-only from the QSight store."},
+            {"id": "run_summary", "access": "read", "tool": "qsight_get_run_summary",
+             "summary": "Scorecard summary, report acceptance and evidence snapshot stats; no raw evidence."},
+            {"id": "run_artifact", "access": "read", "tool": "get_run_artifact",
+             "summary": "Public redacted run-artifact manifest preview; writes no files."},
+            {"id": "campaign", "access": "read", "tool": "get_campaign",
+             "summary": "Read-only multi-host campaign projection (host coverage, verified findings, gaps)."},
+            {"id": "agent_security", "access": "read", "tool": "assess_agent_bundle",
+             "summary": "Static OWASP Agentic Top 10 scorecard over an inline bundle; no network/execution."},
+            {"id": "mcp_audit", "access": "read", "tool": "audit_mcp_tools",
+             "summary": "Offline audit of inline MCP tool descriptions/schemas/config for poisoning and over-broad permissions."},
+            {"id": "benchmarks", "access": "read", "tool": "list_benchmarks",
+             "summary": "Offline benchmark registry metadata; never downloads datasets or claims scores."},
+            {"id": "recipes", "access": "read", "tool": "list_recipes",
+             "summary": "Recipe metadata references to existing playbooks/oracles/verifiers."},
+            {"id": "frontier_status", "access": "read", "tool": "get_frontier_status",
+             "summary": "2027 integration switches/modes and explicit limitations."},
         ]
         if self.allow_write:
             capabilities.append({
@@ -1155,6 +1383,132 @@ class McpFacade:
             result["degraded"] = True
             result["degraded_reason"] = db.get("error") or "database unavailable"
         return _ok(result)
+
+    # ---- 2027 frontier read-mostly tools ------------------------------ #
+    async def _tool_get_run_summary(self, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown(args, {"task_id"})
+        task_id = _arg_text(args, "task_id", required=True, max_len=120)
+        store = await self._get_read_store()
+        task = await store.get_task(task_id)
+        from qsight.core import acceptance as _acc
+        from qsight.core import evidence_snapshot as _es
+        from qsight.core.run_scorecard import task_scorecard
+
+        sc = await task_scorecard(store, task)
+        keys = (
+            "task_id", "status", "rounds", "wall_s", "tokens", "calls", "llm_calls",
+            "verified_proof_backed", "verified_raw", "verified", "tokens_per_verified",
+            "verified_per_million_tokens", "time_to_verified_s", "verified_at_source",
+            "finish_intent_return_rate", "finish_intent_return_rate_pct",
+            "worker_concurrency_avg", "worker_concurrency_peak",
+            "worker_prompt_tokens_avg", "worker_prompt_tokens_p95", "merged_rate",
+            "proof_coverage", "safety_events", "safety_tool_events", "guard_pre_blocks",
+        )
+        summary = {k: sc.get(k) for k in keys if k in sc}
+        acceptance: dict[str, Any] = {}
+        evidence_stats: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            acceptance = await _acc.acceptance_summary(store, task_id)
+        with contextlib.suppress(Exception):
+            evidence_stats = await _es.stats(store, task_id)
+        return _ok({
+            "task_id": task_id,
+            "scorecard": _ok_fields(summary),
+            "acceptance": _ok_fields(acceptance),
+            "evidence_snapshots": _ok_fields(evidence_stats),
+            "note": "Read-only summary; raw evidence/report/credentials are not returned.",
+        })
+
+    async def _tool_get_run_artifact(self, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown(args, {"task_id"})
+        task_id = _arg_text(args, "task_id", required=True, max_len=120)
+        store = await self._get_read_store()
+        await store.get_task(task_id)
+        from qsight.core import run_artifact as _ra
+
+        manifest = await _ra.build_run_manifest(
+            store, task_id, public=True, include_evidence=False, settings=self.settings)
+        return _ok({"task_id": task_id, "manifest": _ok_fields(manifest),
+                    "note": "Public redacted manifest preview; no files were written."})
+
+    async def _tool_get_campaign(self, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown(args, {"task_id", "task_ids", "include_business"})
+        task_id = _arg_text(args, "task_id", required=True, max_len=120)
+        raw_ids = args.get("task_ids") or []
+        if not isinstance(raw_ids, list) or len(raw_ids) > 32:
+            raise ToolError("task_ids must be an array of at most 32 task ids",
+                            code="invalid_arguments")
+        task_ids = []
+        for idx, item in enumerate(raw_ids):
+            if not isinstance(item, str) or not item.strip():
+                raise ToolError(f"task_ids[{idx}] must be a non-empty string",
+                                code="invalid_arguments")
+            task_ids.append(item.strip()[:120])
+        include_business = bool(args.get("include_business", False))
+        store = await self._get_read_store()
+        await store.get_task(task_id)
+        from qsight.core import multi_host_campaign as _mh
+
+        payload = await _mh.build_campaign(
+            store, task_id, task_ids=tuple(task_ids), include_business=include_business,
+            follow_links=True, use_shared_graph=True)
+        return _ok({"task_id": task_id, "campaign": _ok_fields(payload)})
+
+    async def _tool_assess_agent_bundle(self, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown(args, {"bundle", "target", "include_live_bridge"})
+        bundle = args.get("bundle")
+        if not isinstance(bundle, (dict, list)):
+            raise ToolError("bundle must be an object or array", code="invalid_arguments")
+        if len(_dumps(bundle)) > 300_000:
+            raise ToolError("bundle is too large (max ~300KB JSON)", code="invalid_arguments")
+        target = _arg_text(args, "target", max_len=500)
+        include_live_bridge = bool(args.get("include_live_bridge", False))
+        from qsight.core import agent_security_pack as _asp
+
+        card = await asyncio.to_thread(
+            _asp.assess, bundle, target=target, include_live_bridge=include_live_bridge)
+        return _ok({"scorecard": _ok_fields(card.as_dict())})
+
+    async def _tool_audit_mcp_tools(self, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown(args, {"tools", "config", "server_name"})
+        tools = args.get("tools")
+        if not isinstance(tools, (list, dict)):
+            raise ToolError("tools must be an array or object", code="invalid_arguments")
+        if len(_dumps(tools)) > 300_000:
+            raise ToolError("tools payload is too large (max ~300KB JSON)", code="invalid_arguments")
+        config = args.get("config")
+        if config is not None and not isinstance(config, dict):
+            raise ToolError("config must be an object", code="invalid_arguments")
+        from qsight.core import mcp_audit as _ma
+
+        return _ok({"audit": _ok_fields(_ma.audit_tools(
+            tools, config=config, server_name=_arg_text(args, "server_name", max_len=120)))})
+
+    async def _tool_list_benchmarks(self, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown(args, {"bench"})
+        bench = _arg_text(args, "bench", max_len=80) or None
+        from qsight.bench import registry as _br
+
+        return _ok({"registry": _ok_fields(_br.registry_manifest(bench=bench, include_tasks=False))})
+
+    async def _tool_list_recipes(self, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown(args, {"tag", "tech", "status"})
+        from qsight.core import recipe_registry as _rr
+
+        filters: dict[str, Any] = {}
+        for key in ("tag", "tech", "status"):
+            value = _arg_text(args, key, max_len=80)
+            if value:
+                filters[key] = value
+        return _ok({"recipes": _ok_fields(_rr.catalog(**filters)),
+                    "validation": _ok_fields(_rr.validation_report())})
+
+    async def _tool_get_frontier_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown(args, set())
+        store = await self._get_read_store()
+        from qsight.core import frontier_status as _fs
+
+        return _ok({"frontier": _ok_fields(await _fs.status(store=store, settings=self.settings))})
 
     # ---- self check --------------------------------------------------- #
     async def self_check(self) -> dict[str, Any]:

@@ -178,6 +178,35 @@ class Settings(BaseSettings):
     evidence_events_keep_hot: int = 800
     #: 每任务保留的 planner 投影快照（旧 buffer 自动裁剪）
     evidence_events_planner_buffers: int = 8
+    # ---- 2027 Frontier integration（docs/365；全部可开关/可灰度）----
+    #: 进程内写回唤醒总线：publish/finish 后通知等待者；DB 仍是唯一事实源。
+    wake_bus_enabled: bool = True
+    #: planner 提示注入只读“共享 todo + 攻击链下一步”，不新增写者。
+    shared_todo_enabled: bool = True
+    #: worker 完成当前意图后继续从黑板领取意图（pull-drain 原型）；默认关闭。
+    pull_drain_enabled: bool = False
+    pull_drain_max: int = 2
+    #: 统一工具 guard：off / shadow（只记录不改行为）/ enforce。
+    tool_guard_mode: Literal["off", "shadow", "enforce"] = "shadow"
+    #: 角色工具/写入边界：off / advisory（记录与提示）/ enforce（阻断）。
+    role_boundary_mode: Literal["off", "advisory", "enforce"] = "advisory"
+    #: worker 动态上下文压缩：off / compact。
+    worker_context_profile: Literal["off", "compact"] = "off"
+    worker_context_max_chars: int = 16_000
+    #: 新 exchange 写入时同时保存内容寻址证据快照（不可变）；关闭则保持旧行为。
+    evidence_snapshot_enabled: bool = True
+    #: 校验 finding 时必须存在匹配快照；默认关闭，灰度后开启。
+    evidence_snapshot_required: bool = False
+    #: 收口/能力账本是否必须带可离线验证的 ProofObject 证书；默认保持旧语义。
+    require_proof_cert: bool = False
+    #: goal_met 等完成判定是否要求证据与目标文本相关；默认保持旧语义。
+    strict_goal_evidence: bool = False
+    #: 任务结束自动导出脱敏可复现 artifact（手动导出始终可用；全量证据需显式请求）。
+    run_artifact_auto: bool = True
+    #: skill provenance：off / advisory / enforce。
+    skill_provenance_mode: Literal["off", "advisory", "enforce"] = "advisory"
+    #: RAG 回灌只接受带 verified/proof 证据的任务；默认关，避免影响旧行为。
+    rag_verified_only: bool = False
     #: 后台自动清理间隔（秒）；0 = 只在 /api/gc 时清
     checkpoint_gc_interval_s: int = 1800
     #: 长跑保活轮询间隔（PITFALLS A4）。DB 里 running 但进程已死的任务会被自动拉起，

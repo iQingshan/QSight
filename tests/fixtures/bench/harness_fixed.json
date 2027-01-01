@@ -1,0 +1,11 @@
+{
+  "model": "fixture/fixed-model",
+  "prompt_version": "prompts-fixture-v1",
+  "agent_version": "qsight-fixture-harness-1",
+  "mode": "assessment",
+  "memory_closed_book": true,
+  "model_policy": "operator_supplied",
+  "temperature": 0.0,
+  "tools": ["http_request", "browser"],
+  "skills_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+}

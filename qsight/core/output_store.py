@@ -150,5 +150,6 @@ def make_fetch_tool(ctx: Any) -> StructuredTool:
                      "工具输出过长时会在结尾给出 @out:<id> 句柄；用它分段读完，"
                      "不要为了重看同一份响应再发一次请求。"),
         args_schema=FetchOutputArgs)
-    t.metadata = {**(t.metadata or {}), "read_only": True}
+    # task-25：明确来源，供统一 guard/台账识别（worker 会把它纳入 _instrument）。
+    t.metadata = {**(t.metadata or {}), "read_only": True, "source": "custom"}
     return t

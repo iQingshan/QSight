@@ -71,7 +71,8 @@ Goal  →  State  →  Gap  →  Intent  →  Evidence  →  Proof  →  Impact 
 - **Chat v2** —— SSE 流式对话，支持 Markdown、工具卡片、经校验的引用、停止/重新生成、会话管理，以及副作用动作的确认卡片。
 - **Finding Sidecar** —— 以单条漏洞为中心的旁路助手：严格只读模式、显式确认后才开启的行动模式，以及提示/子 finding/证据/新任务的确认式写回提案。
 - **OAST Relay** —— 独立公网回调网关：API Key 鉴权、token TTL、事件持久化，与私有平台之间只保留出站关系。
-- **schema 驱动设置** —— 82 项配置的单一声明来源；默认展示 23 个常用项，59 个高级项一键展开。校验、热更新、审计与 `.env` 持久化统一收口。
+- **schema 驱动设置** —— 97 项配置的单一声明来源；默认展示 23 个常用项，74 个高级项一键展开。校验、热更新、审计与 `.env` 持久化统一收口。
+- **2027 前沿运行面** —— 写回唤醒、灰度 pull-drain、统一工具 guard/角色策略、不可变证据快照、可复现 run artifact、固定 harness 多基准适配（XBOW/AgenttackBench）、Agent Security Pack、记忆/skills 来源治理，以及只读多主机 campaign / 长程 shadow 投影。详见 `docs/365`。
 - **运行时强化** —— proof-first 升级、同根因 finding 治理、证据事件存储、长程状态与租约、动态并发上限、时间银行调度与 scoped 安全围栏。
 
 ---

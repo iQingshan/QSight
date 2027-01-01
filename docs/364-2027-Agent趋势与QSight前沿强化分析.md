@@ -1,6 +1,7 @@
 # 2027 Agent 趋势与 QSight 前沿强化分析
 
 > 分析日期：2027-01-01
+> 落地进展见 [docs/365](365-2027全面结合性落地.md)（D1–D21 的决策已按该路线图推进；新增 D22–D37 记录实施取舍）。
 > 输入文章：
 > - [22.5K Star！Decepticon：自主红队攻击 Agent](https://mp.weixin.qq.com/s/uOtta0m20O-GeUfmhjI2Hw)（2026-12-31）
 > - [Artex深入研究](https://mp.weixin.qq.com/s/MKV_dDkBS45SLgse0a2Umg)（2026-12-31，基于 ARTEX `dd57f6b`）

@@ -23,7 +23,7 @@ from langchain_core.language_models import BaseChatModel
 from langgraph.types import Command
 
 from qsight.config import Settings
-from qsight.core import handover, model_routing
+from qsight.core import handover, model_routing, wake_bus
 from qsight.core.adaptive_budget import STOP, WRAPUP, AdaptiveBudget
 from qsight.core.tools import ToolContext
 from qsight.engine.lease_guard import TaskLeaseGuard, leased_entry
@@ -36,6 +36,23 @@ from qsight.core import state_keys as _sk
 from qsight.core import terminal_semantics as _tsem
 
 log = logging.getLogger("qsight.runner")
+
+
+def _task_wake(settings: Any, task_id: str) -> Any:
+    """构造 ToolContext.wake 回调：只在总线启用时返回可调用对象。
+
+    tools.py 的 ``ctx.woken`` 负责把 fact/asset/finding/intent/goal 写回通知到
+    这里；这里只做一次非阻塞的进程内 generation 递增，不读写 DB。
+    """
+    if not wake_bus.enabled(settings):
+        return None
+    tid = str(task_id or "")
+
+    def _wake(event: str = "") -> None:
+        with contextlib.suppress(Exception):
+            wake_bus.notify(tid, str(event or "worker_write"), source="worker")
+
+    return _wake
 
 #: 跨 stop/resume 需要续存的**认知**键（docs/122 P1-7 / docs/127）。
 #: 刻意不含任何身份类键（cookies/credentials）—— 那些每次重建才对。
@@ -217,7 +234,8 @@ class TaskRunner:
 
         self.ctx = ToolContext(
             store=store, task_id=self.task_id, policy=self.policy, worker="worker", settings=settings,
-            wake=None, workdir=self.workdir, tool_timeout_s=settings.tool_timeout_s,
+            wake=_task_wake(settings, self.task_id),
+            workdir=self.workdir, tool_timeout_s=settings.tool_timeout_s,
             tool_output_kb=settings.tool_output_kb, bash_enabled=settings.bash_enabled,
             bash_requires_approval=settings.bash_requires_approval,
             max_steps=worker_steps, sandbox=self.sandbox,
@@ -832,6 +850,16 @@ class TaskRunner:
                 from qsight.insights.reflect import reflect_task as _reflect
 
                 _asyncio.create_task(_reflect(self.store, self.model, self.task_id))
+            # 2027 frontier：可选自动导出脱敏 run artifact（默认关；手动 API/CLI 始终可用）。
+            with contextlib.suppress(Exception):
+                if bool(getattr(self.settings, "run_artifact_auto", False)):
+                    from qsight.core.run_artifact import export_run_artifact
+
+                    await export_run_artifact(
+                        self.store, self.task_id, public=True, include_evidence=False,
+                        settings=self.settings, reason="auto")
+            with contextlib.suppress(Exception):
+                wake_bus.clear(self.task_id)
             return
         self._paused = True
 
@@ -988,6 +1016,8 @@ class TaskRunner:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._task
+        with contextlib.suppress(Exception):
+            wake_bus.clear(self.task_id)
         await self.store.set_task_status(self.task_id, "paused")
 
     async def stop(self, *, preserve_status: bool = False,
@@ -1010,6 +1040,8 @@ class TaskRunner:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._task
+        with contextlib.suppress(Exception):
+            wake_bus.clear(self.task_id)
         if preserve_status:
             return
         await self.store.set_task_status(self.task_id, "stopped", reason=reason)

@@ -22,7 +22,7 @@ from qsight.core import output_store
 from qsight.core.messaging import (compact_for_model, ensure_tool_pairs,
                                    shrink_tool_messages)
 from qsight.core.state import WorkerOutput, WorkerState
-from qsight.core.tools import ToolContext, build_worker_tools
+from qsight.core.tools import ToolContext, _instrument, build_worker_tools
 from qsight.core.worker_context import (consecutive_blocked_steps,
                                         terminal_tool_accepted)
 from qsight.llm.records import call_model
@@ -329,18 +329,31 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
     tools = build_worker_tools(ctx)
     if allowed_tools:
         tools = [t for t in tools if t.name in allowed_tools]
+    # task-25：subagent_run / fetch_output 以前在 allowed_tools 过滤与
+    # ``_instrument`` 之后直接追加 —— 等于绕过配置白名单、统一 guard 与台账。
+    # 现在先收集，再统一过 ``_instrument``；subagent_run 只在白名单允许时挂载
+    # （fetch_output 是 @out 句柄的基础设施，始终挂载但同样进 guard/台账）。
+    _extra_tools: list[Any] = []
     # docs/266：真正的独立上下文子 Agent（depth 1；子 Agent 不再挂 subagent_run）
     if (bool((getattr(ctx, "extra", None) or {}).get("allow_subagent", True))
             and int((getattr(ctx, "extra", None) or {}).get("subagent_depth") or 0) < 1):
         with contextlib.suppress(Exception):
             from qsight.graphs.subagents import make_subagent_tool
 
-            if not any(getattr(t, "name", "") == "subagent_run" for t in tools):
-                tools = [*tools, make_subagent_tool(model=model, parent_ctx=ctx)]
+            if ((not allowed_tools) or ("subagent_run" in allowed_tools)) and not any(
+                    getattr(t, "name", "") == "subagent_run" for t in tools):
+                _extra_tools.append(make_subagent_tool(
+                    model=model, parent_ctx=ctx, allowed_tools=allowed_tools))
     # 输出句柄：任何超长工具输出落成 @out:<id>，压缩后仍能取回原文。
     # 这是"证据不丢"的底座 —— 没有它，压缩就等于删除。
     if not any(getattr(t, "name", "") == "fetch_output" for t in tools):
-        tools = [*tools, output_store.make_fetch_tool(ctx)]
+        _extra_tools.append(output_store.make_fetch_tool(ctx))
+    if _extra_tools:
+        # 与主工具同一套 guard/计量/台账；失败不降级为"裸工具"。
+        _extra_tools = _instrument(
+            ctx, _extra_tools,
+            role=str((getattr(ctx, "extra", None) or {}).get("role") or "worker"))
+        tools = [*tools, *_extra_tools]
     _inline_chars = int(getattr(ctx.settings, "output_handle_chars", 4_000) or 4_000)
     _history_budget = int(getattr(ctx.settings, "history_budget_chars", 48_000) or 48_000)
     _keep_tail = int(getattr(ctx.settings, "history_keep_tail", 12) or 12)
@@ -1040,6 +1053,29 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
             await _eng_fin_w.ensure_mode(ctx)
             if not _eng_fin_w.is_bench(ctx):
                 system = _eng_fin_w.scrub_flag(system)
+        # task-25：可选 worker 上下文 compact profile（默认 off，行为完全不变）。
+        # 只裁动态块，安全/契约/当前意图/@out 证据句柄/凭据等 pinned 段保留；
+        # 纯函数、失败回退原文，不改变工具能力与 ToolNode。
+        with contextlib.suppress(Exception):
+            from qsight.core import context_budget as _ctxb
+
+            if _ctxb.profile(getattr(ctx, "settings", None)) == "compact":
+                _wc_max = _ctxb.worker_context_max_chars(getattr(ctx, "settings", None))
+                _before_chars = len(system)
+                _compact_system, _compact_rep = _ctxb.compact_worker_system(
+                    system, max_chars=_wc_max)
+                if isinstance(_compact_rep, dict):
+                    ctx.extra["context_budget"] = dict(_compact_rep)
+                if _compact_system:
+                    system = _compact_system
+                if isinstance(_compact_rep, dict) and _compact_rep.get("changed"):
+                    await ctx.store.add_activity(
+                        ctx.task_id, iid, 0, "system", "Worker 上下文 compact profile",
+                        f"system {_before_chars}→{len(system)} 字符（cap {_wc_max}）；"
+                        f"压缩 {len(_compact_rep.get('compressed') or [])} 段、"
+                        f"省略 {len(_compact_rep.get('dropped') or [])} 段；"
+                        f"保留固定段：{'、'.join((_compact_rep.get('pinned_kept') or [])[:6])[:260]}",
+                        kind="system")
         return {"intent_id": iid, "assets": assets, "steps": 0,
                 "messages": [SystemMessage(system), HumanMessage("开始执行。先决定第一个动作。")]}
 

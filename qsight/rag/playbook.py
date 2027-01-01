@@ -71,9 +71,34 @@ def _tags_from_text(text: str) -> list[str]:
     return list(dict.fromkeys(tags))
 
 
-async def distill(store: Any, task_id: str) -> dict | None:
-    """从任务痕迹提炼一张打法卡片。信息量不足时返回 None。"""
+async def distill(store: Any, task_id: str, *, verified_only: bool | None = None) -> dict | None:
+    """从任务痕迹提炼一张打法卡片。信息量不足时返回 None。
+
+    ``rag_verified_only`` 开启时，来源任务没有 verified / proof-backed /
+    impact-proven 证据则不入库，返回 ``{"blocked": True, ...}``（旧行为不变）。
+    """
+    from qsight.core import memory_governance as _mg
+
     task = await store.get_task(task_id)
+    try:
+        decision = await _mg.authorize_write(
+            store, task_id=task_id, kind="playbook", source="rag.playbook.distill",
+            verified_only=verified_only)
+    except Exception as exc:
+        fail_closed = False
+        with contextlib.suppress(Exception):
+            fail_closed = _mg.resolve_verified_only(explicit=verified_only, store=store)
+        if fail_closed:
+            return {"blocked": True, "verified_only": True,
+                    "reason": f"governance_unavailable: {type(exc).__name__}: {exc}"}
+        decision = {"allowed": True, "gated": False, "verified_only": False,
+                    "task_id": task_id, "kind": "playbook",
+                    "source": "rag.playbook.distill", "evidence": None,
+                    "evidence_state": "unverified", "evidence_refs": [],
+                    "reason": "governance_unavailable"}
+    if not decision.get("allowed"):
+        return {"blocked": True, "verified_only": True, "task_id": task_id,
+                "reason": str(decision.get("reason") or "verified_evidence_required")}
     facts = await store.list_nodes(task_id, kind="fact", limit=200)
     findings = await store.list_findings(task_id, limit=50)
     yields = await store.intent_yields(task_id)
@@ -125,18 +150,32 @@ async def distill(store: Any, task_id: str) -> dict | None:
     kid = await store.add_knowledge(title=title, body=body, kind="playbook",
                                     tags=tags or ["general"], task_id=task_id,
                                     embedding=embed(f"{title}\n{body}"))
+    with contextlib.suppress(Exception):
+        await _mg.record_knowledge_provenance(
+            store, int(kid or 0), task_id=task_id, kind="playbook", title=title,
+            decision=decision, source="rag.playbook.distill")
     await store.add_activity(task_id, 0, 0, "system", "打法已沉淀",
                              f"playbook #{kid}｜tags: {', '.join(tags[:6]) or '—'}", kind="system")
     return {"id": kid, "title": title, "tags": tags, "body": body}
 
 
-async def playbook_for(store: Any, *, goal: str, scope: str = "", k: int = 3) -> list[dict]:
-    """按目标特征召回同类打法（tag 重叠 + FTS + 向量），并累计命中次数。"""
+async def playbook_for(store: Any, *, goal: str, scope: str = "", k: int = 3,
+                       verified_only: bool | None = None) -> list[dict]:
+    """按目标特征召回同类打法（tag 重叠 + FTS + 向量），并累计命中次数。
+
+    只召回 active 卡片（已撤回的 deprecated 卡片不再参与召回）；``verified_only``
+    开启时进一步要求来源任务当前仍有有效证据。
+    """
+    from qsight.core import memory_governance as _mg
+
     probe = f"{goal} {scope}"
     tags = set(_tags_from_text(probe))
     rows = await store._fetchall(
-        "SELECT id, title, body, tags, hits FROM knowledge WHERE kind='playbook'"
+        "SELECT id, title, body, tags, task_id, hits, COALESCE(status,'active') status"
+        " FROM knowledge WHERE kind='playbook' AND COALESCE(status,'active')='active'"
         " ORDER BY hits DESC, id DESC LIMIT 200")
+    if rows:
+        rows = await _mg.filter_knowledge_rows(store, rows, verified_only=verified_only)
     if not rows:
         return []
     scored: list[tuple[float, dict]] = []
@@ -165,14 +204,21 @@ def render(picked: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
-async def list_playbooks(store: Any, *, limit: int = 50) -> list[dict]:
-    """已沉淀的打法卡片（按命中次数降序）。"""
-    rows = await store._fetchall(
-        "SELECT id, title, body, tags, task_id, hits, created_at FROM knowledge"
-        " WHERE kind='playbook' ORDER BY COALESCE(hits,0) DESC, id DESC LIMIT ?", (limit,))
+async def list_playbooks(store: Any, *, limit: int = 50,
+                         include_inactive: bool = False) -> list[dict]:
+    """已沉淀的打法卡片（按命中次数降序）；默认隐藏已撤回卡片。"""
+    sql = (
+        "SELECT id, title, body, tags, task_id, hits, created_at,"
+        " COALESCE(status,'active') status, COALESCE(retract_reason,'') retract_reason"
+        " FROM knowledge WHERE kind='playbook'")
+    if not include_inactive:
+        sql += " AND COALESCE(status,'active')='active'"
+    sql += " ORDER BY COALESCE(hits,0) DESC, id DESC LIMIT ?"
+    rows = await store._fetchall(sql, (limit,))
     return [{"id": r["id"], "title": r["title"], "body": r["body"],
              "tags": _json_list(r["tags"]), "task_id": r["task_id"],
-             "hits": int(r["hits"] or 0), "created_at": r["created_at"]} for r in rows]
+             "hits": int(r["hits"] or 0), "created_at": r["created_at"],
+             "status": r["status"], "retract_reason": r["retract_reason"]} for r in rows]
 
 
 def _json_list(raw: Any) -> list[str]:

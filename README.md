@@ -71,7 +71,8 @@ Goal  →  State  →  Gap  →  Intent  →  Evidence  →  Proof  →  Impact 
 - **Chat v2** — streaming SSE conversations with Markdown, tool cards, validated citations, stop/regenerate, session management and confirmation cards for side effects.
 - **Finding Sidecar** — a finding-scoped assistant with a strictly read-only mode, an explicitly confirmed action mode, and confirm-before-write proposals for hints, child findings, evidence and new tasks.
 - **OAST Relay** — a standalone public callback gateway with API-key authentication, token TTLs, persistent events and an outbound-only relationship to the private platform.
-- **Schema-driven settings** — one declared source for 82 settings; 23 common controls are shown by default, 59 advanced controls collapse behind one toggle. Changes are validated, hot-reloaded, audited and persisted to `.env`.
+- **Schema-driven settings** — one declared source for 97 settings; 23 common controls are shown by default, 74 advanced controls collapse behind one toggle. Changes are validated, hot-reloaded, audited and persisted to `.env`.
+- **2027 frontier runtime** — wake bus, opt-in pull-drain, unified tool guard/role policy, immutable evidence snapshots, hashed run artifacts, fixed-harness benchmark adapters (XBOW/AgenttackBench), Agent Security Pack, memory/skill provenance, and read-only multi-host campaign / long-horizon shadow projections. See `docs/365`.
 - **Hardening** — proof-first promotion, same-root-cause finding hygiene, evidence-event storage, long-horizon state and leases, dynamic task concurrency limits, time-bank scheduling and a scoped safety fence.
 
 ---

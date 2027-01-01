@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from qsight import __version__
 from qsight.api.auth import verify
-from qsight.api.routes import (agents, approvals, assets, browser, cases, chat, domain, exploration, files, final_aliases, findings_extra, intents, knowledge, leases, misc5,
+from qsight.api.routes import (agents, approvals, assets, browser, cases, chat, domain, exploration, files, final_aliases, findings_extra, frontier, intents, knowledge, leases, misc5,
                                tasks_extra, misc, misc2, misc3, misc4, intercept, tools_api, traffic, workspace_api,
     observability, oast, oast_admin, operator, proofs, metrics_api, safety, world,
                                settings as settings_route, system, tasks)
@@ -151,6 +151,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
               domain.router, exploration.router, tasks_extra.router, misc.router, intercept.router, traffic.router, misc2.router, misc3.router, misc4.router, findings_extra.router, tools_api.router):
         app.include_router(r)
     app.include_router(world.router)
+    app.include_router(frontier.router)
 
     # 安全围栏：状态查询 + 显式 scoped approval（仅操作员可授权）
     app.include_router(safety.router)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,10 @@ class Manager:
     def __init__(self, *, store: Any, settings: Settings, bus: EventBus) -> None:
         self.store = store
         self.settings = settings
+        # 让只接收 store 的治理模块（证据快照/记忆/长程 shadow 等）读到同一份
+        # 热更新 Settings，而不是回落到启动时的全局 env 缓存。
+        with contextlib.suppress(Exception):
+            store.settings = settings
         self.bus = bus
         self._runners: dict[str, TaskRunner] = {}
         self._tasks: dict[str, asyncio.Task] = {}
@@ -983,6 +988,32 @@ class Manager:
                 await self.store.audit("task.delete.archive_failed", {
                     "task_id": task_id, "path": res.get("path"),
                     "error": str(res.get("error") or "")[:600], "ok": False})
+        # Unified run artifact (manifest + evidence snapshots + report + trace)
+        # next to the compact delete snapshot.  Best-effort: artifact failure
+        # must never block task deletion; it is logged and audited instead.
+        artifact: dict[str, Any] = {"ok": False, "path": ""}
+        with contextlib.suppress(Exception):
+            from qsight.core import run_artifact as _ra
+
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(task_id or "")) or "unknown"
+            artifact = await _ra.export_run_artifact(
+                self.store, task_id, out_dir=target / f"{safe}.artifact",
+                settings=getattr(self, "settings", None), reason="delete")
+        if artifact.get("ok"):
+            log.info("任务 %s 删除前已导出 run artifact：%s（manifest=%s）",
+                     task_id, artifact.get("path"), artifact.get("manifest_digest"))
+            with contextlib.suppress(Exception):
+                await self.store.audit("task.delete.artifact", {
+                    "task_id": task_id, "path": artifact.get("path"),
+                    "manifest_digest": artifact.get("manifest_digest"),
+                    "ok": True})
+        else:
+            log.warning("任务 %s 删除前 run artifact 导出失败（继续删除）：%s",
+                        task_id, artifact.get("error") or "unknown")
+            with contextlib.suppress(Exception):
+                await self.store.audit("task.delete.artifact_failed", {
+                    "task_id": task_id, "path": artifact.get("path"),
+                    "error": str(artifact.get("error") or "")[:600], "ok": False})
         return res
 
     async def continue_task(self, task_id: str, message: str = "") -> dict:

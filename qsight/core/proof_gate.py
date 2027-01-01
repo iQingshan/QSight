@@ -18,6 +18,8 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
+from qsight.core import evidence_snapshot as _evidence_snapshot
+
 MIN_VERIFIED_PROOF_LEVEL = 3
 
 #: Impact states that assert an exploitable / proven impact.
@@ -1157,6 +1159,281 @@ def effective_impact_state(requested_state: Any, row: Any) -> str:
     return state
 
 
+# --------------------------------------------------------------------------- #
+# Completion hardening (all flags default OFF; legacy semantics unchanged)
+# --------------------------------------------------------------------------- #
+def _flag_enabled(store: Any, name: str, default: bool = False, *,
+                  settings: Any = None) -> bool:
+    return _evidence_snapshot.setting_enabled(store, name, default, settings=settings)
+
+
+def _row_int(row: Any, key: str, default: int = 0) -> int:
+    value = _row_get(row, key) if not isinstance(row, str) else default
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+async def _valid_proof_certs(store: Any, task_id: str) -> tuple[dict[int, Any], dict[str, Any]]:
+    """Return ``{finding_id: ProofObject}`` for offline-valid certificates in the chain.
+
+    The whole stored chain must verify (hash links + offline policy).  A tampered or
+    broken chain yields no valid certificates (fail-closed when the flag is on).
+    """
+    info: dict[str, Any] = {"length": 0, "ok": False, "head_digest": "",
+                            "chain_digest": "", "errors": []}
+    try:
+        from qsight.core import proof_object as _po
+
+        chain = list(await _po.get_proof_chain(store, task_id) or [])
+        info["length"] = len(chain)
+        if not chain:
+            info["ok"] = True
+            return {}, info
+        chain_ok = await _po.verify_stored_chain(store, task_id, require_verified=False)
+        info["ok"] = bool(chain_ok.ok)
+        info["head_digest"] = str(getattr(chain_ok, "head_digest", "") or "")
+        info["chain_digest"] = str(getattr(chain_ok, "chain_digest", "") or "")
+        info["errors"] = list(getattr(chain_ok, "errors", []) or [])[:10]
+        if not chain_ok.ok:
+            return {}, info
+        valid: dict[int, Any] = {}
+        for proof in chain:
+            off = _po.offline_verify(proof, require_verified=True)
+            if not (off.ok and off.verified):
+                continue
+            fid = int(getattr(proof, "finding_id", 0) or 0)
+            if fid > 0:
+                valid[fid] = proof       # chain is oldest -> newest; keep newest
+        return valid, info
+    except Exception as exc:                                     # noqa: BLE001
+        info["errors"] = [f"{type(exc).__name__}: {exc}"[:200]]
+        return {}, info
+
+
+class ProofCertGate:
+    """Per-task completion gate for ``require_proof_cert`` /
+    ``evidence_snapshot_required`` / ``strict_goal_evidence``.
+
+    With all flags off (default) every ``check()`` is exactly the legacy
+    ``verified_with_proof`` predicate, so existing callers/tests keep their
+    semantics.  With flags on, the same rows additionally need a valid stored
+    ProofObject, intact snapshots for every bound exchange (and quotes present in
+    those snapshots), and/or relevant goal evidence.
+    """
+
+    def __init__(self, store: Any, task_id: str, *, settings: Any = None) -> None:
+        self.store = store
+        self.task_id = str(task_id or "")
+        self.settings = settings
+        self.require_cert = _flag_enabled(store, "require_proof_cert", False, settings=settings)
+        self.require_snapshot = _flag_enabled(
+            store, "evidence_snapshot_required", False, settings=settings)
+        self.strict_goal = _flag_enabled(
+            store, "strict_goal_evidence", False, settings=settings)
+        self.active = self.require_cert or self.require_snapshot
+        self._certs: dict[int, Any] | None = None
+        self.chain: dict[str, Any] = {"length": 0, "ok": True, "head_digest": "",
+                                      "chain_digest": "", "errors": []}
+        self._snap_cache: dict[Any, dict[str, Any]] = {}
+
+    async def prepare(self) -> "ProofCertGate":
+        if self._certs is None:
+            if self.require_cert:
+                self._certs, self.chain = await _valid_proof_certs(self.store, self.task_id)
+            else:
+                self._certs = {}
+        return self
+
+    async def check(self, row: Any, *, settings: Any = None) -> tuple[bool, str]:
+        """Return ``(ok, why)`` for one finding row under the enabled flags."""
+        if not verified_with_proof(row):
+            return False, "verify_state/proof fields insufficient (need verified + proof_level>=3 + quotes)"
+        if settings is not None:
+            self.require_cert = _flag_enabled(
+                self.store, "require_proof_cert", self.require_cert, settings=settings)
+            self.require_snapshot = _flag_enabled(
+                self.store, "evidence_snapshot_required", self.require_snapshot,
+                settings=settings)
+        if not (self.require_cert or self.require_snapshot):
+            return True, ""
+        await self.prepare()
+        fid = _row_int(row, "id")
+        if self.require_cert:
+            cert = (self._certs or {}).get(fid)
+            if cert is None:
+                detail = ""
+                if self.chain.get("errors"):
+                    detail = "（proof chain errors: " + "; ".join(self.chain["errors"][:2]) + "）"
+                return False, (f"finding #{fid} has no offline-valid ProofObject certificate"
+                               f"{detail}")
+        if self.require_snapshot:
+            refs = _evidence_snapshot.coerce_exchange_ids(_row_get(row, "traffic_refs"))
+            quotes = _evidence_snapshot.quote_lines(_row_get(row, "evidence_quotes"))
+            key = (tuple(refs), tuple(quotes))
+            res = self._snap_cache.get(key)
+            if res is None:
+                res = await _evidence_snapshot.verify_refs(
+                    self.store, self.task_id, refs, require_snapshot=True,
+                    require_complete=True, quotes=quotes, require_quotes=True)
+                self._snap_cache[key] = res
+            if not res.get("ok"):
+                return False, "snapshot gate: " + "; ".join(res.get("errors") or ["failed"])
+        return True, ""
+
+    async def ok(self, row: Any, *, settings: Any = None) -> bool:
+        return bool((await self.check(row, settings=settings))[0])
+
+
+async def proof_cert_gate(store: Any, task_id: str, *, settings: Any = None) -> ProofCertGate:
+    """Build (and pre-load) a :class:`ProofCertGate` for a task."""
+    gate = ProofCertGate(store, task_id, settings=settings)
+    return await gate.prepare()
+
+
+async def verified_with_proof_checked(store: Any, task_id: str, row: Any, *,
+                                      settings: Any = None) -> tuple[bool, str]:
+    """Legacy predicate + flag-gated certificate/snapshot checks for one finding."""
+    gate = await proof_cert_gate(store, task_id, settings=settings)
+    return await gate.check(row, settings=settings)
+
+
+async def filter_proof_backed_findings(store: Any, task_id: str,
+                                       findings: Sequence[Any], *,
+                                       settings: Any = None) -> list[Any]:
+    """Drop findings that fail the flag-gated certificate/snapshot checks."""
+    gate = await proof_cert_gate(store, task_id, settings=settings)
+    if not gate.active:
+        return list(findings or [])
+    out: list[Any] = []
+    for row in findings or []:
+        if await gate.ok(row, settings=settings):
+            out.append(row)
+    return out
+
+
+# Generic goal/evidence words that carry no target-specific meaning.  Kept small:
+# domain words like 管理员/密码/登录/会话/注入/文件/用户/数据 are NOT filtered.
+_GENERIC_GOAL_TERMS = frozenset({
+    "目标", "任务", "漏洞", "验证", "测试", "确认", "证据", "结果", "发现", "成功",
+    "复现", "系统", "需要", "当前", "可以", "进行", "是否", "所有", "相关", "通过",
+    "完成", "检查", "分析", "利用", "证明", "影响", "取得", "获取", "获得", "存在",
+    "多个", "一个", "以及", "并且", "我们", "这个", "那个", "已经", "没有", "不能",
+    "范围", "级别", "流程", "步骤", "方式", "方法", "可能", "应该", "必须",
+    "finding", "findings", "verified", "proof", "vuln_chain", "goal", "evidence",
+    "observed", "the", "and", "for", "with", "from", "that", "this", "task", "test",
+    "check", "result", "true", "false", "none", "null",
+})
+
+
+def goal_evidence_terms(text: Any) -> set[str]:
+    """Extract target-specific terms from a goal (URLs/paths/ASCII words/CJK bigrams)."""
+    raw = str(text or "").lower()
+    terms: set[str] = set()
+    for url in re.findall(r"https?://[^\s'\"<>，。；）)\]]+", raw):
+        terms.add(url.rstrip(".,;:，。；）)]"))
+    for tok in re.findall(r"[a-z0-9_][a-z0-9_./:-]{2,}", raw):
+        tok = tok.strip(".:/-")
+        if len(tok) >= 3 and tok not in _GENERIC_GOAL_TERMS:
+            terms.add(tok)
+            for part in re.split(r"[/:._-]+", tok):
+                if len(part) >= 3 and part not in _GENERIC_GOAL_TERMS:
+                    terms.add(part)
+    for seq in re.findall(r"[\u4e00-\u9fff]{2,}", raw):
+        for i in range(len(seq) - 1):
+            gram = seq[i:i + 2]
+            if gram not in _GENERIC_GOAL_TERMS:
+                terms.add(gram)
+    return terms
+
+
+def goal_evidence_relevant(goal_text: Any, evidence_text: Any) -> bool:
+    """True when the evidence shares at least one target-specific term with the goal."""
+    ev = str(evidence_text or "").lower()
+    if not ev.strip():
+        return False
+    terms = goal_evidence_terms(goal_text)
+    return bool(terms) and any(term in ev for term in terms)
+
+
+async def _augment_goal_evidence(store: Any, task_id: str, evidence: Any) -> str:
+    """Append titles/claims of explicitly referenced proofs/findings for relevance checks."""
+    ev = str(evidence or "")
+    extra: list[str] = []
+    try:
+        from qsight.core import proof_object as _po
+
+        ids = list(dict.fromkeys(re.findall(r"\bpo_[A-Za-z0-9]+\b", ev)))[:8]
+        for pid in ids:
+            proof = await _po.get_proof(store, task_id, pid)
+            if proof is not None:
+                extra.append(str(getattr(proof, "claim", "") or ""))
+                extra.append(str(getattr(proof, "scope_asset", "") or ""))
+    except Exception:                                            # noqa: BLE001
+        pass
+    try:
+        fids = list(dict.fromkeys(
+            int(x) for x in re.findall(r"(?:finding|发现)\s*#?\s*(\d+)", ev, re.I)))[:8]
+        if fids:
+            marks = ",".join("?" for _ in fids)
+            rows = await store._fetchall(
+                f"SELECT id,title,evidence FROM findings WHERE task_id=? AND id IN ({marks})",
+                (task_id, *fids))
+            for r in rows or []:
+                d = dict(r)
+                extra.append(str(d.get("title") or ""))
+    except Exception:                                            # noqa: BLE001
+        pass
+    return (ev + " " + " ".join(x for x in extra if x)).strip()
+
+
+async def goal_evidence_ok(store: Any, task_id: str, goal_text: Any,
+                           evidence_text: Any) -> bool:
+    """Strict goal/evidence relevance check with proof/finding reference enrichment."""
+    ev = await _augment_goal_evidence(store, task_id, evidence_text)
+    return goal_evidence_relevant(goal_text, ev)
+
+
+async def strict_goal_evidence_gate(store: Any, task_id: str, *,
+                                    settings: Any = None) -> tuple[bool, str]:
+    """Check every proven exploration goal's evidence is relevant to its text.
+
+    Enabled only by ``strict_goal_evidence`` (default off).  A proven goal with
+    empty evidence or no target-specific overlap is rejected with the goal ids;
+    the helper never mutates the goals.  Integration points: ``engagement``
+    completion/assessment gates.  ``task.auto_prove_goals``/``finalize`` can call
+    this helper as well (not modified in this change due to write scope).
+    """
+    if not _flag_enabled(store, "strict_goal_evidence", False, settings=settings):
+        return True, ""
+    try:
+        rows = await store._fetchall(
+            "SELECT id,summary,detail,state FROM exploration_nodes"
+            " WHERE task_id=? AND kind='goal'", (task_id,))
+    except Exception as exc:                                     # noqa: BLE001
+        return False, f"strict goal evidence gate: cannot read goals ({type(exc).__name__})"
+    bad: list[int] = []
+    checked = 0
+    for r in rows or []:
+        d = dict(r)
+        if str(d.get("state") or "") != "proven":
+            continue
+        checked += 1
+        goal_text = str(d.get("summary") or "")
+        evidence_text = str(d.get("detail") or "")
+        if not evidence_text.strip():
+            bad.append(int(d.get("id") or 0))
+            continue
+        if not await goal_evidence_ok(store, task_id, goal_text, evidence_text):
+            bad.append(int(d.get("id") or 0))
+    if bad:
+        return False, ("严格目标证据门禁：已证明目标 "
+                       + "、".join(f"#{x}" for x in bad[:8])
+                       + " 的证明证据为空或与目标文本不相关（strict_goal_evidence）")
+    return True, ""
+
+
 __all__ = [
     "MIN_VERIFIED_PROOF_LEVEL",
     "VERIFIED_IMPACT_STATES",
@@ -1174,6 +1451,14 @@ __all__ = [
     "credential_login_only",
     "transient_auth_failure",
     "effective_impact_state",
+    "ProofCertGate",
+    "proof_cert_gate",
+    "verified_with_proof_checked",
+    "filter_proof_backed_findings",
+    "goal_evidence_terms",
+    "goal_evidence_relevant",
+    "goal_evidence_ok",
+    "strict_goal_evidence_gate",
     "record_verification_evidence",
     "promote_finding_from_verification",
     "negative_review_time",

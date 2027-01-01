@@ -134,3 +134,101 @@
 - **决定**：公众号只作为问题入口和观点来源；关键事实回查 Decepticon/ARTEX 仓库 README、GitHub API 与 XBOW 官方 README；无法核实的内容标记为推断或“待核实”，不写成既成事实。
 - **替代方案**：完全相信文章（例如把 22.5K star 当实时值、把 102/104 直接横比）；只读一手仓库而不看文章的综合视角；只看文章截图/摘要不做核对。
 - **理由**：两篇文章提供了有价值的架构视角，但存在旧快照、简化架构、未区分 benchmark 条件等问题；一手核对后结论才经得起复用和对外表达。
+
+## 2027-01-01：全面结合性落地（docs/365）
+
+### D22. 每项新能力独立开关、默认安全，不做“一键全开”的全局模式
+
+- **决定**：17 个前沿能力各有独立开关或模式；默认 wake bus、shared todo、evidence snapshot、auto artifact 开；pull-drain、context compact、strict evidence/proof 关；tool guard 用 shadow、role boundary 用 advisory、skill provenance 用 advisory。
+- **替代方案**：所有新能力一次性默认开启；全部默认关闭等人工验证；只设一个全局 `frontier_enabled` 开关。
+- **理由**：现有 432 项测试与真实任务不能承担“全开”的回归风险；独立开关才能逐项灰度、回滚与归因。证据快照默认开是因为新 exchange 事后无法补全；严格门禁默认关是因为历史/截断证据会误伤。
+
+### D23. Pull-drain 只做 work 内续领，不重写 LangGraph 调度器或换外部队列
+
+- **决定**：保留现有 `plan/work/collect/refill` 图，只把“执行一个意图”抽成 `_run_one`，让先完成的 work 分支在开关下继续从黑板 claim 最多 `pull_drain_max` 条；`fanout` 仍按本轮计划扇出。
+- **替代方案**：重写为外部队列/常驻 worker 池；直接换 Redis/NATS 调度；继续增加 `worker_count`；保持原样不加原型。
+- **理由**：增量、可测试、可回滚；不承诺消除 `work→collect` 屏障，只提高本轮槽位利用率。push 式改法会碰 checkpoint、审批与任务终态，风险远大于收益。
+
+### D24. 写回唤醒是进程内提示层，DB 仍是唯一事实源
+
+- **决定**：wake bus 只维护 event-loop 内 generation/Event，`notify` 非阻塞、有界，不持久化；跨进程/重启仍以 DB 轮询和图循环为准。
+- **替代方案**：引入 Redis/消息队列做跨进程事件；只做 DB 轮询；不做 bus。
+- **理由**：QSight 当前是单进程 SQLite 部署，引入新基础设施不划算；唤醒丢失不应丢任务，因此 DB 必须保持权威。WAL/多进程场景后续再评估外部队列。
+
+### D25. 共享 todo 是只读投影，不建立第二套计划源
+
+- **决定**：`shared_todo` 只读合并 goal_engine 的持久 todo 与 attack_chain 的 `next_actions/missing`，限长去重后注入 planner；写入仍只有既有 planner/goal 工具。
+- **替代方案**：新建 todo 表并让 worker 写；把 longhorizon_state 当 todo 存储；让 LLM 自由更新共享 todo；完全重写 plan 提示。
+- **理由**：避免双计划源、写冲突与 controller 契约冲突；先让 planner 看见已有 todo/攻击链，再决定是否升级为可写共享状态。
+
+### D26. 工具治理采用统一 guard + 角色策略，先 shadow/advisory，不直接阻断
+
+- **决定**：新增独立 `tool_guard` 与 `role_policy`；主路径仍保留原 safety_fence/oracle/source/hints 顺序，新 guard 只补来源分类、角色策略和台账；子代理/fetch_output/MCP/sidecar probe 收编；默认 shadow/advisory，enforce 才阻断。
+- **替代方案**：只靠 prompt 约束；只保护 bash；重写所有工具；直接全量 enforce；暂不处理旁路。
+- **理由**：审计发现 subagent/fetch_output/MCP/sidecar 等真实旁路，先用统一入口收口；enforce 可能拦掉现有 verifier/source_auditor 工作流，需先看 shadow 记录再开。chat/旧 manager 等未收编路径保留为明确安全债。
+
+### D27. 上下文压缩只裁动态段、保留安全/契约/证据句柄；默认 off 做 A/B
+
+- **决定**：compact 模式优先裁低价值动态段，pinned 保留安全围栏、OPSEC、不可信规则、当前意图、操作约束、证据句柄、凭据与角色段；schema 压缩先提供度量与工具，不直接改 `bind_tools`。
+- **替代方案**：直接截断全部历史；改短静态模板；默认 on；直接减少工具/删除 schema 描述。
+- **理由**：真实样本压缩 21.7k→14.9k（-31.5%），但降 prompt 可能影响工具采用和收口；先默认 off，灰度 A/B。静态模板与安全契约不能为省 token 被削。
+
+### D28. 证据快照是内容寻址不可变副本；ProofObject 仍是证书；严格门禁默认关
+
+- **决定**：在 exchange 写入截断前保存完整请求/响应，内容寻址去重；UPDATE/DELETE 触发器防篡改；`ProofObject` 证书链不升 schema；`evidence_snapshot_required`、`require_proof_cert`、`strict_goal_evidence` 都是独立开关，默认关。
+- **替代方案**：继续让 finding 只引可变 exchange id；只存哈希而弃正文；把快照并进 ProofObject schema；默认开启严格门禁。
+- **理由**：raw exchange 会被删/截断，快照是证据可复现底座；证书负责“是否 proof-backed”，快照负责“原文是否还在”；两层解耦便于兼容。严格门禁需先回填并灰度，避免误伤历史任务。
+
+### D29. 人工验收是 append-only artifact，不自动改变自动终态
+
+- **决定**：新增 `report_acceptance`，记录 reviewer/decision/notes/report_digest/evidence_digest；写 activity 与 decision receipt；报告更新后旧记录标 stale，不重写历史；自动终态不变。
+- **替代方案**：把人工验收作为完成门禁；自动接受；只把验收写进报告正文；允许覆盖旧验收。
+- **理由**：自动真实性（proof/门禁）与人的签署是两件事；append-only 保留审计轨迹，stale 标记防止旧验收覆盖新报告；不阻塞无人值守运行。
+
+### D30. Run artifact 自动版默认脱敏，全量证据必须显式请求
+
+- **决定**：`run_artifact_auto=True` 只在终态自动导出 `public=True、include_evidence=False` 的脱敏 manifest/scorecard/report/finding/proof；`public=False` 完整证据只能通过 API/CLI 显式请求；删除归档复用同一模块。
+- **替代方案**：自动导出全量 raw；不自动导出；只导出 scorecard；把 raw 直接放进公开 artifact。
+- **理由**：每次运行都应可复核，但 raw headers/body 可能含凭据/PII；默认脱敏、显式完整，兼顾可复现与安全。public 脱敏仍是正则+字段策略，发布前人工复核。
+
+### D31. Benchmark adapter 离线/local-first，不自动下载/运行 Docker，也不伪造分数
+
+- **决定**：新增 registry/spec + XBOW/Agenttack 适配器与 benchmark artifact；默认不联网、不启动容器、不下载上游数据；真实跑分需要外部靶场和调用方提供的 `run_command`；fixture 明确标记 synthetic。
+- **替代方案**：把题集打进仓库自动跑；自动联网拉取；沿用 TSecBench 单基准；先用合成数字展示。
+- **理由**：题集许可、镜像构建、网络与靶场隔离都需要单独授权；没有真实运行就报分违反 evidence-first。离线适配器先把可复现契约和评分口径固定下来。
+
+### D32. XBOW 计分 fail-closed；Agenttack 的 route 计分明确标为 adapter 自定义
+
+- **决定**：XBOW flag 只有精确匹配 expected flags 或显式 `trust_declared=True` 才 solved，否则 `unverifiable`；`derive_expected_flag` 显式 opt-in。Agenttack route score 同时保留报告值和里程碑计算值，默认权重为中性示例，不声称是官方公式；与 eval_regression 的桥接标为 proxy。
+- **替代方案**：accept 自报 flag；把 `derive_expected_flag` 默认打开；直接把 Agenttack 自定义权重写成官方分；不做 fail-closed。
+- **理由**：在官方 harness 尚未核实/接入前，宁可记 `unverifiable`，也不制造可比分数；等官方公式明确后再替换，artifact 结构不变。
+
+### D33. Agent Security 用 OWASP ASI 2026 官方类目，显式列出未测项与近似映射
+
+- **决定**：Agent Security Pack 以官方 ASI01–ASI10 为主目录，34 项检查；未测项不计分；LLM Top 10 仅作近似交叉映射；静态分数不是 proof/合规认证；动态桥只生计划，不发请求。
+- **替代方案**：把旧 LLM Top 10 当主目录；宣称覆盖全部攻击面；把静态分数直接写 finding/verified；另起一套动态执行引擎。
+- **理由**：Agentic 与 LLM 类目不同；静态规则会漏语义改写/多模态；复用 ai_web/agent-target 已有能力并标注限制，比“看起来全覆盖”更可信。
+
+### D34. Recipe registry 是引用层，不复制现有 playbook/oracle/verifier
+
+- **决定**：统一登记 11 个 recipe，元数据引用现有 web_capability_pack、specialist_adapters、verifiers、oracles；显式列缺口（XSS 无专用 verifier、modern-web partial、AI Agent 无专用动态 verifier）。
+- **替代方案**：在 registry 里重写 stage/actions；替换 web_capability_pack；先补齐所有 verifier 再建 registry。
+- **理由**：避免两套打法漂移和重复维护；先把能力地图/覆盖/缺口做成可查询事实，后续补 verifier 不动 registry 结构。
+
+### D35. Skill provenance 用 sidecar 树哈希 + 可选 HMAC、advisory 先行；记忆闸门用证据而非数量
+
+- **决定**：`.qsight-skill.json` 记录规范文件树 SHA-256；advisory 不阻断存量技能，enforce 可拒绝/隔离；记忆回灌只在 `rag_verified_only` 打开时要求 verified/proof-backed/impact-proven，并支持标记撤回；离线优化只消费 verified+proof+replayable，候选只给建议、不自动上线。
+- **替代方案**：先上 PKI/签名强制；直接 enforce；不改 skills；只看 facts/findings 数量回灌；直接做在线 GEPA/DSPy 自动改 prompt。
+- **理由**：36 个存量技能没有 sidecar，直接 enforce 会破坏现有能力；HMAC 是可选增强；记忆写入的“有多少条”不等于“证据成立”；离线优化需要稳定评测和人工/门禁，不应自动部署。
+
+### D36. 多主机用只读 campaign 投影，长程用 shadow；不把 longhorizon_state 变成第二调度主链
+
+- **决定**：`multi_host_campaign` 只读聚合显式 link/shard 标记/手工 `task_ids`，不扩大 scope、不写库、凭据只给脱敏引用；route score 只接受调用方输入，不从观测自动给 credit。`longhorizon_shadow` 只观察/对照，运行中拒绝 advance，默认不写 QSight 终态。
+- **替代方案**：直接把 longhorizon_state 当调度器/计划源；按 business key 自动拉入任务；自动把 stopped 映射成 done；根据资产观测自动给里程碑 credit。
+- **理由**：QSight 已有 target_shards/lateral/共享资产图；先补可审计的 campaign 视图和 shadow 验证，避免双调度源/双终态；跨 shard 归属与 scope 必须保守。
+
+### D37. Frontier API/MCP/SDK 以只读为主，文件与网络入口收紧；新设置纳入统一 schema
+
+- **决定**：API 新增路由均为只读或显式操作员动作；agent-security 的 `path` 只允许 data/workspace/skills 根；API 的 MCP 审计只接内联 tools；MCP 新工具只读（仍只有 create_assessment 一个写工具且不启动），输出做字段白名单/脱敏；SDK 是薄 REST 客户端，不绕过 scope/approval；15 个新设置全部进 `config_schema`（共 97 项）而非只靠环境变量。
+- **替代方案**：允许 API 任意路径做 Agent 审计；API 接受任意远端 URL 做 MCP 审计；MCP 暴露启动/停止/导出写工具；SDK 直接操作 Store；新开关只读 env。
+- **理由**：本地 API 不应变成任意文件读取或 SSRF 入口；MCP 的边界应是 read-mostly；设置页可发现、可校验、可审计，hot reload 才能灰度。真实操作仍由操作员在 QSight 或显式扩展 API 发起。

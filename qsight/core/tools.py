@@ -45,6 +45,7 @@ from qsight.core import safety_fence as _safety_fence
 from qsight.core import sessions as _sessions
 from qsight.core import surface as _surface_mod
 from qsight.core import tls_native as _tls_native
+from qsight.core import tool_guard as _tool_guard
 from qsight.core.egress_policy import EgressDenied, denial_text, task_egress_decision
 from qsight.core.scan import scan_param
 from qsight.core.terminal import ScopeViolation
@@ -247,13 +248,19 @@ _unobserved_fact_hits = _observed_gate.unobserved_fact_hits
 def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worker") -> list[BaseTool]:
     """给每个工具套一层"计量 + 通道健康度"：统一在这里包，对 50+ 个工具零侵入。"""
     out: list[BaseTool] = []
+    # task-25: the real executing role (specialist/subagent) lives in
+    # ctx.extra["role"]; the ``role`` arg is only the builder default.
+    try:
+        _actual_role = _tool_guard.actual_role(ctx, default=role or "worker")
+    except Exception:  # pragma: no cover - defensive
+        _actual_role = role or "worker"
     for tool in tools:
         orig = getattr(tool, "coroutine", None)
         if orig is None:
             out.append(tool)
             continue
 
-        async def _run(_orig=orig, _name=tool.name, **kw: Any) -> Any:
+        async def _run(_orig=orig, _name=tool.name, _tool_obj=tool, **kw: Any) -> Any:
             from qsight.core import hints as _hint
 
             started = time.monotonic()
@@ -270,11 +277,31 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
                         return ("[目标已达成] 本题的 flag 已交付并记分，任务正在停止 —— "
                                 "不要再做任何探索动作。需要的话只用 "
                                 "`report_finding` 把利用链写清楚。")
+            # task-25：统一 guard（角色边界 + 旁路台账）。默认 shadow 只记录；
+            # role_boundary_mode / tool_guard_mode 的 enforce 才会在这里阻断。
+            # 注意：既有 safety_fence/oracle/hints/source 闸门仍保持原顺序与强度，
+            # 本层不替代它们（apply_existing=False）。
+            _guard = None
+            try:
+                _guard = await _tool_guard.admit(
+                    ctx, _name, kw, role=_actual_role, tool_obj=_tool_obj,
+                    apply_existing=False)
+            except Exception:  # noqa: BLE001 - guard must never crash a tool call
+                _guard = None
+            if _guard is not None and not _guard.allowed:
+                with contextlib.suppress(Exception):
+                    if not _guard.recorded:
+                        await ctx.store.record_tool_run(
+                            ctx.task_id, ctx.intent_id, _name, False, 0,
+                            "guard_block", str(_guard.blocked_by or "role_policy")[:200],
+                            target=_guard.source)
+                return _guard.message or (
+                    "[已拦·角色边界] 该工具调用被运行时角色策略拦截。")
             # 安全围栏（破坏性高影响动作，docs/safety fence）：先于 oracle/hints/source
             # 等闸门执行，确保被拦动作不会触达任何可能写状态的前置步骤。
             # 破坏性/批量动作默认拒绝（需显式 scoped approval），重复与写入风暴直接中断。
             try:
-                _sf = await _safety_fence.preflight(ctx, _name, kw, role=role)
+                _sf = await _safety_fence.preflight(ctx, _name, kw, role=_actual_role)
             except Exception as _sf_exc:                     # noqa: BLE001 - 兜底必须 fail-closed
                 _sf = _safety_fence.fail_closed(ctx, _name, kw, _sf_exc)
             if not _sf.allowed:
@@ -468,6 +495,12 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
                     ms=int((time.monotonic() - started) * 1000),
                     out_lines=_final.count("\n") + 1,
                     spill=1 if ("已落盘" in _final or "全文 " in _final) else 0)
+            with contextlib.suppress(Exception):
+                await _tool_guard.note_result(
+                    ctx, _guard,
+                    ms=int((time.monotonic() - started) * 1000),
+                    ok=not (isinstance(result, str)
+                            and result.lstrip().startswith("ERROR")))
             return result
 
         out.append(StructuredTool.from_function(coroutine=_run, name=tool.name,
@@ -3742,6 +3775,12 @@ def _mcp_tools(ctx: ToolContext) -> list[BaseTool]:
             out.append(_tool(tool_name, desc, None, _proxy, read_only=False))
             with contextlib.suppress(Exception):
                 out[-1].args_schema = schema if isinstance(schema, dict) else None
+            with contextlib.suppress(Exception):
+                out[-1].metadata = {
+                    **(out[-1].metadata or {}),
+                    "source": "mcp", "mcp": True, "remote": True,
+                    "read_only": False,
+                }
     return out
 
 

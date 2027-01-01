@@ -2,17 +2,24 @@
 
 v0.4 的向量是**确定性哈希嵌入**（无外部模型、离线可用），只用于“相似经验”粗排；
 接入真实 embedding 时替换 ``embed()`` 即可，存储与检索接口不变（预留 sqlite-vec）。
+
+治理（docs/365）：写入/召回可选择经过 ``core.memory_governance`` 的
+``rag_verified_only`` 闸门（默认关闭，行为不变）；证据与撤回状态记录在独立治理表，
+不改变 ``knowledge`` 既有表结构。
 """
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import logging
 import math
 import struct
 from typing import Any
 
 DIM = 256
+
+logger = logging.getLogger(__name__)
 
 
 def embed(text: str) -> bytes:
@@ -58,8 +65,13 @@ def cosine(a: bytes, b: bytes) -> float:
     return sum(x * y for x, y in zip(va, vb))
 
 
-async def search(store: Any, query: str, k: int = 5, *, use_vector: bool = True) -> list[dict]:
-    """召回经验：优先 pgvector 语义检索，不可用时回退 FTS5 + 哈希向量。"""
+async def search(store: Any, query: str, k: int = 5, *, use_vector: bool = True,
+                 verified_only: bool | None = None) -> list[dict]:
+    """召回经验：优先 pgvector 语义检索，不可用时回退 FTS5 + 哈希向量。
+
+    ``verified_only`` 默认读取 ``rag_verified_only`` 配置；开启时只召回当前仍
+    有 verified / proof-backed / impact-proven 证据支撑的 active 记忆。
+    """
     # 1) 语义后端（可选）：按向量召回候选 id，再回 SQLite 取全文
     settings = getattr(store, "settings", None)
     if settings is not None:
@@ -82,12 +94,21 @@ async def search(store: Any, query: str, k: int = 5, *, use_vector: bool = True)
                     out.append(d)
                 out.sort(key=lambda r: -r["sim"])
                 if out:
+                    from qsight.core import memory_governance as _mg
+
+                    out = await _mg.filter_knowledge_rows(
+                        store, out, verified_only=verified_only)
+                if out:
                     return out[:k]
 
     # 2) 本地后端：全库向量 + 词面重叠。
     #    为什么不再以 FTS 为主：FTS5 对中文整句几乎必然空结果（没有空格分词），
     #    实测所有中文查询都召回 0 条 —— 知识库"看起来有 128 条，实际一条都取不到"。
     rows = await store.knowledge_vectors()
+    if rows:
+        from qsight.core import memory_governance as _mg
+
+        rows = await _mg.filter_knowledge_rows(store, rows, verified_only=verified_only)
     if not rows:
         return []
     qv = embed(query) if use_vector else b""
@@ -142,13 +163,44 @@ async def search(store: Any, query: str, k: int = 5, *, use_vector: bool = True)
 
 
 async def ingest(store: Any, *, title: str, body: str, kind: str = "experience",
-                 tags: list[str] | None = None, task_id: str = "") -> int:
-    return await store.add_knowledge(title=title, body=body, kind=kind, tags=tags or [],
-                                     task_id=task_id, embedding=embed(f"{title}\n{body}"))
+                 tags: list[str] | None = None, task_id: str = "",
+                 verified_only: bool | None = None, source: str = "") -> int:
+    """写入一条经验/打法；返回 knowledge id（被 verified-only 闸门拦下时返回 0）。
+
+    ``rag_verified_only`` 关闭（默认）时与原实现完全一致；开启时只有来源任务带
+    verified / proof-backed / impact-proven 证据的写入会被接受。
+    """
+    from qsight.core import memory_governance as _mg
+
+    try:
+        decision = await _mg.authorize_write(
+            store, task_id=task_id, kind=kind, source=source or "rag.ingest",
+            verified_only=verified_only)
+    except Exception as exc:  # never break legacy writes when the gate is off
+        fail_closed = False
+        with contextlib.suppress(Exception):
+            fail_closed = _mg.resolve_verified_only(explicit=verified_only, store=store)
+        if fail_closed:
+            logger.warning("rag.ingest blocked: governance unavailable (%s)", exc)
+            return 0
+        decision = {"allowed": True, "gated": False, "verified_only": False,
+                    "task_id": task_id, "kind": kind, "source": source or "rag.ingest",
+                    "evidence": None, "evidence_state": "unverified",
+                    "evidence_refs": [], "reason": "governance_unavailable"}
+    if not decision.get("allowed"):
+        return 0
+    kid = await store.add_knowledge(title=title, body=body, kind=kind, tags=tags or [],
+                                    task_id=task_id, embedding=embed(f"{title}\n{body}"))
+    with contextlib.suppress(Exception):
+        await _mg.record_knowledge_provenance(
+            store, int(kid or 0), task_id=task_id, kind=kind, title=title,
+            decision=decision, source=source or "rag.ingest")
+    return kid
 
 
 async def ingest_task_summary(store: Any, task_id: str, *, status: str, facts: int,
-                              findings: int, tools: list[str], suggestions: list[str]) -> int:
+                              findings: int, tools: list[str], suggestions: list[str],
+                              verified_only: bool | None = None) -> int:
     """任务结束自动沉淀一条经验（供后续任务召回）。"""
     task = await store.get_task(task_id)
     title = f"[{status}] {task['goal'][:60]}"
@@ -160,7 +212,8 @@ async def ingest_task_summary(store: Any, task_id: str, *, status: str, facts: i
         f"复盘建议：{', '.join(suggestions) or '—'}",
     ])
     return await ingest(store, title=title, body=body, kind="task_summary",
-                        tags=[status, *tools[:4]], task_id=task_id)
+                        tags=[status, *tools[:4]], task_id=task_id,
+                        verified_only=verified_only, source="rag.ingest_task_summary")
 
 
 def should_ingest(*, facts: int, findings: int, status: str) -> tuple[bool, str]:

@@ -76,6 +76,7 @@ GROUPS: tuple[SettingGroup, ...] = (
     SettingGroup("context", "规划上下文与 Worker 行为", "runtime", "规划上下文分段预算、历史裁剪阈值、工具路由和 worker 提前收尾行为。", 40),
     SettingGroup("limits", "工具、限流与代理", "runtime", "单次工具超时、输出上限、每主机速率窗口与 MITM 代理留痕。", 50),
     SettingGroup("chat_sidecar", "对话、RAG 与 Sidecar", "runtime", "对话轮次、RAG 召回以及 Finding Sidecar 的轮次、行动与写回开关。", 60),
+    SettingGroup("frontier", "2027 前沿运行面", "runtime", "写回唤醒、pull-drain、统一 guard、角色边界、上下文压缩、证据快照、人工验收与记忆治理；高风险项默认 shadow/off，可灰度。", 65),
     SettingGroup("security", "访问边界与审批", "security", "私网访问、bash 审批、受控执行与操作员接管等安全边界；改动前请确认风险。", 70),
     SettingGroup("sandbox", "沙箱运行时", "security", "沙箱后端、镜像、网络、CPU/内存/PID 限额；在任务 Runner 创建时构建。", 75),
     SettingGroup("oast", "OAST 带外回连", "oast", "回调基地址、provider（local/relay/interactsh）、relay API 与密钥；密钥只写不读。", 80),
@@ -612,10 +613,84 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         effect="restart", min=0, max=604_800, step=60, unit="秒", advanced=True,
         effect_note="Manager 初始化启动 GC 循环时读取一次；修改后需重启进程。",
     ),
+    # ---- 2027 前沿运行面 ----
+    _spec(
+        "wake_bus_enabled", group="frontier", label="写回唤醒总线", type="bool",
+        description="publish/完成写入后通过进程内有界总线唤醒等待者；DB 仍是唯一事实源，不改变调度屏障。",
+        effect="hot",
+    ),
+    _spec(
+        "shared_todo_enabled", group="frontier", label="共享 todo / 攻击链提示", type="bool",
+        description="planner 只读合并持久 todo 与 attack_chain 下一步；不新增写者。",
+        effect="hot",
+    ),
+    _spec(
+        "pull_drain_enabled", group="frontier", label="Pull-drain 灰度", type="bool",
+        description="worker 完成当前意图后继续从黑板领取少量意图；默认关，不消除 work→collect 结构屏障。",
+        effect="hot",
+    ),
+    _spec(
+        "pull_drain_max", group="frontier", label="Pull-drain 每 worker 追加条数", type="int",
+        description="单个 work 分支完成当前意图后最多再领取的意图数。", effect="hot",
+        min=0, max=12, step=1, unit="条",
+    ),
+    _spec(
+        "tool_guard_mode", group="frontier", label="统一工具 guard", type="enum",
+        description="off=关闭；shadow=记录/审计但不改行为；enforce=按 guard 策略阻断。", effect="hot",
+        options=_opts(("off", "off（关闭）"), ("shadow", "shadow（只记录）"), ("enforce", "enforce（阻断）")),
+    ),
+    _spec(
+        "role_boundary_mode", group="frontier", label="角色边界硬校验", type="enum",
+        description="off=不校验；advisory=记录越界并提示；enforce=按角色工具/写入策略阻断。", effect="hot",
+        options=_opts(("off", "off（关闭）"), ("advisory", "advisory（记录提示）"), ("enforce", "enforce（阻断）")),
+    ),
+    _spec(
+        "worker_context_profile", group="frontier", label="Worker 上下文压缩", type="enum",
+        description="off=保持旧行为；compact=按预算裁剪动态段并保留安全/契约/当前意图。", effect="new_task",
+        options=_opts(("off", "off（旧行为）"), ("compact", "compact（压缩）")),
+        effect_note="worker 子图构建时读取。",
+    ),
+    _spec(
+        "worker_context_max_chars", group="frontier", label="Worker 动态上下文字符预算", type="int",
+        description="compact 模式下 worker 动态上下文的目标上限（不裁静态安全/契约段）。", effect="new_task",
+        min=4_000, max=100_000, step=500, unit="字符",
+    ),
+    _spec(
+        "evidence_snapshot_enabled", group="frontier", label="不可变证据快照", type="bool",
+        description="新 exchange 写入时保存完整请求/响应与哈希的内容寻址快照。", effect="hot",
+    ),
+    _spec(
+        "evidence_snapshot_required", group="frontier", label="验证必须匹配快照", type="bool",
+        description="开启后 verify/finding 校验要求对应证据快照存在且哈希匹配；默认关。", effect="hot",
+        confirm=True,
+    ),
+    _spec(
+        "require_proof_cert", group="frontier", label="完成/能力必须带 Proof 证书", type="bool",
+        description="开启后 proof-backed 收口要求可离线验证的 ProofObject；默认保持旧语义。", effect="hot",
+        confirm=True,
+    ),
+    _spec(
+        "strict_goal_evidence", group="frontier", label="目标证据强相关", type="bool",
+        description="开启后 goal_met 证据需与目标文本相关，不能只凭任意 verified finding。", effect="hot",
+        confirm=True,
+    ),
+    _spec(
+        "run_artifact_auto", group="frontier", label="自动导出 Run Artifact", type="bool",
+        description="任务结束后自动写可复现 manifest（默认关；手动导出始终可用）。", effect="hot",
+    ),
+    _spec(
+        "skill_provenance_mode", group="frontier", label="Skill 来源校验", type="enum",
+        description="off=关闭；advisory=校验并记录但不阻断；enforce=缺失/篡改时拒绝加载。", effect="hot",
+        options=_opts(("off", "off（关闭）"), ("advisory", "advisory（记录）"), ("enforce", "enforce（阻断）")),
+    ),
+    _spec(
+        "rag_verified_only", group="frontier", label="记忆只回灌已验证经验", type="bool",
+        description="开启后 RAG/经验回灌只接受带 verified/proof 证据的任务；默认关。", effect="hot",
+    ),
 )
 
 #: 设置页默认只展示这些“关键项”；其余统一归入高级配置，可由“显示全部配置”展开。
-#: 后端校验/API 仍支持全部 82 项，不删减能力，只收敛默认界面。
+#: 后端校验/API 仍支持全部 97 项，不删减能力，只收敛默认界面。
 _BASIC_KEYS = frozenset({
     # 预算（用户最常调整）
     "task_token_budget", "task_max_llm_calls", "task_budget_hard", "task_timeout_s",

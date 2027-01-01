@@ -9,6 +9,11 @@
 
 技能不是"提示词片段"，是**可复用方法论**：模型按需加载，加载即计一次使用，
 这样"哪套打法真被用上"是可度量的。
+
+Provenance（docs/365）：技能目录可带 ``.qsight-skill.json`` sidecar。运行时模式
+``off / advisory / enforce`` 由 ``core.skill_provenance`` 解析：advisory 只标注和
+记录，enforce 在 ``read_skill`` 时拒绝缺失/被篡改的技能；默认 advisory 保证没有
+sidecar 的存量技能照常加载。``install_archive`` 安装完成后会自动 seal。
 """
 
 from __future__ import annotations
@@ -71,7 +76,48 @@ def safe_file(data_dir: Path, name: str, rel: str) -> Path:
     return target
 
 
-def list_skills(data_dir: Path) -> list[dict]:
+def _list_provenance(skill_dir: Path, mode_override: Any = None) -> dict | None:
+    """Best-effort provenance annotation for ``list_skills`` (never raises)."""
+    try:
+        from qsight.core import skill_provenance as _sp
+
+        mode = _sp.resolve_mode(mode=mode_override)
+        if mode == "off":
+            return None
+        return _sp._public_result(_sp.verify_skill_dir(skill_dir, name=skill_dir.name, mode=mode))
+    except Exception as exc:
+        return {"ok": False, "status": "error", "name": skill_dir.name,
+                "message": f"{type(exc).__name__}: {exc}"}
+
+
+def _read_provenance(data_dir: Path, name: str, base: Path, mode_override: Any = None) -> str:
+    """Verify before reading.  advisory records only; enforce raises ValueError."""
+    try:
+        from qsight.core import skill_provenance as _sp
+
+        mode = _sp.resolve_mode(mode=mode_override)
+    except ValueError:
+        raise
+    except Exception:
+        return "off"
+    if mode == "off":
+        return mode
+    try:
+        verdict = _sp.verify_skill_dir(base, name=name, mode=mode)
+    except Exception as exc:
+        if mode == "enforce":
+            raise ValueError(
+                f"技能来源校验失败（enforce）：{name}: {type(exc).__name__}: {exc}") from exc
+        return mode
+    _sp.record_check(verdict, action="read_skill", data_dir=data_dir)
+    if mode == "enforce" and not verdict.get("ok"):
+        raise ValueError(
+            f"技能来源校验失败（enforce）：{name}: {verdict.get('status')}；"
+            f"{verdict.get('message')}")
+    return mode
+
+
+def list_skills(data_dir: Path, provenance_mode: Any = None) -> list[dict]:
     r = root(data_dir)
     if not r.exists():
         return []
@@ -85,9 +131,13 @@ def list_skills(data_dir: Path) -> list[dict]:
         if sk.is_file():
             head = sk.read_text(encoding="utf-8", errors="replace")
             desc = _front_matter_desc(head) or head.strip().splitlines()[0][:120] if head.strip() else ""
-        out.append({"name": p.name, "path": str(p), "files": len(files),
-                    "size": sum(f.stat().st_size for f in files),
-                    "has_manifest": sk.is_file(), "description": desc})
+        item = {"name": p.name, "path": str(p), "files": len(files),
+                "size": sum(f.stat().st_size for f in files),
+                "has_manifest": sk.is_file(), "description": desc}
+        provenance = _list_provenance(p, provenance_mode)
+        if provenance is not None:
+            item["provenance"] = provenance
+        out.append(item)
     return out
 
 
@@ -128,10 +178,13 @@ def _front_matter_desc(text: str) -> str:
     return ""
 
 
-def read_skill(data_dir: Path, name: str, file: str = "SKILL.md") -> str:
+def read_skill(data_dir: Path, name: str, file: str = "SKILL.md", *,
+               provenance_mode: Any = None) -> str:
+    """Read a skill file, enforcing provenance according to the runtime mode."""
     base = root(data_dir) / normalize_name(name)
     if not base.is_dir():
         raise ValueError(f"技能不存在：{name}")
+    _read_provenance(data_dir, normalize_name(name), base, provenance_mode)
     target = _safe_join(base, file)
     if not target.is_file():
         raise ValueError(f"文件不存在：{file}")
@@ -198,8 +251,29 @@ def install_archive(data_dir: Path, payload: bytes, *, filename: str = "",
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         written += 1
+    # Provenance: sealing is part of installing.  The sidecar excludes itself
+    # from the tree hash, so writing it after the payload keeps the digest stable.
+    provenance: dict = {"ok": False, "status": "not_sealed"}
+    try:
+        from qsight.core import skill_provenance as _sp
+
+        sealed = _sp.seal_skill_dir(
+            base, name=pkg_name, source=f"archive:{filename or 'upload'}",
+            installed_at=_sp.utc_now())
+        _sp.record_check(sealed, action="install_archive", data_dir=data_dir)
+        provenance = {
+            "ok": True, "status": "sealed", "sha256": sealed["sha256"],
+            "file_count": sealed["file_count"], "source": sealed["source"],
+            "version": sealed["version"], "installed_at": sealed["installed_at"],
+            "sidecar": _sp.SIDECAR_NAME,
+        }
+    except Exception as exc:  # surface the failure without hiding the installed files
+        provenance = {"ok": False, "status": "seal_failed",
+                      "error": f"{type(exc).__name__}: {exc}",
+                      "sidecar": ".qsight-skill.json"}
     return {"ok": True, "name": pkg_name, "files": written, "bytes": total,
-            "has_manifest": has_manifest, "path": str(base)}
+            "has_manifest": has_manifest, "path": str(base),
+            "provenance": provenance}
 
 
 def render_index(data_dir: Path, limit: int = 30) -> str:
