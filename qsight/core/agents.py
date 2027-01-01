@@ -36,7 +36,7 @@ T_WORKER = ["http_request", "probe_many", "http_scan", "tcp_probe", "sqlmap_scan
             "credential_rule_infer",
             "oast_new", "oast_check", "discard_finding",
             "exploit_search", "browse", "browser", "harvest_frontend", "perm_tree",
-            "mine_params",
+            "mine_params", "vuln_matrix",
             "ws_probe", "graphql_introspect",
             # `flag_hunt` / `rev_template` 曾经只在工具层实现、没进白名单 ——
             # 绑定模型根本看不到它们（1782 次调用里 0 次）。
@@ -146,6 +146,8 @@ TOOL_HINTS: dict[str, tuple[str, ...]] = {
     "request_safety_grant": ("授权", "审批", "拦截", "危险", "安全", "放行", "canary", "申请"),
     "mine_params": ("参数", "字段", "隐藏参数", "参数发现", "参数名", "参数位", "表单", "请求体",
                     "param", "parameter", "params", "field", "fields", "query"),
+    "vuln_matrix": ("测试矩阵", "矩阵", "自动探测", "自动挖掘", "漏洞探测", "批量探测", "差分探测",
+                    "挖洞", "攻击面", "漏洞扫描", "auto_matrix", "vuln_matrix", "attack matrix"),
     "record_hypothesis": ("假设", "预判", "猜想", "验证思路"),
     "service": ("后台", "服务", "监听", "常驻", "端口", "起服务", "长跑", "回调", "服务器"),
     "probe_variants": ("变体", "编码", "绕过", "变形", "大小写"),
@@ -313,6 +315,7 @@ _NEW_CAP_TOOLS = {
     "verify_business", "verify_timing", "verify_evm", "verify_sqli", "subagent_run", "run_oracle",
     "browser", "graph_walk", "template_probe", "race_experiment", "blind_extract",
     "verify_idor", "verify_ssti", "mine_params",
+    "vuln_matrix",
 }
 # 非 profile 常驻、仅按提示词命中的工具：probe_api 只在接口/字段类意图里值得付 schema；
 # 结论复核/推翻/丢弃三件套也按关键词放行（否则 T_WORKER 里配了、worker 实际仍拿不到）。

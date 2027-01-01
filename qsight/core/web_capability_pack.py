@@ -67,7 +67,7 @@ KNOWN_TOOLS: tuple[str, ...] = (
     "verify_timing", "verify_finding", "source_audit", "read_file", "grep_file",
     "upload_file", "oast_new", "oast_check", "traffic_search", "traffic_get",
     "harvest_frontend", "discover_endpoints", "mine_params", "waf_mutate", "sqlmap_scan",
-    "verify_idor", "verify_ssti",
+    "verify_idor", "verify_ssti", "vuln_matrix",
     "record_credential", "list_credentials", "report_finding",
 )
 

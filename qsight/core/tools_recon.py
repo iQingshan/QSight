@@ -244,6 +244,8 @@ async def mine_params(ctx: Any, url: str = "", max_chunks: int = 24,
     data = await _collect_frontend(ctx, url, max(1, int(max_chunks or 24)), include_blob=True)
     if not data:
         return "ERROR: 入口页取不到内容（地址不通或需要鉴权）"
+    with contextlib.suppress(Exception):
+        ctx.task_memo["param_base_url"] = str(url)
     found = extract_param_candidates(str(data.get("page") or ""),
                                      list(data.get("js_texts") or []))
     names: list[str] = []
@@ -293,6 +295,8 @@ async def harvest_frontend(ctx: Any, url: str = "", max_chunks: int = 40, **_: A
     data = await _collect_frontend(ctx, url, max_chunks, include_blob=True)
     if not data:
         return "ERROR: 入口页取不到内容（地址不通或需要鉴权）"
+    with contextlib.suppress(Exception):
+        ctx.task_memo["param_base_url"] = str(url)
     with contextlib.suppress(Exception):
         await ctx.store.insert_assets(
             ctx.task_id,

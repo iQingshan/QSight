@@ -266,6 +266,15 @@ class MineParamsArgs(BaseModel):
     url: str = Field(description="入口页面 URL（SPA 首页或登录页）")
     max_chunks: int = Field(default=24, description="最多下载多少个 JS chunk")
     max_candidates: int = Field(default=120, description="最多返回多少个参数候选")
+class VulnMatrixArgs(BaseModel):
+    mode: str = Field(default="run", description="plan=只生成/排序测试矩阵；run=执行高优矩阵行")
+    classes: str = Field(default="", description="可选：逗号分隔的漏洞类；留空=全部（sqli,xss,ssti,ssrf,cmdi,file_read,idor,business_logic）")
+    max_rows: int = Field(default=8, ge=1, le=30, description="本次最多执行的矩阵行（类多样化选择）")
+    timeout_s: float = Field(default=15.0, ge=2, le=60, description="单请求超时秒")
+    max_payloads: int = Field(default=4, ge=1, le=8, description="每个参数/类最多注入几个载荷")
+    include_identities: bool = Field(default=True, description="是否把已登记会话凭据作为身份维度")
+    auto_report: bool = Field(default=True, description="命中信号自动写 auto_candidate finding（medium 封顶）")
+    auto_chain: bool = Field(default=True, description="命中后自动投递利用链 follow-up intent")
 class PermTreeArgs(BaseModel):
     url: str = Field(description="入口页面 URL")
     max_chunks: int = Field(default=40, description="最多下载多少个 JS chunk")

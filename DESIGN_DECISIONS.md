@@ -623,3 +623,23 @@
   - 仍无专用 `verify_xss` / `verify_upload` / `verify_graphql` / `verify_oauth` / `verify_jwt` / `verify_rce` verifier；这些仍复用 `verify_http`/`verify_session`/浏览器/OAST/`verify_finding`，属于下一步。
   - 新工具沿用原有 proof gate、canary、安全围栏与操作员审批；`verify_idor`/`verify_ssti` 的写方法按多对象/批量计额，可能需要 scoped grant/审批，这是有意的安全边界而非回归。
   - 全量本地回归 **240 passed**（231 + 9）；`recipe_registry validate`、`web_capability_pack validate` 通过；本轮未改前端，`web/out` 未变。按 D1/D20 口径，不能仅凭新增 verifier 宣称“渗透测试最强 agent”；还需公开/盲测基准、真实靶场与误报率数据支撑。本轮目标是把可验证的挖洞硬能力补齐并保留安全边界，而不是做营销性结论。
+
+### D71. 挖洞发动机：攻击面测试矩阵 + 自动差分探测 + 命中后利用链
+
+- **决定**：
+  - 新增 `qsight.core.vuln_matrix` 与 worker 工具 **`vuln_matrix`**（`mode=plan|run`）：从 endpoint book、最近 exchange、参数候选（`mine_params`/`harvest_frontend`）与已登记会话凭据生成 ``端点 × 参数 × 漏洞类 × 身份`` 矩阵；漏洞类覆盖 SQLi、XSS、SSTI、SSRF、命令注入、文件读取、IDOR、业务逻辑。每行带 `priority` 与可解释 `reasons`；排序因子包括类先验、参数命中（查询/模板/URL/对象 ID/文件/业务字段）、参数是否由真实页面/JS 挖出但未测、端点调用次数、身份要求、历史命中/失败、已有 finding 覆盖。
+  - `run` 模式按类多样化选择最高优行（默认 8 行），执行后写入 `task_memo.vuln_matrix.history`，下一次排序会降低重复行权重。`mode=plan` 只返回矩阵与排序，不发网络请求。
+  - **自动差分探测**：
+    - SQLi/XSS/SSTI/命令注入/文件读取/业务逻辑复用 `scan_param`（`kind=sqli/xss/ssti/cmdi/traversal/business`）。`scan_param` 新增 `credential_id`（按身份注入会话头）、`child_preflight`（**每个内部请求**逐条走 `safety_fence.preflight`，被拦返回 blocked 而非继续发送）和 `business` 载荷族（金额/库存/角色/优惠券字段的负数/零/越权值；基线被拒而篡改值被接受时产出 `business_param_accepted` 候选信号）。`http_scan` 默认不自动加 business 载荷，保持旧行为。
+    - **IDOR**：GET/HEAD 行用两个以上真实身份访问同一对象 URL，比较成功响应正文哈希；两个已认证身份读到相同正文 → `idor_shared_object`，匿名与已认证读到相同正文 → `idor_anonymous_object`；写方法/路径对象 ID 行如实标 `deferred_write/deferred`，不假装自动完成。行内的多身份对照仍由矩阵记录，最终必须走 `verify_idor` 确认对象标记。
+    - **SSRF**：用 OAST service 创建令牌，把回连 URL 注入参数；等待回连查询，命中产出 `ssrf_oast`；OAST 不可用时标 `deferred_no_oast`（不编造带内结论）。SSRF 的内部请求也走 `child_preflight`。
+    - 信号只是候选：`scan_param` 的 SSTI 检测新增 baseline 也含 49 时不再命中，减少“页面常量 49”误报；XSS 仅检测未转义 HTML 反射，IDOR/业务参数均为启发式候选。
+  - **利用链升级**：命中后按类生成下一步链（SQLi→提取数据/凭据→重置/登录→管理后台；SSRF→回连/内网/metadata→凭据；SSTI/命令注入→读文件/执行；文件读取/upload→凭据→上传/webshell→RCE；IDOR→多身份对象标记→扩大数据/权限影响；XSS→浏览器执行/管理后台；业务逻辑→最小序列/并发/回读不变量）。可选自动写 `origin='auto_candidate'` finding（**medium 封顶**，默认每轮最多 4 条、每任务自动候选上限 16）并通过 `blackboard.publish` 投递高优 follow-up intent（默认每轮最多 3 条、每类 1 条），让 planner/worker 继续打，不把单点信号当成果。
+  - **接入**：`vuln_matrix` 进 `agents.T_WORKER`/`TOOL_HINTS`、roles（coverage_manager/exploit_builder/api_tester）、role_specialists、`web_capability_pack.KNOWN_TOOLS`、`tool_guard._HTTP_TOOLS`；planner 的 `param_space` 明确提示可调用 `vuln_matrix(mode="run")`；`harvest_frontend`/`mine_params` 记录 `param_base_url` 供矩阵构造 URL。
+- **替代方案**：只让 planner 自由选择工具、靠模型逐个参数手打（重复/漏测且没有系统排序）；把 `http_scan` 自动加 business 载荷（会改变旧工具行为且可能在无矩阵上下文下发送业务写探针）；IDOR 用相邻 id 差异当结论（正常多对象应用也会不同）；SSRF 没有 OAST 就凭响应差异下结论；命中直接写 high/critical verified finding（违反证据门槛）；每条命中都无限投递 follow-up（会刷爆意图队列）。
+- **理由**：上一轮补的是“验证收口”，本轮补的是“发现发动机”：先用真实页面/JS 参数与已观察端点构造可排序矩阵，再用确定性差分探测把高优候选打成信号，最后用专用链把信号推向影响/数据。矩阵与候选只做线索，不越过 proof gate；安全边界通过逐请求 preflight 保留。
+- **风险/边界**：
+  - 自动探测目前对 **GET/HEAD** 覆盖最完整；写方法（POST/PUT/PATCH/DELETE）仍会生成矩阵行并可由 `scan_param` 发起，但每个内部请求必须通过安全围栏；被拦行如实 blocked，不自动审批。IDOR 写方法/路径对象 ID 尚未自动执行，需 `probe_matrix`/`verify_idor` 或操作员授权。
+  - `business` 探测是参数篡改启发式，不等价于完整业务状态机/并发不变量验证；仍需 `business_flow`/`verify_business`。XSS 只检测反射，不覆盖 DOM/存储型；SSRF 依赖 OAST 可用；IDOR 的“同正文”信号可能来自公开数据，需 `verify_idor` 用对象标记确认。
+  - 自动候选上限（4/run、16/task）与链 follow-up 上限（3/run、1/class）是降噪策略，可能在高产任务中丢掉部分候选；矩阵行数也受端点/参数上限约束。矩阵为空时需要先有真实流量/端点/参数；纯静态/新任务应先 harvest/mine_params。
+  - 仍未跑真实外部靶场或公开基准；9 项新增回归（`tests_local/test_vuln_matrix.py`，不入 Git）用 mock HTTP/OAST 验证矩阵、差分、IDOR/SSRF、业务篡改、逐请求 blocked、自动候选与链投递。全量本地回归 **249 passed**；`recipe_registry validate`/`web_capability_pack validate` 通过；本轮未改前端，`web/out` 未变。对“最强”仍不作营销性断言。

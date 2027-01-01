@@ -366,7 +366,7 @@ _register(_build_role(
         "bash", "traffic_get", "traffic_search", "evidence_search", "goal_list",
         "goal_update", "goal_todo", "subagent_run", "load_skill", "exploit_search",
         "rev_template", "apk_inspect", "bin_inspect", "verify_finding", "verify_http",
-        "verify_idor", "verify_ssti", "mine_params",
+        "verify_idor", "verify_ssti", "mine_params", "vuln_matrix",
         "http_request", "report_finding", "record_fact", "finish_intent",
     ),
     required_tools=("probe_matrix", "session_open", "identity_action", "business_flow",

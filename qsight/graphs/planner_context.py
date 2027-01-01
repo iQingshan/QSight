@@ -476,7 +476,10 @@ async def param_space(ctx: Any, *, limit: int = 3) -> str:
         return ""
     block = ("\n\n## 参数空间（还没试过的维度）\n" + "\n".join(out)
              + "\n同一个端点换**参数名/类型/操作符/投影**，比换参数值的信息量大得多；"
-               "一次只改一个维度，才能把差异归因。")
+               "一次只改一个维度，才能把差异归因。"
+               "\n需要系统化推进时，可让 worker 运行 `vuln_matrix(mode=\"run\")`："
+               "自动按端点×参数×漏洞类×身份生成矩阵、执行高优差分探测，"
+               "命中会写 auto_candidate 候选并投递利用链 follow-up。")
     if global_candidates:
         vals = list(global_candidates)[:18]
         block += ("\n\n### 真实参数候选（来自页面/JS/表单；由 mine_params 提取）\n- "

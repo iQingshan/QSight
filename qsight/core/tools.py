@@ -56,7 +56,7 @@ from qsight.core.tool_schemas import (
     GetTraceHandleArgs, GoalMetArgs, GraphOverviewArgs, GraphqlArgs, HarvestArgs, HttpRequestArgs, HttpScanArgs,
     InsertAssetsArgs, IntelArgs, InvalidateFactArgs, KillWorkArgs, ListAssetsArgs,
     ListCompaniesArgs, ListFactsArgs, ListFindingsArgs, ListGoalsArgs, ListProofsArgs,
-    ListUntestedArgs, MineParamsArgs,
+    ListUntestedArgs, MineParamsArgs, VulnMatrixArgs,
     NodeDetailArgs, OastCheckArgs, OastNewArgs, PermTreeArgs, ProbeApiArgs, ProbeFormatArgs,
     ProbeMatrixArgs, ProbeManyArgs, AuthzRunArgs, ReconFusionArgs, CampaignV2BatchArgs,
     ProveGoalArgs, ReadFileArgs, RecordExperienceArgs, RecordFactArgs, ReportFindingArgs,
@@ -422,7 +422,7 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
                          "verify_evm", "verify_sqli", "evm_rpc", "keccak256", "waf_mutate", "source_audit",
                          "android_profile", "agent_target_start", "agent_target_records",
                          "agent_target_respond", "agent_target_stop", "goal_list",
-                         "goal_update", "goal_todo", "asset_search"):
+                         "goal_update", "goal_todo", "asset_search", "vuln_matrix"):
                 with contextlib.suppress(Exception):
                     await ctx.store.record_tool_run(
                         ctx.task_id, ctx.intent_id, _name, True,
@@ -3877,6 +3877,12 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
     async def mine_params(**kw: Any) -> str:
         return await _recon.mine_params(ctx, **kw)
 
+    async def vuln_matrix(**kw: Any) -> str:
+        from qsight.core import vuln_matrix as _vm
+
+        out = await _vm.run_matrix(ctx, **kw)
+        return json.dumps(out, ensure_ascii=False)[:16000]
+
     # ---------------- 浏览器/协议/请求格式（实现下沉到 tools_protocol.py） ----------------
     from qsight.core import tools_protocol as _proto
 
@@ -4009,6 +4015,11 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                              "写入任务参数候选供后续 probe_many/probe_matrix/probe_api 使用；只做侦察，不发爆破请求。"
                              "发现接口后应先跑它，再决定注入/越权/业务逻辑方向。",
               MineParamsArgs, mine_params, read_only=True),
+        _tool("vuln_matrix", "从当前攻击面（端点×参数×身份）自动生成漏洞测试矩阵并按信息增益排序，"
+                             "可执行高优行做自动差分探测（SQLi/XSS/SSTI/SSRF/命令注入/文件读取/IDOR/业务逻辑）。"
+                             "命中后自动写入 auto_candidate 候选并投递利用链 follow-up；写请求逐条走安全围栏，"
+                             "被拦如实返回 blocked。先用 harvest_frontend/mine_params 补攻击面和参数。",
+              VulnMatrixArgs, vuln_matrix),
         _tool("perm_tree", "从前端代码重建权限点清单（权限码 + 路由映射），给越权/IDOR 测试提供靶点列表。", PermTreeArgs,
               perm_tree, read_only=True),
         _tool("browse", "用真实浏览器渲染页面（等 JS 执行完），返回渲染后的正文/链接/脚本/表单/localStorage/Cookie 名/控制台错误。"

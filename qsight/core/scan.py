@@ -30,7 +30,9 @@ class _Unreachable(Exception):
 async def scan_param(ctx: Any, *, url: str = "", param: str = "", kind: str = "auto",
                      method: str = "GET", body: str = "", headers: dict[str, str] | None = None,
                      payloads: list[str] | None = None, max_payloads: int = 6,
-                     timeout_s: int = 20, output_limit: int = 24_000) -> str:
+                     timeout_s: int = 20, output_limit: int = 24_000,
+                     credential_id: int = 0, child_preflight: bool = False,
+                     role: str = "worker") -> str:
     """对单个参数做**确定性**探测：XSS 反射 / SQL 报错与布尔差 / 路径遍历 / 命令注入 /
     SSTI / IDOR / 安全头。
 
@@ -109,6 +111,23 @@ async def scan_param(ctx: Any, *, url: str = "", param: str = "", kind: str = "a
             family += [("cmdi", p) for p in (";id", "|id", "`id`", "$(id)")]
         if "ssti" in kinds:
             family += [("ssti", p) for p in ("{{7*7}}", "${7*7}", "<%= 7*7 %>")]
+        if "business" in kinds:
+            low_name = name.lower()
+            if _re.search(
+                    r"price|amount|total|cost|fee|balance|credit|discount|coupon|refund|"
+                    r"money|pay|salary|limit|quota", low_name):
+                vals_b = ("-1", "0", "0.01", "99999999")
+            elif _re.search(r"qty|quantity|count|stock|num|points|integral|inventory", low_name):
+                vals_b = ("-1", "0", "999999", "1")
+            elif _re.search(
+                    r"role|admin|is_admin|approved|approve|status|level|permission|"
+                    r"privilege|vip|type", low_name):
+                vals_b = ("admin", "superadmin", "true", "1", "approved", "0")
+            elif _re.search(r"coupon|discount|promo|code|voucher", low_name):
+                vals_b = ("FREE", "0", "100", "999999")
+            else:
+                vals_b = ("-1", "0", "true", "admin", "999999")
+            family += [("business", p) for p in vals_b]
     family = family[: max(1, max_payloads) * 4]
 
     probes: list[dict[str, Any]] = []
@@ -146,6 +165,31 @@ async def scan_param(ctx: Any, *, url: str = "", param: str = "", kind: str = "a
         hdrs = {"User-Agent": "QSight-scan/0.7"}
         hdrs.update(headers or {})
         hdrs.update(h_extra)
+        if credential_id:
+            with contextlib.suppress(Exception):
+                from qsight.core import sessions as _sessions_scan
+
+                hdrs.update(await _sessions_scan.auto_headers(
+                    ctx, target, hdrs, credential_id=int(credential_id)))
+        if child_preflight:
+            try:
+                from qsight.core import safety_fence as _sf_scan
+
+                _dec = await _sf_scan.preflight(
+                    ctx, "http_request",
+                    {"url": target, "method": verb, "body": req_body or ""},
+                    role=str(role or "worker"))
+            except Exception as _exc:  # noqa: BLE001 - child gate must fail closed
+                from qsight.core import safety_fence as _sf_scan
+
+                _dec = _sf_scan.fail_closed(
+                    ctx, "http_request",
+                    {"url": target, "method": verb, "body": req_body or ""}, _exc)
+            if not _dec.allowed:
+                return {"blocked": True, "url": target, "method": verb.upper(),
+                        "reason": str(getattr(_dec, "reason", "") or "safety"),
+                        "message": str(getattr(_dec, "message", "") or ""),
+                        "payload": value}
         try:
             # 与 http_request 共用原生 TLS legacy 兼容（按 host 自动重试一次），
             # 否则多参数扫描打到旧 TLS 服务时会全部记成 tool_tls。
@@ -197,6 +241,14 @@ async def scan_param(ctx: Any, *, url: str = "", param: str = "", kind: str = "a
                           ensure_ascii=False)
     if baseline is None:
         return "ERROR: 基线请求失败（检查范围策略/目标可达性）"
+    if baseline.get("blocked"):
+        return json.dumps({
+            "reachable": True, "blocked": True, "baseline_blocked": baseline,
+            "probes": [], "signals": {},
+            "note": "基线请求被安全围栏拦截；本次矩阵行未执行，"
+                    "需要 scoped 授权/审批后才能继续。",
+        }, ensure_ascii=False)[:4000]
+    blocked_probe: dict[str, Any] | None = None
     for fam, payload in family:
         try:
             got = await probe(payload)
@@ -206,6 +258,12 @@ async def scan_param(ctx: Any, *, url: str = "", param: str = "", kind: str = "a
         if got is None:
             probes.append({"family": fam, "payload": payload, "error": "request failed"})
             continue
+        if got.get("blocked"):
+            blocked_probe = {"family": fam, "payload": payload,
+                             "reason": got.get("reason"), "message": got.get("message"),
+                             "url": got.get("url")}
+            probes.append({**blocked_probe, "blocked": True})
+            break
         text, ctype = got["text"], got["ctype"]
         row = {"family": fam, "payload": payload, "status": got["status"],
                "len": got["len"], "reflected": False, "indicators": []}
@@ -243,9 +301,25 @@ async def scan_param(ctx: Any, *, url: str = "", param: str = "", kind: str = "a
                 row["indicators"].append(f"命令回显：{m_cmd.group(0)[:60]}")
                 add_signal("rce_cmdi", f"{got['url']} -> {m_cmd.group(0)[:80]}")
         # --- SSTI：模板表达式被求值（payload 未回显但结果出现）
-        if fam == "ssti" and "49" in (text or "") and payload not in (text or ""):
+        if (fam == "ssti" and "49" in (text or "") and payload not in (text or "")
+                and "49" not in str(baseline.get("text") or "")):
             row["indicators"].append("模板表达式疑似求值(49)")
             add_signal("ssti_eval", f"{got['url']} payload={payload}")
+        if fam == "business":
+            _neg = _re.search(
+                r"(invalid|illegal|not allowed|forbidden|denied|must be|required|"
+                r"invalid value|out of range|非法|无效|错误|失败|不允许|必须|超出|范围)",
+                text or "", _re.I)
+            _accepted = 200 <= int(got.get("status") or 0) < 400 and not _neg
+            _changed = (got["len"] != baseline["len"] or text != baseline["text"])
+            _base_rejected = int(baseline.get("status") or 0) >= 400
+            if _accepted and (_changed or _base_rejected):
+                row["indicators"].append(
+                    "业务参数被接受" + ("（基线本应拒绝）" if _base_rejected else ""))
+                add_signal(
+                    "business_param_accepted",
+                    f"{got['url']} payload={payload} status={got.get('status')} "
+                    f"baseline={baseline.get('status')}/{baseline['len']} len={got['len']}")
         probes.append(row)
 
     # --- IDOR：枚举相邻 id，看是否返回**不同对象**
@@ -255,7 +329,7 @@ async def scan_param(ctx: Any, *, url: str = "", param: str = "", kind: str = "a
                                                                   baseline["len"])}
             for nid in {"1", "2", "3"} - {str(base_val)}:
                 got = await probe(nid)
-                if got and got["status"] < 400:
+                if got and not got.get("blocked") and int(got.get("status") or 0) < 400:
                     bodies[nid] = (got["text"][:400], got["len"])
                     probes.append({"family": "idor", "payload": nid,
                                    "status": got["status"], "len": got["len"],
@@ -387,6 +461,8 @@ async def scan_param(ctx: Any, *, url: str = "", param: str = "", kind: str = "a
            "baseline": {"status": baseline["status"], "len": baseline["len"],
                         "headers": headers_seen},
            "probes": probes[:24], "signals": signals,
+           "blocked": bool(blocked_probe),
+           **({"blocked_probe": blocked_probe} if blocked_probe else {}),
            "hint": "signals 是检测线索；请在 report_finding 里附上 url + payload + 响应片段作为证据。"}
     await ctx.store.add_activity(
         ctx.task_id, ctx.intent_id, 0, ctx.worker, f"scan {url} [{kind}]",

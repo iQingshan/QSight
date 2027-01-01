@@ -40,7 +40,8 @@ ROLES: dict[str, dict[str, Any]] = {
                   "identity_action", "identity_matrix",
                   "verify_http", "verify_ssrf", "verify_session", "verify_takeover",
                   "verify_business", "verify_timing", "verify_evm",
-                  "verify_sqli", "verify_idor", "verify_ssti", "asset_search", "mine_params"),
+                  "verify_sqli", "verify_idor", "verify_ssti", "asset_search", "mine_params",
+                  "vuln_matrix"),
     },
     "source_auditor": {
         "name": "源码审计",
@@ -77,7 +78,7 @@ ROLES: dict[str, dict[str, Any]] = {
                   "diff_responses", "traffic_search", "traffic_get", "session_open",
                   "session_send", "session_list", "record_credential", "identity_action",
                   "identity_matrix", "record_fact", "report_finding", "verify_http",
-                  "verify_idor", "mine_params", "load_skill", "subagent_run"),
+                  "verify_idor", "mine_params", "vuln_matrix", "load_skill", "subagent_run"),
     },
     "protocol_tester": {
         "name": "协议 / Agent / 合约 / 移动端",
@@ -124,7 +125,8 @@ ROLES: dict[str, dict[str, Any]] = {
                   # classified as coverage_manager (覆盖/入口/矩阵/身份对照).  These
                   # tools must be on the role surface or the runtime role guard
                   # rejects every campaign_v2_batch call (12/12 observed).
-                  "campaign_v2_batch", "run_authz_experiment", "asset_search", "mine_params"),
+                  "campaign_v2_batch", "run_authz_experiment", "asset_search", "mine_params",
+                  "vuln_matrix"),
     },
     "worker": {"name": "执行者", "prompt": "", "tools": ()},
 }
