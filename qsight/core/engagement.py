@@ -142,6 +142,11 @@ async def assessment_report_gate(store: Any, task_id: str) -> tuple[bool, str]:
     - 教育test1 只有 medium candidate、report 为空，2 轮就 done；
     - 颖投的 medium candidate 曾长期没有报告；
     - 报告与 finding 是同一交付物的两面，缺一面就不算评估完成。
+
+    2027-01-01 收口修复：负向 finding（not_reproduced/discarded/refuted 等）是
+    “经过验证后排除”的结论，不要求再写正向漏洞报告；否则一个真正被证伪的
+    medium/high 会永久卡住报告门禁（t1 #15 即此事故）。负向 finding 仍保留在
+    findings 与 final_report 的“已证伪/否定”清单中，不当作已确认漏洞。
     """
     task: dict[str, Any] = {}
     with contextlib.suppress(Exception):
@@ -155,9 +160,13 @@ async def assessment_report_gate(store: Any, task_id: str) -> tuple[bool, str]:
             " WHERE task_id=? AND lower(severity) IN ('critical','high','medium')"
             " AND COALESCE(status,'')<>'merged'"
             " ORDER BY id", (task_id,))]
-    missing = [int(r["id"]) for r in rows if not str(r.get("report") or "").strip()]
+    missing = [
+        int(r["id"]) for r in rows
+        if str(r.get("verify_state") or "").strip().lower() not in _NEGATIVE_VERIFY_STATES
+        and not str(r.get("report") or "").strip()
+    ]
     if missing:
-        return (False, "评估收尾门禁：高/中危 finding 缺少报告："
+        return (False, "评估收尾门禁：高/中危 finding（非否定结论）缺少报告："
                        + "、".join(f"#{i}" for i in missing[:8]))
     return True, ""
 
@@ -395,8 +404,12 @@ async def assessment_success_status(store: Any, task_id: str) -> dict[str, Any]:
            if str(r.get("severity") or "").strip().lower() in _HIGH_MEDIUM]
     negative_ids = [int(r["id"]) for r in rows
                     if str(r.get("verify_state") or "").strip().lower() in _NEGATIVE_VERIFY_STATES]
-    missing_report_ids = [int(r["id"]) for r in hot
-                          if not str(r.get("report") or "").strip()]
+    # 负向 finding 不要求正向报告（与 assessment_report_gate 同一口径）。
+    missing_report_ids = [
+        int(r["id"]) for r in hot
+        if str(r.get("verify_state") or "").strip().lower() not in _NEGATIVE_VERIFY_STATES
+        and not str(r.get("report") or "").strip()
+    ]
     candidates: list[dict[str, Any]] = []
     confirmed_hot: list[dict[str, Any]] = []
     for _r in rows:
@@ -435,8 +448,8 @@ async def assessment_success_status(store: Any, task_id: str) -> dict[str, Any]:
     hot_ids = [int(r["id"]) for r in hot_candidates]
     checks = [
         {"id": "medium_high_finding_report", "ok": not missing_report_ids,
-         "detail": ("高/中危 finding 均有单条报告" if not missing_report_ids else
-                    "高/中危 finding 缺少报告：" + "、".join(
+         "detail": ("高/中危 finding（非否定结论）均有单条报告" if not missing_report_ids else
+                    "高/中危 finding（非否定结论）缺少报告：" + "、".join(
                         f"#{i}" for i in missing_report_ids[:20]))},
         {"id": "unverified_candidate_in_gaps", "ok": True,
          "detail": ("未验证候选列入缺口（candidate 不写成 verified）："
@@ -820,6 +833,14 @@ async def check_completion(ctx: Any, *, allow_stop: bool = True) -> bool:
         return False
     # docs/327：评估类任务的完成门禁。目标全 proven 但仍有高/中危
     # candidate/suspect，或 low-only 却没有显式覆盖/缺口声明 → 不能收口。
+    # 2027-01-01 收口修复：low-only 任务级报告不能只在终态 finalize 里生成，
+    # 否则“完成门禁要求报告、报告却等 goals_done 后才写”形成循环依赖。
+    # 在 goals_done 判定前由运行路径确定性登记 knowledge report（不写终态、
+    # 不改 finding；有 blocked 高/中危 candidate 时 helper 会拒绝生成）。
+    with contextlib.suppress(Exception):
+        from qsight.reports.final_report import ensure_runtime_assessment_report
+
+        await ensure_runtime_assessment_report(ctx.store, ctx.task_id)
     _g_ok, _g_why = await assessment_completion_gate(ctx.store, ctx.task_id)
     if not _g_ok:
         _flag = "assessment_gate_noted"

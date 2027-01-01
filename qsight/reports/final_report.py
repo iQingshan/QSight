@@ -42,6 +42,11 @@ FINAL_REPORT_TITLE_PREFIX = "评估终稿报告"
 #: 模板兜底报告的标记/标签（docs/358 P2：汇总失败用模板兜底，可被 retry 升级）。
 FALLBACK_REPORT_MARKER = "<!-- qsight:assessment-final-fallback:v1 -->"
 FINAL_REPORT_FALLBACK_TAG = "assessment-final-fallback"
+#: 运行中门禁前置报告（low-only）：在 goals_done 之前确定性登记，用于打破
+#: “任务级报告只在终态 finalize 生成、完成门禁却要求报告”的循环依赖。
+#: 与终稿 tag 分开，终态 finalize 仍会生成/刷新正式终稿。
+RUNTIME_REPORT_TAG = "assessment-runtime"
+RUNTIME_REPORT_TITLE_PREFIX = "评估任务级报告"
 #: 终态优先报告状态：按任务存 settings（不新增 tasks 列/迁移）。
 REPORT_STATE_KEY = "task.report.{task_id}"
 
@@ -78,6 +83,7 @@ _REASON_LABELS = {
     "second_pass_pending": "二遍待执行/被中断（可恢复）",
     "interrupted": "任务被中断（待恢复，不是能力失败）",
     "stopped": "任务停止（未完成缺口）",
+    "runtime_gate": "运行中门禁前置报告（非终态）",
 }
 
 _PRIORITY = {
@@ -352,7 +358,13 @@ async def _backfill_missing_finding_reports(store: Any, task_id: str) -> list[in
         " COALESCE(report,'') report"
         " FROM findings WHERE task_id=? AND lower(COALESCE(severity,''))"
         " IN ('critical','high','medium') AND COALESCE(status,'')<>'merged'"
-        " AND COALESCE(report,'')='' ORDER BY id", (str(task_id or ''),)) or []
+        " AND COALESCE(report,'')=''"
+        # 负向 finding 不要求正向报告（与 assessment_report_gate 同口径）：
+        # 不在这里为 not_reproduced/discarded 等补写正向报告，也不刷新其 updated_at。
+        " AND lower(COALESCE(verify_state,'')) NOT IN"
+        " ('not_reproduced','not-reproduced','notreproduced','discarded',"
+        "  'false_positive','false-positive','invalid','refuted','rejected')"
+        " ORDER BY id", (str(task_id or ''),)) or []
     for rr in rows:
         r = dict(rr)
         fid = int(r.get("id") or 0)
@@ -562,7 +574,12 @@ def _stats(active: list[dict[str, Any]]) -> dict[str, Any]:
     hot_candidates = [f for f in candidates if _severity(f) in _HIGH_MEDIUM]
     unbacked_verified = [f for f in active
                          if _state(f) == "verified" and not _pg.verified_with_proof(f)]
-    missing_hot_reports = [f for f in hot if not str(f.get("report") or "").strip()]
+    # 负向 finding 是“验证后排除”，不要求正向报告；仍在 negative 清单中单列。
+    missing_hot_reports = [
+        f for f in hot
+        if _state(f) not in _NEGATIVE_STATES
+        and not str(f.get("report") or "").strip()
+    ]
     return {
         "hot": hot,
         "confirmed": confirmed,
@@ -1028,6 +1045,7 @@ async def _generate_assessment_report(
     engagement_ledger: Any = None,
     include_web_kpi: bool = False,
     web_kpi_section: str = "",
+    runtime: bool = False,
 ) -> dict[str, Any]:
     """在评估任务停止/超时/收尾时自动生成确定性的终稿任务报告（幂等）。
 
@@ -1056,21 +1074,24 @@ async def _generate_assessment_report(
         return {"ok": True, "generated": False, "skipped": True, "task_id": task_id,
                 "reason": "not_assessment"}
 
-    # 单条 finding 报告门禁：高/中危仍无 report 时，先用库内证据做确定性补全。
-    # 在既有报告幂等检查之前执行：这样重试/强制重生时门禁也能看到补全结果。
-    with contextlib.suppress(Exception):
-        await _merge_covered_auto_candidates(store, task_id)
-    with contextlib.suppress(Exception):
-        await _backfill_missing_finding_reports(store, task_id)
+    if not runtime:
+        # 单条 finding 报告门禁：高/中危仍无 report 时，先用库内证据做确定性补全。
+        # 在既有报告幂等检查之前执行：这样重试/强制重生时门禁也能看到补全结果。
+        # runtime（运行中门禁前置）路径不执行这两个写库副作用：它只登记任务级
+        # 报告来打破 low-only 门禁循环，不能顺手合并候选或改动 finding.updated_at。
+        with contextlib.suppress(Exception):
+            await _merge_covered_auto_candidates(store, task_id)
+        with contextlib.suppress(Exception):
+            await _backfill_missing_finding_reports(store, task_id)
 
-    if not force:
-        existing = await _existing_final_report(store, task_id)
-        if existing:
-            return {
-                "ok": True, "generated": False, "skipped": True, "task_id": task_id,
-                "reason": "already_generated", "knowledge_id": int(existing.get("id") or 0),
-                "markdown": str(existing.get("body") or ""),
-            }
+        if not force:
+            existing = await _existing_final_report(store, task_id)
+            if existing:
+                return {
+                    "ok": True, "generated": False, "skipped": True, "task_id": task_id,
+                    "reason": "already_generated", "knowledge_id": int(existing.get("id") or 0),
+                    "markdown": str(existing.get("body") or ""),
+                }
 
     eff_reason = str(reason or task.get("terminal_reason") or task.get("status") or "finalize")
     rows = await _all_findings(store, task_id)
@@ -1173,12 +1194,19 @@ async def _generate_assessment_report(
             getattr(store, "settings", None), "workspace_dir", None)
         path = _write_workspace_report(task_id, body, ws)
 
-    title = f"{FINAL_REPORT_TITLE_PREFIX}：{_txt(task.get('title') or task_id, 40)}（{_reason_label(eff_reason)}）"
+    if runtime:
+        title = (f"{RUNTIME_REPORT_TITLE_PREFIX}：{_txt(task.get('title') or task_id, 40)}"
+                 f"（{_reason_label(eff_reason)}）")
+        tags = ["report", "deliverable", RUNTIME_REPORT_TAG]
+    else:
+        title = (f"{FINAL_REPORT_TITLE_PREFIX}：{_txt(task.get('title') or task_id, 40)}"
+                 f"（{_reason_label(eff_reason)}）")
+        tags = ["report", "deliverable", FINAL_REPORT_TAG]
     knowledge_id = 0
     try:
         knowledge_id = int(await store.add_knowledge(
             title=title[:300], body=body[:60000], kind="report",
-            tags=["report", "deliverable", FINAL_REPORT_TAG], task_id=task_id) or 0)
+            tags=tags, task_id=task_id) or 0)
     except Exception as exc:                                 # noqa: BLE001
         return {"ok": False, "generated": False, "task_id": task_id,
                 "reason": f"add_knowledge_failed: {type(exc).__name__}: {exc}"}
@@ -1188,7 +1216,8 @@ async def _generate_assessment_report(
 
     try:
         await store.add_activity(
-            task_id, 0, 0, "system", "评估终稿报告已生成",
+            task_id, 0, 0, "system",
+            ("评估任务级报告已生成（运行中门禁前置）" if runtime else "评估终稿报告已生成"),
             f"原因 {eff_reason}（{_reason_label(eff_reason)}）：knowledge#{knowledge_id}，"
             f"{len(body)} 字符；已确认 {len(st['confirmed'])} 条，"
             f"未验证候选 {len(st['candidates'])} 条（其中高/中危 {len(st['hot_candidates'])} 条）。"
@@ -1215,6 +1244,7 @@ async def _generate_assessment_report(
         "ok": True,
         "generated": True,
         "skipped": False,
+        "runtime": bool(runtime),
         "task_id": task_id,
         "reason": eff_reason,
         "reason_label": _reason_label(eff_reason),
@@ -1242,6 +1272,120 @@ async def _generate_assessment_report(
         "engagement_ledger": ledger_summary,
         "web_kpi": web_kpi_summary,
     }
+
+
+async def _existing_runtime_report(store: Any, task_id: str) -> dict[str, Any] | None:
+    """最近一份运行中门禁前置报告（tags 含 assessment-runtime）。"""
+    try:
+        row = await store._fetchone(
+            "SELECT id, title, COALESCE(body,'') body, COALESCE(tags,'') tags"
+            " FROM knowledge WHERE task_id=? AND kind='report' AND tags LIKE ?"
+            " ORDER BY id DESC LIMIT 1",
+            (str(task_id or ""), f"%{RUNTIME_REPORT_TAG}%"))
+        if row:
+            return dict(row) if not isinstance(row, dict) else row
+    except Exception:                                        # noqa: BLE001
+        pass
+    return None
+
+
+async def ensure_runtime_assessment_report(
+    store: Any,
+    task_id: str,
+    *,
+    reason: str = "runtime_gate",
+) -> dict[str, Any]:
+    """在 ``goals_done`` 之前为 low-only 评估任务确定性登记任务级报告（幂等）。
+
+    解决的问题：``assessment_completion_gate`` 对“仅低危/信息或仅有负向结论”的
+    评估任务要求任务级报告（显式“未发现高/中危” + 覆盖/缺口），但旧实现只在
+    终态 finalize 里写报告 → ``goals_done`` 永远等报告、报告永远等
+    ``goals_done``，形成循环依赖。
+
+    约束：
+    - 只读 finding/覆盖/证明后生成确定性正文；不调用模型、不写 tasks 终态、
+      不改 finding 的 verify/proof/impact 状态；
+    - 仅当存在已证明 goal、**没有**未验证/未证明的高/中危候选、也**没有**已确认
+      的高/中危 finding 时才生成；有 blocked 高/中危 candidate 时一律跳过，
+      交给原完成门禁继续阻塞，绝不提前收口；
+    - 复用 ``_generate_assessment_report(runtime=True)`` 的确定性逻辑（覆盖/缺口
+      章节、finding 清单、证据索引），但使用独立 ``assessment-runtime`` tag：
+      终态 finalize 仍会生成/刷新正式终稿，且本函数幂等。
+    """
+    from qsight.core import engagement as _eng
+
+    tid = str(task_id or "")
+    base: dict[str, Any] = {"ok": True, "generated": False, "skipped": True,
+                            "runtime": True, "task_id": tid, "reason": ""}
+    if not tid:
+        return {**base, "ok": False, "reason": "missing_task_id"}
+    try:
+        task = await store.get_task(tid)
+    except Exception as exc:                                 # noqa: BLE001
+        return {**base, "ok": False,
+                "reason": f"get_task_failed: {type(exc).__name__}: {exc}"}
+    if not task:
+        return {**base, "ok": False, "reason": "task_not_found"}
+    try:
+        if not _eng.is_assessment_task(task):
+            return {**base, "reason": "not_assessment"}
+    except Exception as exc:                                 # noqa: BLE001
+        return {**base, "ok": False,
+                "reason": f"assessment_check_failed: {type(exc).__name__}: {exc}"}
+    # 所有 goal 节点必须已 proven；report 只服务于“目标已证明、门禁待过”的收口。
+    try:
+        goal_rows = await store._fetchall(
+            "SELECT state FROM exploration_nodes WHERE task_id=? AND kind='goal'", (tid,))
+    except Exception:                                        # noqa: BLE001
+        goal_rows = []
+    if not goal_rows:
+        return {**base, "reason": "no_goal_nodes"}
+    for _g in goal_rows:
+        _g_state = _g.get("state") if isinstance(_g, dict) else _g["state"]
+        if str(_g_state or "") != "proven":
+            return {**base, "reason": "goals_not_all_proven"}
+    # 已有正式终稿或运行中报告：幂等跳过，不重复写 knowledge/不刷新任何时间戳。
+    try:
+        if await _existing_final_report(store, tid):
+            return {**base, "reason": "final_report_exists"}
+    except Exception:                                        # noqa: BLE001
+        pass
+    existing = await _existing_runtime_report(store, tid)
+    if existing:
+        return {**base, "reason": "already_generated",
+                "knowledge_id": int(existing.get("id") or 0),
+                "markdown": str(existing.get("body") or ""),
+                "idempotent": True}
+    rows = await _all_findings(store, tid)
+    active = [r for r in rows
+              if str(r.get("status") or "").strip().lower() != "merged"]
+    st = _stats(active)
+    # 有未验证/未证明高/中危候选：这是完成缺口，绝不能生成“未发现高/中危”报告
+    # 来提前收口。保持原门禁行为（继续验证）。
+    if st["hot_candidates"]:
+        return {**base, "reason": "hot_candidates_pending",
+                "hot_candidate_ids": [int(f["id"]) for f in st["hot_candidates"]]}
+    # 有已确认高/中危：走 per-finding report 门禁，不需要 low-only 任务级报告。
+    if st["confirmed_hot"]:
+        return {**base, "reason": "has_confirmed_hot",
+                "confirmed_hot_ids": [int(f["id"]) for f in st["confirmed_hot"]]}
+    try:
+        res = await _generate_assessment_report(
+            store, tid, reason=reason, force=False, write_workspace=False,
+            include_engagement_ledger=False, runtime=True)
+    except Exception as exc:                                 # noqa: BLE001
+        return {**base, "ok": False,
+                "reason": f"runtime_report_failed: {type(exc).__name__}: {exc}"}
+    if not isinstance(res, dict):
+        return {**base, "ok": False, "reason": "runtime_report_invalid"}
+    if res.get("generated"):
+        return {**res, "runtime": True}
+    if str(res.get("reason") or "") in ("not_assessment", "already_generated"):
+        return {**base, "reason": str(res.get("reason"))}
+    return {**base, "ok": bool(res.get("ok", False)),
+            "generated": bool(res.get("generated", False)),
+            "skipped": bool(res.get("skipped", True)),
+            "reason": str(res.get("reason") or "not_generated")}
 
 
 # --------------------------------------------------------------------------- #

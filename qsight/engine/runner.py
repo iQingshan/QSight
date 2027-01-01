@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import json
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -743,7 +744,8 @@ class TaskRunner:
         """P1 自适应预算钩子：把图更新里的轮次/token/正向产出记进任务账本。
 
         成本来自 plan 回传的 round 与 llm_records 汇总；收益来自 worker results
-        （facts/findings，可选 verified/impact）。决策变重时写活动并落盘。
+        （facts/findings，可选 verified/impact）。决策变化时写活动；每个 plan 轮
+        都持久化 adaptive 快照并刷新 tasks.updated_at（facts 只记分、不再清零停滞）。
         """
         ab = getattr(self, "_adaptive", None)
         if ab is None or not isinstance(payload, dict):
@@ -778,14 +780,26 @@ class TaskRunner:
         memo["adaptive_budget"] = ab.state
         if decision in (WRAPUP, STOP):
             memo["converge"] = True
-        if decision != before:
+        _changed = decision != before
+        if _changed:
             await self.store.add_activity(
                 self.task_id, 0, 0, "system", "自适应预算",
                 f"决策={decision}（{ab.state.get('reason')}）"
                 f" tokens={ab.tokens_used}/{ab.token_budget}"
                 f" rounds={ab.rounds} stagnation={ab.stagnation_rounds}",
                 kind="system")
+        # 每个规划轮都持久化一次：快照不再只靠“决策变化/自然收尾”才落盘
+        # （2027-01-01 实测长任务 settings 停在 rounds=24/tokens=40.8M，而实际已 41 轮/48.9M）。
+        # work 阶段只在本轮决策变化时落盘，避免每个 worker 回传都写一次 settings。
+        if node == "plan" or _changed:
             await ab.persist(self.store, memo)
+        if node == "plan":
+            # tasks.updated_at 随规划轮刷新；列表页/值守才能看出任务仍在推进。
+            with contextlib.suppress(Exception):
+                await self.store._exec(
+                    "UPDATE tasks SET updated_at=? WHERE id=?",
+                    (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                     self.task_id))
 
     async def _settle(self) -> None:
         state = await self.graph.aget_state(self.config)

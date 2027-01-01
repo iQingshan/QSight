@@ -137,6 +137,21 @@ _SOURCE = (
     r"data[\s_\-]?flow|sink|grep|源码|源码审计|审计|数据流|过滤点|文件:行|file:line",
 )
 
+#: URL / 绝对路径目标（含无 scheme 的 host/path）。它们里面的 `.php`/`.js` 是
+#: 目标端点后缀，不是"源码/数据流"信号；参数发散意图曾因此被误推 source_audit。
+_URL_OR_PATH_RE = re.compile(
+    r"(?i)\b(?:https?|wss?|ftp)://[A-Za-z0-9._~%:/?#\[\]@!$&'()*+,;=-]+"
+    # 无 scheme 的 host/path：必须带路径斜杠，避免把 `src/app.py` 之类的
+    # 工作区文件名误当域名剥掉。
+    r"|\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?/[A-Za-z0-9._~%:/?#\[\]@!$&'()*+,;=-]*"
+    r"|(?<![\w.-])/[A-Za-z0-9._~%:/?#\[\]@!$&'()*+,;=-]+"
+)
+
+
+def _strip_url_targets(text: str) -> str:
+    """Strip URL/path targets before matching source-code signals."""
+    return _URL_OR_PATH_RE.sub(" ", str(text or ""))
+
 # --------------------------------------------------------------------------- #
 # specialist domain signals (semantic only; no benchmark family codes)
 # --------------------------------------------------------------------------- #
@@ -342,7 +357,8 @@ def recommend_tools(
             "template_probe", "http_request", "template_render",
             "模板/渲染信号：用 template_probe 发算术指纹探针确认求值 vs 反射，"
             "不要手写模板猜测"), available)
-    if _has(text, _SOURCE):
+    # `.php` / `.js` 等出现在 URL/路径目标里时不是源码信号；先剔除目标再判 _SOURCE。
+    if _has(_strip_url_targets(text), _SOURCE):
         return _resolve(_make(
             "source_audit", "read_file", "source_audit",
             "源码/数据流信号：用 source_audit 定位输入到 sink 的候选，"

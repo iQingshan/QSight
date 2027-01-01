@@ -119,7 +119,12 @@ ROLES: dict[str, dict[str, Any]] = {
                   "graph_walk",
                   "probe_matrix", "probe_variants", "probe_many", "session_open", "session_send",
                   "session_list", "record_credential", "http_request", "read_file",
-                  "identity_action", "identity_matrix"),
+                  "identity_action", "identity_matrix",
+                  # Campaign V2 deterministic batch / authz experiment intents are
+                  # classified as coverage_manager (覆盖/入口/矩阵/身份对照).  These
+                  # tools must be on the role surface or the runtime role guard
+                  # rejects every campaign_v2_batch call (12/12 observed).
+                  "campaign_v2_batch", "run_authz_experiment"),
     },
     "worker": {"name": "执行者", "prompt": "", "tools": ()},
 }
@@ -262,7 +267,8 @@ REQUIRED_TOOLS: dict[str, tuple[str, ...]] = {
     "source_auditor": ("source_audit", "read_file", "grep_file", "apk_inspect", "bin_inspect"),
     "api_tester": ("probe_api", "probe_matrix", "probe_format", "identity_action"),
     "coverage_manager": ("identity_action", "identity_matrix", "probe_matrix", "probe_many",
-                         "harvest_frontend", "discover_endpoints"),
+                         "harvest_frontend", "discover_endpoints",
+                         "campaign_v2_batch", "run_authz_experiment"),
 }
 
 

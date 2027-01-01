@@ -317,7 +317,7 @@ def test_budget_config_defaults_are_safe() -> None:
     assert f["task_token_budget"].default == 0
     assert f["task_max_llm_calls"].default == 0
     assert f["task_timeout_s"].default == 0
-    assert f["adaptive_stop_action"].default == "converge"   # 默认只收口，不硬停
+    assert f["adaptive_stop_action"].default == "stop"       # 默认：停滞 8 轮以 budget_exhausted 收口
     assert f["task_budget_hard"].default is False
     assert f["worker_tool_routing"].default == "hints"
     assert f["worker_terminal_early_stop"].default is True

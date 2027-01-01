@@ -42,6 +42,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import hashlib
@@ -54,7 +55,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Iterable, Mapping
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from qsight.core import state_keys as _sk
 from qsight.security.fence import redact as _redact
@@ -207,7 +208,9 @@ class SafetyLimits:
     """围栏阈值。可由 `Settings` 的 ``safety_*`` 字段（QS_SAFETY_* 环境变量）覆盖。"""
 
     enabled: bool = True
-    autonomy: str = "high"
+    #: 默认 balanced：所有 destructive 都需显式 scoped grant；high 仅作为兼容档位，
+    #: 不再自动放行任何破坏性动作（见 `_HIGH_AUTONOMY_ALLOW_KINDS`）。
+    autonomy: str = "balanced"
     write_window_s: float = 180.0
     write_burst: int = 40
     same_target_writes: int = 15
@@ -230,9 +233,9 @@ class SafetyLimits:
 
         enabled = get("safety_fence_enabled", _env_bool("QS_SAFETY_FENCE_ENABLED", True))
         autonomy = str(get("safety_autonomy",
-                           os.environ.get("QS_SAFETY_AUTONOMY", "high")) or "high").strip().lower()
+                           os.environ.get("QS_SAFETY_AUTONOMY", "balanced")) or "balanced").strip().lower()
         if autonomy not in {"high", "balanced", "strict"}:
-            autonomy = "high"
+            autonomy = "balanced"
         return cls(
             enabled=bool(enabled),
             autonomy=autonomy,
@@ -249,6 +252,16 @@ class SafetyLimits:
     @classmethod
     def from_ctx(cls, ctx: Any) -> "SafetyLimits":
         return cls.from_settings(getattr(ctx, "settings", None) if ctx is not None else None)
+
+
+#: high 自主档允许“单对象破坏性动作自动放行”的 kind 白名单。
+#: 安全审计 P0 后为空：特权改密、覆盖、删除、破坏性 bash 等一律需要显式授权；
+#: 以后若确要恢复某类低风险动作，必须逐项加入并补测试，而不是按“非 mass”放行。
+_HIGH_AUTONOMY_ALLOW_KINDS: frozenset[str] = frozenset()
+
+#: 一次调用会在内部发出多个真实请求的工具：破坏性配额按影响对象数计，
+#: 避免“一次 probe_matrix 打 6 个重置请求只算 1 次配额”。
+_OBJECT_QUOTA_TOOLS: frozenset[str] = frozenset({"probe_matrix", "run_authz_experiment"})
 
 
 # --------------------------------------------------------------------------- #
@@ -312,9 +325,17 @@ _PRIVILEGED_RE = re.compile(
     r"(?i)(?:\badmin(?:istrator)?\b|\bsuperuser\b|\bsuper[-_]?admin\b|\broot\b|"
     r"\bsystem\b|\bowner\b|\bmanager\b|\bstaff\b|\boperator\b)"
 )
+#: 登录/会话类端点。OAuth/SSO 的嵌套路径（如
+#: ``/login/oauth2/v2.0/login.json``、``/alimail/auth/login``）同样是认证尝试，
+#: 不能因为路径里有 password 请求体就升级成凭据变更/批量改密。
 _SESSION_PATH_RE = re.compile(
-    r"(?i)/(?:login|signin|sign-in|signout|logout|refresh|oauth(?:/token)?|"
-    r"auth/token|token/refresh|sessions?/refresh)/?$"
+    r"(?i)(?:"
+    r"(?:^|/)(?:login|signin|sign-in|signout|logout|refresh)"
+    r"(?:\.(?:json|php|aspx?|do|action|html?))?$"
+    r"|(?:^|/)oauth2?/(?:[^/]+/)*(?:token|authorize|login|callback)"
+    r"(?:\.(?:json|php|aspx?|do|action|html?))?$"
+    r"|(?:^|/)auth/token$|(?:^|/)token/refresh$|(?:^|/)sessions?/refresh$"
+    r")"
 )
 
 #: 载荷里出现这些片段时，无论 HTTP 方法是什么都按破坏性处理。
@@ -869,9 +890,9 @@ def _assess_http_request(
         # 某些 PHP/老系统允许 GET 触发密码重置（CSRF/GET reset）：带账号 + 新密码
         # 或 SQLi 载荷的 GET/HEAD 重置请求不能再按只读放行。
         _get_user = bool(re.search(
-            r"(?i)(?:^|[?&])(?:username|user|email|account)=", unq))
+            r"(?i)(?:^|[?&\n\r])(?:username|user|email|account)=", unq))
         _get_new = bool(re.search(
-            r"(?i)(?:^|[?&])(?:new_password|newpass|password|passwd)=", unq))
+            r"(?i)(?:^|[?&\n\r])(?:new_password|newpass|password|passwd)=", unq))
         _get_sqli = bool(_SQLI_TAUTOLOGY_RE.search(unq)
                          or _SQLI_STACKED_RE.search(unq))
         if _RESET_RE.search(path) and _get_user and (_get_new or _get_sqli):
@@ -924,7 +945,18 @@ def _assess_http_request(
 
     # 4) POST / PATCH：按路径/体语义细分
     if method in ("POST", "PATCH"):
-        if _SESSION_PATH_RE.search(path) and not _RESET_RE.search(path):
+        # 登录/刷新会话（含 OAuth/SSO 嵌套路径）：不改变账号凭据本身。
+        # 但显式重置/改密语义（reset/forgot/change-password）与 probe_api mode=mass
+        # 注入的角色/权限字段不按会话处理，继续走下面的凭据分支。
+        if (
+            _SESSION_PATH_RE.search(path)
+            and not _RESET_RE.search(path)
+            and not _CRED_BODY_STRONG_RE.search(body[:6000])
+            and not _PRIVILEGED_RE.search(extra[:2000])
+            and not _DELETE_ACTION_RE.search(unq)
+            and not _DELETE_PATH_RE.search(path)
+            and not _OVERWRITE_RE.search(unq)
+        ):
             return mk(
                 Impact.REVERSIBLE,
                 "http_session",
@@ -1373,23 +1405,87 @@ def _classify_identity_matrix(a: Mapping[str, Any]) -> Assessment:
     return _oracle_read_only(_with(worst, target=target, objects=total, mass=False))
 
 
+def _matrix_str_seq(raw: Any, *, limit: int = 8) -> list[str]:
+    """解析 probe_matrix/run_authz_experiment 的 values（list 或字符串形式）。"""
+    got: Any = raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            got = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            try:
+                got = ast.literal_eval(raw)
+            except Exception:  # noqa: BLE001
+                got = [x.strip() for x in raw.split(",") if x.strip()]
+    if isinstance(got, (list, tuple)):
+        out = [str(v) for v in got if v is not None and str(v) != ""]
+    elif got is not None and str(got) != "":
+        out = [str(got)]
+    else:
+        out = []
+    return (out or [""])[:limit]
+
+
+def _matrix_int_seq(raw: Any, *, limit: int = 4) -> list[int]:
+    got: Any = raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            got = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            try:
+                got = ast.literal_eval(raw)
+            except Exception:  # noqa: BLE001
+                got = []
+    if not isinstance(got, (list, tuple)):
+        got = [got] if got is not None else []
+    out: list[int] = []
+    for x in got:
+        try:
+            out.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    return (out or [0])[:limit]
+
+
+def _render_matrix_request(
+    url: str, param: str, value: str, body_tpl: str
+) -> tuple[str, str]:
+    """按 probe_matrix 的真实拼装方式展开一条变体（URL param + body 模板）。"""
+    u = str(url or "")
+    if param and value:
+        sep = "&" if "?" in u else "?"
+        u = f"{u}{sep}{param}={quote(str(value), safe='')}"
+    body = str(body_tpl or "").replace("{{value}}", str(value)).replace("{value}", str(value))
+    return u, body
+
+
 def _classify_probe_matrix(a: Mapping[str, Any]) -> Assessment:
+    """对照矩阵分类。
+
+    关键点（安全审计 P0）：``probe_matrix`` 会按 ``param+values`` 拼 URL、按
+    ``body_tpl`` 渲染每个变体后真实发请求。分类器必须展开这些变体，否则
+    ``GET /password_reset`` + ``body_tpl=username={{value}}&new_password=...``
+    会被误判为只读，内部循环实际执行批量改密（含 admin/root）。
+    """
     url = str(a.get("url") or "")
-    methods = [str(m) for m in (a.get("methods") or []) if str(m).strip()] or ["GET"]
-    values = a.get("values") or [None]
-    identities = a.get("identities") or [0]
+    param = str(a.get("param") or "").strip()
+    raw_methods = [str(m).strip().upper() for m in (a.get("methods") or []) if str(m).strip()]
+    methods = raw_methods[:5] or ["GET"]
+    values = _matrix_str_seq(a.get("values"))
+    identities = _matrix_int_seq(a.get("identities"))
     body_tpl = str(a.get("body_tpl") or "")
     parts: list[Assessment] = []
     mutating = 0
-    for m in methods[:5]:
-        p = _assess_http_request("probe_matrix", m, url, body_tpl, objects=1, mass=False)
-        if p.state_changing:
-            mutating += 1
-        parts.append(p)
+    for m in methods:
+        for v in values:
+            u, body = _render_matrix_request(url, param, v, body_tpl)
+            p = _assess_http_request("probe_matrix", m, u, body, objects=1, mass=False)
+            if p.state_changing:
+                mutating += 1
+            parts.append(p)
     worst = _worst(parts)
     if worst.state_changing:
         _sqli_vals = [
-            str(v) for v in (values or []) if v is not None
+            str(v) for v in values if v is not None
             and (_SQLI_TAUTOLOGY_RE.search(unquote(str(v)))
                  or _SQLI_STACKED_RE.search(unquote(str(v))))]
         if _sqli_vals:
@@ -1406,11 +1502,17 @@ def _classify_probe_matrix(a: Mapping[str, Any]) -> Assessment:
             )
     if worst.impact is Impact.READ_ONLY:
         return worst
-    total = max(1, mutating * max(1, len(values)) * max(1, len(identities)))
+    # mutating 已是“会改状态的 (method × value) 变体数”，再乘身份数即最坏请求数。
+    total = max(1, mutating * max(1, len(identities)))
     target = _http_target(worst.method, url)
     if worst.impact is Impact.DESTRUCTIVE:
+        cred_like = worst.kind in (
+            "credential_change", "privileged_credential_change", "mass_credential_change",
+        )
+        kind = "mass_credential_change" if (cred_like and total > 1) else worst.kind
         return _with(
-            worst, target=target, objects=max(worst.objects, total if worst.mass else worst.objects),
+            worst, kind=kind, target=target,
+            objects=max(worst.objects, total if (worst.mass or total > 1) else worst.objects),
             mass=(total > 1 or worst.mass), state_changing=True,
             summary=f"对照矩阵：写方法 × {max(1, len(values))} 值 × {max(1, len(identities))} 身份",
             reasons=tuple(dict.fromkeys(list(worst.reasons) + [f"矩阵写请求最多 {total} 次"])),
@@ -2864,6 +2966,74 @@ def _reauth_username(args: Any) -> str:
     return ""
 
 
+_CANARY_NAME_RE = re.compile(
+    r"(?i)(?:^|[_\-.])canary(?:[_\-.]|$)|^canary|qsight[_-]?(?:test|canary)|(?:test|probe)[_-]?canary"
+)
+
+
+def _canary_object_key(a: Assessment, args: Any) -> str:
+    """返回凭据变更的目标账号（用于按对象计 canary/重复次数）。"""
+    name = _reauth_username(args or {})
+    if not name:
+        for x in a.object_ids or ():
+            s = str(x or "").strip()
+            if not s or "/" in s or "." in s:
+                continue
+            if s.lower() in {
+                "password_reset", "password_reset.php", "reset.php", "forgot",
+                "forgot-password", "password_reset_password", "reset_password",
+                "change_password", "change-password", "login", "login.json",
+            }:
+                continue
+            name = s
+            break
+    return name.strip().lower()[:80]
+
+
+def _canary_name_ok(name: str) -> bool:
+    return bool(name and _CANARY_NAME_RE.search(name))
+
+
+async def _canary_owned(store: Any, task_id: str, name: str) -> bool:
+    """判断目标账号是否是自建 canary。
+
+    只有显式 canary 命名（用户名含 canary）或注册来源（label/source/meta 含
+    register/canary）才按 canary 自动放行；真实/未知账号必须走审批。
+    这是启发式而非强身份证明，后续应改为显式 canary 登记表。
+    """
+    if _canary_name_ok(name):
+        return True
+    if not name or store is None or not task_id:
+        return False
+    fetch = getattr(store, "_fetchall", None)
+    if fetch is None:
+        return False
+    try:
+        rows = await fetch(
+            "SELECT label, source, meta FROM credentials WHERE task_id=?"
+            " AND lower(COALESCE(username,''))=lower(?)",
+            (task_id, name),
+        )
+    except Exception:  # noqa: BLE001 - 取不到归属信息时按非 canary（fail-closed）
+        return False
+    for row in rows or []:
+        try:
+            label = str(row["label"] or "")
+            source = str(row["source"] or "")
+            meta = str(row["meta"] or "")
+        except Exception:  # noqa: BLE001
+            try:
+                label = str(row.get("label") or "")
+                source = str(row.get("source") or "")
+                meta = str(row.get("meta") or "")
+            except Exception:  # noqa: BLE001
+                continue
+        blob = f"{label} {source} {meta}".lower()
+        if "canary" in blob or "register" in blob or "自动注册" in blob:
+            return True
+    return False
+
+
 async def preflight(
     ctx: Any,
     tool: str,
@@ -2918,7 +3088,12 @@ async def preflight(
             grants = _load_grants(await store.get_setting(grants_key(tid), []))
             _prune_state(state, now, lim)
             _prune_grants(grants, now)
-            fp = state["fingerprints"].setdefault(a.fingerprint, {
+            # 凭据变更的 canary/重复计数按“对象账号”分离：新自建 canary 不再被
+            # 其它账号（test/zhangwei/旧 canary）耗尽的计数误伤；真实账号也不会
+            # 因换了端点/工具就获得新的 canary 额度。
+            _canary_key = _canary_object_key(a, args) if a.impact is Impact.CREDENTIAL_CHANGING else ""
+            _fp_key = f"canaryobj:{_canary_key}" if _canary_key else a.fingerprint
+            fp = state["fingerprints"].setdefault(_fp_key, {
                 "executed": 0, "denied": 0, "canary": 0, "first_ts": now, "last_ts": 0.0,
                 "kind": a.kind, "tool": a.tool, "target": _redact(a.target)[:200],
             })
@@ -2933,6 +3108,9 @@ async def preflight(
             recent_total = sum(max(1, int(w.get("n") or 1)) for w in recent)
             recent_same = sum(max(1, int(w.get("n") or 1)) for w in recent if w.get("fp") == a.fingerprint)
             units = max(1, int(a.objects or 1))
+            # 多请求工具（probe_matrix/run_authz_experiment）按实际影响对象数计配额；
+            # 其余工具维持“一次调用=一个动作”，避免改变既有语义。
+            quota_units = units if a.tool in _OBJECT_QUOTA_TOOLS else 1
 
             async def _block(effect: str, reason: str, *, note: str = "") -> FenceDecision:
                 fp["denied"] = int(fp.get("denied") or 0) + 1
@@ -2948,10 +3126,12 @@ async def preflight(
 
             async def _allow_with(effect: str, reason: str, *, message: str = "",
                                   grant_id: str = "", event: bool = True) -> FenceDecision:
-                fp["executed"] = int(fp.get("executed") or 0) + 1
+                fp["executed"] = int(fp.get("executed") or 0) + int(quota_units)
                 fp["last_ts"] = now
                 if a.impact is Impact.DESTRUCTIVE:
-                    state["destructive_executed"] = int(state.get("destructive_executed") or 0) + 1
+                    state["destructive_executed"] = (
+                        int(state.get("destructive_executed") or 0) + int(quota_units)
+                    )
                 _add_write(state, now, a, units, lim)
                 event_id = ""
                 if event:
@@ -2985,9 +3165,17 @@ async def preflight(
                         note="绝对上限：同一破坏性动作最多执行 "
                              f"{lim.max_destructive_repeat} 次；即使重新授权也不再放行，请换最小证明方式。",
                     )
-                # 高自主档：单对象、非 mass 的破坏性动作按配额自主放行，
-                # 保留 Agent 端到端验证能力；批量/多对象/凭据 mass 仍必须审批。
-                if lim.autonomy == "high" and not a.mass and units <= 1:
+                # 高自主档不再自动放行“单对象破坏性动作”。历史实现会在这里
+                # 放行 privileged_credential_change（admin/root 改密）与 PUT 覆盖，
+                # 导致真实任务在无审批下成功改密 11 次（安全审计 P0）。
+                # 仅 `_HIGH_AUTONOMY_ALLOW_KINDS` 中显式登记的低风险 kind 可自主；
+                # 默认白名单为空，即 high 也需 scoped grant。
+                if (
+                    lim.autonomy == "high"
+                    and not a.mass
+                    and units <= 1
+                    and a.kind in _HIGH_AUTONOMY_ALLOW_KINDS
+                ):
                     if recent_total + units > lim.write_burst:
                         return await _block("write_burst", "write_burst")
                     if recent_same + units > lim.same_target_writes:
@@ -3037,6 +3225,17 @@ async def preflight(
                         "approved", "scoped_grant",
                         message=f"授权 {grant.get('id')} 覆盖凭据变更（已用 {used}/{grant.get('max_actions')}）",
                         grant_id=str(grant.get("id") or ""), event=True,
+                    )
+                # 单对象 canary 仅限自建 canary：用户名显式含 canary，或凭据来源
+                # 证明是注册创建（register/canary 标记）。真实既有账号（例如通过
+                # SQLi 提取出的 users 表账号）与未知账号不得按 canary 自动放行。
+                if not await _canary_owned(store, tid, _canary_key):
+                    return await _block(
+                        "approval_required", "non_canary_credential_change",
+                        note=("单对象 canary 仅限自建 canary（用户名含 canary，或由注册流程创建）；"
+                              "真实/未知账号的凭据变更需操作员显式审批："
+                              f"tool={a.tool} action={a.kind} target={a.target} "
+                              f"object_ids={list(a.object_ids[:4])}"),
                     )
                 if int(fp.get("canary") or 0) >= lim.max_canary_repeat:
                     # 环境重置/会话失效后的“重新认证 canary”：仅当该账号已有

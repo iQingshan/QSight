@@ -159,13 +159,18 @@ async def ensure_next_batch_intent(store: Any, task_id: str, world: dict[str, An
         summary = (f"Campaign V2 批量基线 {t['id']}：用 probe_many 批量请求 {len(t['endpoints'])} 个入口"
                    f"（匿名，no auto credential），记录状态/长度/指纹，标出新入口/异常。"
                    "直接调用 campaign_v2_batch() 即可。")
-        payload_extra = {"urls": t["endpoints"], "preferred_tool": "campaign_v2_batch"}
+        payload_extra = {"urls": t["endpoints"], "preferred_tool": "campaign_v2_batch",
+                         # 显式角色：摘要里的“入口/批量基线”会被 infer_role 判为
+                         # coverage_manager；campaign_v2_batch 已加入该角色工具面，
+                         # 这里不再落无效的 role="evidence" 让推断重新决定。
+                         "role": "coverage_manager"}
     elif kind == "authz":
         summary = (f"Campaign V2 身份/对象差分 {t['id']}：对 {t['endpoints'][0][:120]} 调 probe_matrix，"
                    f"身份 {t.get('identities')}；匿名必须 anonymous=true；离群行原文复核。"
                    "直接调用 campaign_v2_batch() 即可。")
         payload_extra = {"matrix_url": t["endpoints"][0], "identities": t.get("identities") or [0],
-                         "preferred_tool": "campaign_v2_batch"}
+                         "preferred_tool": "campaign_v2_batch",
+                         "role": "coverage_manager"}
     else:
         summary = (f"Campaign V2 影响验证 {t['id']}：对 finding #{t.get('finding_id')} 做最小复现 + impact 升级；"
                    "机械重放优先，证据原文写回。")

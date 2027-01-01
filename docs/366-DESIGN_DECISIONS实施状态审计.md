@@ -1,14 +1,14 @@
 # docs/366 · DESIGN_DECISIONS 实施状态审计
 
 > 日期：2027-01-01  
-> 对应：[DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md) D1–D40  
+> 对应：[DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md) D1–D43  
 > 口径：**✅ 已落地** = 有代码/测试/真实接线；**🟡 部分落地** = 主路径已实现但存在明确未完成项；**⏸ 未做** = 本轮只记录方向，未实现。  
 > 说明：`DESIGN_DECISIONS.md` 是决策日志，不等于“全部功能已完成清单”。本审计把“决定”与“实现状态”分开，避免把灰度原型写成已完成。
 
 ## 1. 总览
 
-- 决策总数：**40**（D1–D40）
-- ✅ 已落地：**26**
+- 决策总数：**43**（D1–D43）
+- ✅ 已落地：**29**
 - 🟡 部分落地：**13**
 - ⏸ 未做：**1**（D8）
 - 本轮新增执行结论：**D38 通用运行时禁止目标/基准特化**，并清理了 2 处目标专用运行时逻辑和若干目标/任务特定注释。
@@ -30,7 +30,7 @@
 | D11 | 安全边界不为 benchmark 让路 | ✅ | 未为了 XBOW/TSecBench 放宽 scope、审批、safety fence；严格证据门禁默认关而不是对 benchmark 开 |
 | D12 | MCP/外部编排优先，A2A/computer-use 暂缓 | 🟡 | MCP 只读工具、REST API、Python SDK 已落地；**A2A、computer-use 未做（按决定暂缓）** |
 | D13 | 强规划/强验证 + 便宜执行；成本归因 | ✅ | 既有 `model_routing.py`、`role_detail`、RunScorecard 已在；本轮未改模型路由策略，只接入状态总览 |
-| D14 | 根目录维护决策日志 | ✅ | D1–D40 持续记录，含替代方案与理由 |
+| D14 | 根目录维护决策日志 | ✅ | D1–D43 持续记录，含替代方案与理由 |
 | D15 | RunScorecard proof-backed 主口径；time-to-verified 事件源 | ✅ | 前一提交已落地并测试；真实任务复算 414s |
 | D16 | 全局验证配额 + 否定后新证据 | ✅ | 前一提交已落地并测试（`test_verify_loop` 等） |
 | D17 | 能力账本 fail-closed | ✅ | 前一提交已落地（proof_level/quotes/Proof 元数据绑定） |
@@ -57,6 +57,9 @@
 | D38 | 通用运行时禁止目标/基准特化；XBOW 隔离在 bench | ✅ | 移除 Tide@2026 兜底、TideSec 登录页特化、清理目标 IP 注释；新增 `test_generic_runtime_hygiene.py`；运行时无 XBOW 分支（`frontier_status` 展示文案除外） |
 | D39 | 验证意图独立通道，不占探索/利用 worker 槽 | ✅ | `scheduling_lanes.py`、独立 verify 信号量/host 闸门、lane-aware plan/refill/drain、`lane_limits` claim、排队不持端点锁；默认开、可回退；测试 4 项 |
 | D40 | 合并/反证保持极性、类别与证据作用域；误伤恢复只认 Proof 证书 | ✅ | `finding_merge.py` 极性/CSRF 拆分与 canonical 选择；`contradiction.py` 自有复核时间、跨族隔离、404 路径绑定、takeover 凭据绑定、忽略维护标记；`findings.py` 合并保留 canonical 验证绑定；`finding_proof_restore.py` dry-run/备份/幂等/审计；回归 17 项；修复真实任务 `t_1a2d0c77ba7` |
+| D41 | 评估收口可满足：负向 finding 不要求正向报告，low-only 报告在运行路径生成 | ✅ | `assessment_report_gate` 排除负向；`ensure_runtime_assessment_report` + `assessment-runtime` knowledge；`check_completion`/collect/finalize 门禁前生成；全 proven 不再补派拆目标；assessment 的 invite/initial 不再作硬 pass-line；测试 8 项 |
+| D42 | 通用评估作用域与安全默认：任务资产隔离、benchmark-only off-task、balanced 档与矩阵展开 | ✅ | `context_capsule` task_assets+scope 过滤；`hypotheses` off-task 仅 bench/flag；`safety_autonomy` 默认 balanced、high 零特权自动放行；probe_matrix 展开与对象配额；canary 对象/归属；OAuth 会话识别；测试 21 项 |
+| D43 | 成本与门禁一致性：fact 不清零停滞、默认 stop、自动派单收敛、finish_intent 真阻断、报告随状态同步 | ✅ | adaptive 仅 finding/verified/impact 清停滞；默认 stop；每轮快照/updated_at；自动派单收敛/404 族过滤/全 proven 仅保留报告类；finish_intent ok=0、tool_runs ok=1、campaign 角色、.php URL 排除；负向报告失效；merged verified total 口径；测试 34 项 |
 
 ## 3. “没做”的清单与原因
 
@@ -108,7 +111,7 @@ QSight 的 `bench`/`flag` 是产品既有的 CTF/平台模式（TSecBench 等）
 ## 5. 验证
 
 - 通用性测试与受影响回归：`test_generic_runtime_hygiene.py`、`test_contradiction.py`、`test_credential_hygiene.py`、`test_verify_session.py`、`test_verify_takeover.py` → **88 passed**。
-- 清理后的全量回归：**646 passed**；D39 验证通道加入后 **650 passed**；D40 合并/反证修复与证书恢复后 **667 passed**（`python -m pytest tests -q`，126.29s）。
+- 清理后的全量回归：**646 passed**；D39 验证通道加入后 **650 passed**；D40 合并/反证修复与证书恢复后 **667 passed**；D41–D43 运行审计修复后 **730 passed**（`python -m pytest tests -q`，127.96s）。
 - 运行时目标/基准卫生扫描：`qsight/` 无 Tide@2026/TideSec/122.51.19.64/Bk@2024/DbBak-DoNotUse；core/graphs/engine/db/api 无 XBOW 引用（仅 `frontier_status.py` 展示文案）。
 - 说明：此审计只改通用运行时卫生与文档，**没有重启服务**，避免打断正在运行的新任务 `t_1a2d0c77ba7`；下次重启后清理生效。
 

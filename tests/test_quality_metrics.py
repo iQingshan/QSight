@@ -54,6 +54,11 @@ def test_quality_metrics_counts_proof_coverage_and_unbacked_takeover():
     assert res["verified_claim_downgrades"] == 1
     assert res["tokens_per_verified"] == 500
     assert res["tokens_per_proof_verified"] == 500
+    # Merged verified rows are not independent findings, but their verification
+    # work must remain visible under a separate total-scope metric.
+    assert res["verified_merged_proof_backed"] == 1
+    assert res["verified_total_proof_backed"] == 3
+    assert res["tokens_per_verified_total"] == round(1000 / 3)
 
 
 def test_quality_metrics_accepts_verified_admin_and_detects_missing_quotes():

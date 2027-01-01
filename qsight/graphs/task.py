@@ -49,6 +49,123 @@ from qsight.core import terminal_semantics as _tsem
 from qsight.graphs import finding_pipeline as _fp
 
 
+def _goals_all_proven(ov: Any) -> bool:
+    """``overview.goals`` 非空且全部 proven；空 goals 不算（那是“缺目标”，不是完成）。"""
+    try:
+        goals = list(getattr(ov, "goals", None) or [])
+    except Exception:
+        return False
+    return bool(goals) and all(
+        str(getattr(g, "state", "") or "") == "proven" for g in goals)
+
+
+_CLOSURE_INTENT_RE = re.compile(
+    r"报告|report|收口|结论|交付|汇总|final|收尾|闭环|覆盖缺口|缺口清单", re.I)
+
+
+async def _auto_dispatch_blocked(ctx: Any, store: Any, task_id: str, *,
+                                ov: Any = None) -> bool:
+    """确定性自动派单是否应停：收口收敛中，或所有目标已 proven。
+
+    * ``task_memo["converge"]`` 是 adaptive/预算收敛信号（planner 仍可按
+      ``_converge_cap`` 限流派 1 条收口意图）；
+    * 目标全 proven 后探索/参数/覆盖/authz/campaign 自动派单不再产生新方向，
+      避免“目标已证明但完成门禁暂未放行”时自动派单把任务重新拖回空转。
+
+    只抑制“自动派单”，不改变 LLM planner 自身的收口/恢复路径；读取失败时
+    fail-open（返回 False），避免一次 DB 抖动把覆盖派单整体静默关掉。
+    """
+    memo = (getattr(ctx, "extra", None) or {}).get("task_memo")
+    if isinstance(memo, dict) and memo.get("converge"):
+        return True
+    if ov is None:
+        try:
+            ov = await store.overview(task_id, focus=True)
+        except TypeError:
+            with contextlib.suppress(Exception):
+                ov = await store.overview(task_id)
+        except Exception:
+            return False
+    return _goals_all_proven(ov)
+
+
+def _path_family_key(path: Any) -> str:
+    """把入口路径归到“族”：目录族（/ops/*）或根级文件词的归一化词干。"""
+    raw = str(path or "").strip()
+    if "://" in raw:
+        rest = raw.split("://", 1)[1]
+        raw = "/" + rest.split("/", 1)[1] if "/" in rest else "/"
+    raw = raw.split("?", 1)[0].split("#", 1)[0].strip()
+    if not raw:
+        return ""
+    p = raw.rstrip("/") or "/"
+    if p == "/":
+        return "root"
+    if "/" in p[1:]:
+        return "dir:" + p.rsplit("/", 1)[0].lower() + "/"
+    stem = p[1:].lower()
+    for ext in (".php", ".html", ".htm", ".asp", ".aspx", ".jsp", ".js", ".py"):
+        if stem.endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    return "stem:" + stem.replace("_", "").replace("-", "")
+
+
+async def _filter_param_sweep_paths(store: Any, task_id: str,
+                                    paths: Sequence[str]) -> list[str]:
+    """过滤掉已确认 404 的假路由/族，避免对每个 .php 兄弟路径继续“参数发散”。
+
+    规则（只依据 exchanges 真实观测，不按目标/题面特判）：
+    * 路径出现过 2xx/3xx → 保留（可能是真入口）；
+    * 路径只有 404、没有 2xx/3xx → 封闭，跳过；
+    * 路径未直接观测，但同族（/ops/*、归一化词干）已有 404 且无 2xx/3xx → 跳过；
+    * 无观测数据 → 保留（不因未知而误杀）。
+    """
+    cand = [str(p) for p in (paths or []) if str(p or "").strip()]
+    if not cand:
+        return []
+    rows: list[Any] = []
+    try:
+        rows = list(await store._fetchall(
+            "SELECT path, status, COUNT(*) n FROM exchanges WHERE task_id=?"
+            " GROUP BY path, status", (task_id,)) or [])
+    except Exception:
+        return cand
+    ok_paths: set[str] = set()
+    nf_paths: set[str] = set()
+    fam_ok: set[str] = set()
+    fam_nf: set[str] = set()
+    for r in rows:
+        try:
+            path = str(r["path"] or "")
+            status = int(r["status"] or 0)
+        except Exception:
+            continue
+        if not path:
+            continue
+        fam = _path_family_key(path)
+        if 200 <= status < 400:
+            ok_paths.add(path)
+            fam_ok.add(fam)
+        elif status == 404:
+            nf_paths.add(path)
+            fam_nf.add(fam)
+    out: list[str] = []
+    for p in cand:
+        fam = _path_family_key(p)
+        if p in ok_paths:
+            out.append(p)
+        elif p in nf_paths:
+            continue
+        elif fam in fam_ok:
+            out.append(p)
+        elif fam in fam_nf:
+            continue
+        else:
+            out.append(p)
+    return out
+
+
 async def _shared_todo_context(store: Any, task_id: str, settings: Any) -> str:
     """planner 的只读“共享 todo + 攻击链”块（flag 关闭时返回空串）。"""
     if not bool(getattr(settings, "shared_todo_enabled", True)):
@@ -387,6 +504,8 @@ async def expire_stale_intents(store: Any, task_id: str, ttl_min: int) -> int:
     import datetime as _dtm
 
     cut = (_dtm.datetime.now(_dtm.timezone.utc) - _dtm.timedelta(minutes=ttl)).isoformat()
+    cut_epoch = (_dtm.datetime.now(_dtm.timezone.utc)
+                 - _dtm.timedelta(minutes=ttl)).timestamp()
     reason = f"过期：超过 {ttl} 分钟未被派发（生成快于消化）"
     row = await store._fetchone(
         "SELECT COUNT(*) c FROM exploration_nodes WHERE task_id=? AND kind='intent'"
@@ -399,6 +518,37 @@ async def expire_stale_intents(store: Any, task_id: str, ttl_min: int) -> int:
         " detail=CASE WHEN detail IS NULL OR detail='' THEN ? ELSE detail || '｜' || ? END,"
         " updated_at=? WHERE task_id=? AND kind='intent' AND state='open' AND created_at < ?",
         (reason, reason, _now(), task_id, cut))
+    # 运行中意图的租约已过期（进程重启/worker 丢失）时也要收口：否则会长期挂着
+    # running，既误导 planner “还有人在做”，也可能拖住 collect/finalize。
+    # 只处理 payload 中带显式 lease_until 且已过期的行；不碰当前活跃租约。
+    stale_running: list[int] = []
+    try:
+        rows = await store._fetchall(
+            "SELECT id,payload FROM exploration_nodes WHERE task_id=? AND kind='intent'"
+            " AND state='running'", (task_id,)) or []
+        for r in rows:
+            try:
+                p = json.loads(r["payload"] or "{}")
+                lu = float(p.get("lease_until") or 0)
+            except Exception:
+                continue
+            if lu and lu < cut_epoch:
+                stale_running.append(int(r["id"]))
+    except Exception:
+        stale_running = []
+    if stale_running:
+        reason_r = f"过期：running 租约已过期超过 {ttl} 分钟（worker 已丢失）"
+        q = ",".join("?" * len(stale_running))
+        await store._exec(
+            "UPDATE exploration_nodes SET state='expired',"
+            " detail=CASE WHEN detail IS NULL OR detail='' THEN ? ELSE detail || '｜' || ? END,"
+            f" updated_at=? WHERE task_id=? AND kind='intent' AND state='running' AND id IN ({q})",
+            (reason_r, reason_r, _now(), task_id, *stale_running))
+        await store.add_activity(
+            task_id, 0, 0, "system", "清理过期 running 意图",
+            f"租约已过期的运行中意图：{', '.join('#' + str(x) for x in stale_running)}",
+            kind="system")
+        n += len(stale_running)
     return n
 
 
@@ -1487,6 +1637,9 @@ async def _dispatch_coverage(ctx: Any, store: Any, task_id: str, *, deep: bool =
     from qsight.core import coverage as _cov
     from qsight.core import engagement as _eng
 
+    # 收敛/目标全 proven：不再自动铺新面（参数发散/端点补齐/同模式横向/登录剧本都停）。
+    if await _auto_dispatch_blocked(ctx, store, task_id):
+        return 0
     # docs/257 P0-1：benchmark 也要吃覆盖派单（此前整段 return 0，authz/凭据/会话/登录/
     # 参数/端点/升级/前端/前缀在评测里全被禁用 → 覆盖面靠模型自觉）
     g = await _cov.gaps(store, task_id)
@@ -1538,6 +1691,8 @@ async def _dispatch_coverage(ctx: Any, store: Any, task_id: str, *, deep: bool =
             if m.get("baseline") and not m.get("params") and len(str(p).strip("/")) >= 3
             and not str(p).lower().endswith((".js", ".css", ".png", ".ico", ".html"))
             and not p.lower().startswith("/login") and not p.lower().startswith("/auth")][:6]
+    if need:
+        need = await _filter_param_sweep_paths(store, task_id, need)
     if not deep and need and await _open("参数发散") == 0:
         with contextlib.suppress(Exception):
             p0 = need[0]
@@ -2235,6 +2390,16 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         # planner 用裁剪过的态势：只给"与未证明目标相关 + 最近"的事实，避免 prompt 膨胀
         ov = await store.overview(task_id, focus=True)
         rnd = int(state.get("round", 0)) + 1
+        # 收敛/全目标 proven：确定性自动派单（覆盖/参数/authz/监督/链/补位）全部停；
+        # LLM planner 仍受 _converge_cap 限流，并保留“报告/收口”类收尾动作。
+        _goals_proven_only = _goals_all_proven(ov)
+        if _goals_proven_only:
+            # LLM planner may still propose new exploration despite all goals
+            # proven.  Put it into converge mode (cap 1) and, in the item loop,
+            # keep only report/closure work; otherwise cooldown rounds turn
+            # into fresh scans and the task never reaches terminal state.
+            ctx.extra.setdefault("task_memo", {})["converge"] = True
+        _auto_stop = await _auto_dispatch_blocked(ctx, store, task_id, ov=ov)
         # docs/262：超过 deep_mode_round 轮 → 深度模式（停广度、保验证/链、强制换假设类）
         _deep = int(state.get("round", 0)) >= int(getattr(settings, "deep_mode_round", 2) or 2)
         # docs/343/345：planner 本轮 0 条可派发意图不是任务终态。
@@ -2410,7 +2575,8 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             from qsight.core import goal_engine as _ge
             from qsight.core import workflows as _wf
 
-            await _ge.ensure_chain_goals(store, task_id)
+            if not _auto_stop:
+                await _ge.ensure_chain_goals(store, task_id)
             _proj = await _elog.project(store, task_id)
             _ptxt = _elog.render(_proj, goal_limit=6)
             if _ptxt:
@@ -2989,7 +3155,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                                f"- {sup['advice']}")
                     # docs/177 D14：监督建议不能只写进 prompt（实测采纳率 3%）。
                     # 判定"方向偏离"时由系统**代派**一条意图，否则建议等于没说。
-                    if sup.get("aligned") is False:
+                    if sup.get("aligned") is False and not _auto_stop:
                         with contextlib.suppress(Exception):
                             from qsight.core import state_keys as _sk2
 
@@ -3720,6 +3886,12 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             summary = str(item.get("summary") or "").strip()
             if not summary or summary in existing:
                 continue
+            if _goals_proven_only and not _CLOSURE_INTENT_RE.search(summary):
+                await store.add_activity(
+                    task_id, 0, 0, "planner", "目标已全部证明，跳过新探索意图",
+                    f"{summary[:140]}（全目标 proven；只保留报告/收口类动作）",
+                    kind="planner")
+                continue
             # docs/359 P1-2: target+endpoint+parameter+method+technique+evidence_gap.
             # Active duplicates and blocked/closed directions are not requeued.
             _dkey = _idp.key_from_item(item, summary)
@@ -4025,8 +4197,8 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                   # 就直接收尾，flag 一个没拿。真正的信号只有"本轮 plan 是否为空 + 目标是否已证明"。
                   goals_open = [g for g in ov.goals if g.state != "proven"]
                   target = (str(goals_open[0].text)[:110] if goals_open else str(goal)[:110])
-                  if not goals_open:
-                      # 没有目标节点 = 收尾拦截无处可派 → 任务必然 goals_unmet 结束。
+                  if not ov.goals:
+                      # **真正没有目标节点** = 收尾拦截无处可派 → 任务必然 goals_unmet 结束。
                       # 实测 b-01（从上一轮继承的老任务）：41 轮后卡在这里，
                       # 平台进度才 1/4 就直接收工。先派一条"把目标写清楚"的意图。
                       summary = (f"本任务缺少可判定的目标：先把总目标「{str(goal)[:80]}」"
@@ -4042,6 +4214,22 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                       await store.add_activity(
                           task_id, 0, 0, "planner", "补派：先立目标",
                           f"goals=0 → #{iid3}", kind="planner")
+                  elif not goals_open:
+                      # 区分“真缺目标”与“目标已全部证明”：后者不需要再补派
+                      # “拆目标/立目标”意图。旧实现把 goals_open 为空一律当成
+                      # goals=0，导致 t1 在 10/10 goals proven、只剩收口门禁/
+                      # 冷却时仍反复补派“本任务缺少可判定的目标”（#1339 类），
+                      # 既浪费一轮，又让 worker 重新拆目标/改目标状态。
+                      note = (note + "；目标已全部证明，不再补派「拆目标」意图").strip("；")
+                      _seen_note = await store._fetchone(
+                          "SELECT COUNT(*) c FROM activity WHERE task_id=?"
+                          " AND title='目标已全部证明，不补派拆目标'", (task_id,))
+                      if int((_seen_note["c"] if _seen_note else 0) or 0) == 0:
+                          await store.add_activity(
+                              task_id, 0, 0, "planner", "目标已全部证明，不补派拆目标",
+                              f"goals={len(ov.goals)} 全部 proven、无 open goal；"
+                              "是否结束由收口门禁/冷却决定，不再新增“拆目标”意图。",
+                              kind="planner")
                   if goals_open:
                       # 兜底句必须**带上当前进展**，否则每轮生成的文本一模一样：
                       # 既查不出重复（b-01 插了 35 条），也无法体现"这次比上次多知道什么"。
@@ -4099,7 +4287,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         # b-01 反复死在这：换维度派的文本与历史完全相同 → dedupe 命中旧 id →
         # 其 state 已 completed → 不 append → 0 条 → 结束。
         # 这里用"带序号"的总结强制派一条（不 dedupe，天然唯一）。
-        if not plan_items and not _budget_stop:
+        if not plan_items and not _budget_stop and not _auto_stop:
             seq = 1
             with contextlib.suppress(Exception):
                 _cnt = await store._fetchone(
@@ -4231,7 +4419,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             # 不自动派“影响验证/flag 收口”；只保留高/中/危或直接安全相关的。
             _vrow = [r for r in (_vrow_all or [])
                      if _ge_sec_v.finding_actionable(dict(r))]
-            if _vrow:
+            if _vrow and not _auto_stop:
                 _has_flag = await store._fetchone(
                     "SELECT COUNT(*) n FROM flag_candidates WHERE task_id=?", (task_id,))
                 _hn = int((_has_flag or {"n": 0})["n"] or 0)
@@ -4276,36 +4464,39 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
 
         # ---- 链推进（docs/197 P0-1）：确定性派单，不花 LLM ----------------
         with contextlib.suppress(Exception):
-            _made = await _dispatch_chain_steps(store, task_id, plan_items)
-            if _made:
-                done = False
+            if not _auto_stop:
+                _made = await _dispatch_chain_steps(store, task_id, plan_items)
+                if _made:
+                    done = False
         # ---- 漏洞→利用剧本（docs/214 P0-4）：洞有真实流量却没人用它 → 直接派剧本意图。
         # 实测 8 条 finding 全部躺在库里，`report_finding`/`flag_hunt`/`submit_flag` 调用 0 次。
         with contextlib.suppress(Exception):
             from qsight.core import findings_flow as _ff
 
-            _expl = await _ff.dispatch_exploit_intents(ctx, limit=2)
-            if _expl:
-                done = False
+            if not _auto_stop:
+                _expl = await _ff.dispatch_exploit_intents(ctx, limit=2)
+                if _expl:
+                    done = False
         # docs/263：持久 Goal → chain_owner 深意图（finding 已被 findings_flow 派过的自动跳过）
         with contextlib.suppress(Exception):
             from qsight.core import goal_engine as _ge
 
-            await _ge.ensure_chain_goals(store, task_id)
-            _bench_g = True
-            with contextlib.suppress(Exception):
-                from qsight.core import engagement as _eng_g
-                await _eng_g.ensure_mode(ctx)
-                _bench_g = _eng_g.is_bench(ctx)
-            _gm = await _ge.dispatch_goal_intents(store, task_id, limit=1, bench=_bench_g)
-            if _gm:
-                done = False
+            if not _auto_stop:
+                await _ge.ensure_chain_goals(store, task_id)
+                _bench_g = True
+                with contextlib.suppress(Exception):
+                    from qsight.core import engagement as _eng_g
+                    await _eng_g.ensure_mode(ctx)
+                    _bench_g = _eng_g.is_bench(ctx)
+                _gm = await _ge.dispatch_goal_intents(store, task_id, limit=1, bench=_bench_g)
+                if _gm:
+                    done = False
         # ---- 登录剧本（docs/216 P0-D）：中高危（越权/IDOR/后台）都要"第二个身份"，
         # 这轮通用任务 32 次 401、11 次 login、0 次成功 → 必须先真的登录一次。
         with contextlib.suppress(Exception):
             from qsight.core import engagement as _engL
 
-            if not _engL.is_bench(ctx):
+            if not _auto_stop and not _engL.is_bench(ctx):
                 _login = await store._fetchall(
                     "SELECT path, method, status, COUNT(*) n FROM exchanges WHERE task_id=?"
                     " AND (lower(path) LIKE '%login%' OR lower(path) LIKE '%auth%'"
@@ -4349,7 +4540,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         with contextlib.suppress(Exception):
             from qsight.core import engagement as _engM
 
-            if not _engM.is_bench(ctx):
+            if not _auto_stop and not _engM.is_bench(ctx):
                 for _tg in await _engM.contrast_targets(store, task_id, limit=2):
                     _p = _tg["path"]
                     _u = _tg["url"] or _p
@@ -4378,7 +4569,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         with contextlib.suppress(Exception):
             from qsight.core import engagement as _engE
 
-            if not _engE.is_bench(ctx):
+            if not _auto_stop and not _engE.is_bench(ctx):
                 _creds_e = await store._fetchone(
                     "SELECT COUNT(*) n FROM credentials WHERE task_id=?"
                     " AND (COALESCE(cookie,'')<>'' OR COALESCE(token,'')<>'')", (task_id,))
@@ -4413,7 +4604,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             from qsight.core import coverage as _covD
             from qsight.core import engagement as _engSw
 
-            if not _engSw.is_bench(ctx) and _cov is not None:
+            if not _auto_stop and not _engSw.is_bench(ctx) and _cov is not None:
                 _un = list(_cov.get("untested") or [])
                 _n_open = await store._fetchone(
                     "SELECT COUNT(*) n FROM exploration_nodes WHERE task_id=? AND kind='intent'"
@@ -4455,12 +4646,14 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             from qsight.core import coverage as _covPS
             from qsight.core import engagement as _engPS
 
-            if not _engPS.is_bench(ctx) and _cov is not None:
+            if not _auto_stop and not _engPS.is_bench(ctx) and _cov is not None:
                 _need = [p for p, m in (_cov.get("matrix") or {}).items()
                          if m.get("baseline") and not m.get("params")
                          and len(str(p).strip("/")) >= 3
                          and not str(p).lower().endswith((".js", ".css", ".png", ".ico", ".html"))
                          and not p.lower().startswith(("/login", "/auth"))][:6]
+                if _need:
+                    _need = await _filter_param_sweep_paths(store, task_id, _need)
                 _n_open_p = await store._fetchone(
                     "SELECT COUNT(*) n FROM exploration_nodes WHERE task_id=? AND kind='intent'"
                     " AND state IN ('open','running') AND summary LIKE '参数发散%'", (task_id,))
@@ -4488,7 +4681,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         with contextlib.suppress(Exception):
             from qsight.core import engagement as _engMC
 
-            if not _engMC.is_bench(ctx) and _cov is not None:
+            if not _auto_stop and not _engMC.is_bench(ctx) and _cov is not None:
                 _fr = await store._fetchall(
                     "SELECT id, title, severity, evidence, repro, verify_note FROM findings"
                     " WHERE task_id=? AND COALESCE(status,'')<>'merged'"
@@ -4530,7 +4723,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         with contextlib.suppress(Exception):
             from qsight.core import engagement as _engR
 
-            if not _engR.is_bench(ctx):
+            if not _auto_stop and not _engR.is_bench(ctx):
                 _fc = await store._fetchone(
                     "SELECT COUNT(*) n FROM findings WHERE task_id=?"
                     " AND COALESCE(status,'')<>'merged'"
@@ -4581,7 +4774,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         # 补位只在"真的没方向"时用：本轮规划 0 条 + 补位次数没超上限。
         # 6h 评测里补位占了 60% 的并发名额（22 题 40 分钟那轮：3 条补位 + 2 条真实链），
         # 等于用低价值动作把"能打穿的方向"挤掉了。
-        if len(plan_items) < _conc and _fill_used < _fill_cap:
+        if not _auto_stop and len(plan_items) < _conc and _fill_used < _fill_cap:
             _seen: set[str] = set()
             with contextlib.suppress(Exception):
                 for _r in await store._fetchall(
@@ -4843,8 +5036,9 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 " FROM llm_records WHERE task_id=?", (task_id,))
             await store._exec(
                 "UPDATE tasks SET rounds=?, token_used=?,"
-                " plan_rounds=COALESCE(plan_rounds,0)+1 WHERE id=?",
-                (int(rnd), int((_tk["t"] if _tk else 0) or 0), task_id))
+                " plan_rounds=COALESCE(plan_rounds,0)+1, updated_at=? WHERE id=?",
+                (int(rnd), int((_tk["t"] if _tk else 0) or 0),
+                 datetime.now(timezone.utc).isoformat(timespec="seconds"), task_id))
         # ---- docs/343 P0-2 / docs/345 §5：零派发不是终态 ----
         # 只要本轮 0 条可派发意图，就进入 needs_replan → recovery → 重试规划；
         # 只有显式预算耗尽（no_progress 收敛阀）才允许写 budget_exhausted；
@@ -4964,6 +5158,8 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         from qsight.core import blackboard as _bb
 
         _deep = int(state.get("round", 0)) >= int(getattr(settings, "deep_mode_round", 2) or 2)
+        # 收敛/全目标 proven：保留在途 drain/黑板领取，但不再自动派新方向。
+        _auto_stop = await _auto_dispatch_blocked(ctx, store, task_id)
         # findings 后半程（docs/248 P0-3）：refill 快路径也排一次
         with contextlib.suppress(Exception):
             await _fp.schedule_pending(ctx, store)
@@ -4984,31 +5180,34 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         # 实测黑板还有存量意图时 collect→refill→work 不会回到 plan，
         # 于是链建好了却一条推进意图都没派出去（cursor 停在原地）。
         with contextlib.suppress(Exception):
-            await _dispatch_chain_steps(store, task_id, None)
+            if not _auto_stop:
+                await _dispatch_chain_steps(store, task_id, None)
 
         # 漏洞→利用剧本（docs/214 P0-4）：refill 是真正的快路径，这里也要看，
         # 否则洞躺在库里、黑板还有存量意图时永远轮不到它。
         with contextlib.suppress(Exception):
             from qsight.core import findings_flow as _ff2
 
-            await _ff2.dispatch_exploit_intents(ctx, limit=2)
+            if not _auto_stop:
+                await _ff2.dispatch_exploit_intents(ctx, limit=2)
         # docs/263：持久 Goal → chain_owner 深意图（快路径）
         with contextlib.suppress(Exception):
             from qsight.core import goal_engine as _ge2
 
-            await _ge2.ensure_chain_goals(store, task_id)
-            _bench_g2 = True
-            with contextlib.suppress(Exception):
-                from qsight.core import engagement as _eng_g2
-                await _eng_g2.ensure_mode(ctx)
-                _bench_g2 = _eng_g2.is_bench(ctx)
-            await _ge2.dispatch_goal_intents(store, task_id, limit=1, bench=_bench_g2)
+            if not _auto_stop:
+                await _ge2.ensure_chain_goals(store, task_id)
+                _bench_g2 = True
+                with contextlib.suppress(Exception):
+                    from qsight.core import engagement as _eng_g2
+                    await _eng_g2.ensure_mode(ctx)
+                    _bench_g2 = _eng_g2.is_bench(ctx)
+                await _ge2.dispatch_goal_intents(store, task_id, limit=1, bench=_bench_g2)
 
         # 覆盖驱动派单（docs/220 P0-2/P0-5/P0-6）：清单补齐 / 参数发散 / 同模式横向。
         # 也必须在 refill 上，否则规划轮少的时候覆盖面机制形同虚设。
         with contextlib.suppress(Exception):
             from qsight.core import campaign_v2 as _cv_cov
-            if not _cv_cov.single_loop_enabled():
+            if not _auto_stop and not _cv_cov.single_loop_enabled():
                 await _dispatch_coverage(ctx, store, task_id, deep=_deep)
                 await rebalance_active_intents(store, task_id, settings)
 
@@ -5087,8 +5286,9 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 _rnd = int(state.get("round", 0)) + 1
                 with contextlib.suppress(Exception):
                     await store._exec(
-                        "UPDATE tasks SET refill_rounds=COALESCE(refill_rounds,0)+1 WHERE id=?",
-                        (task_id,))
+                        "UPDATE tasks SET refill_rounds=COALESCE(refill_rounds,0)+1,"
+                        " updated_at=? WHERE id=?",
+                        (datetime.now(timezone.utc).isoformat(timespec="seconds"), task_id))
                 return {"plan": items, "refilled": True, "round": _rnd,
                         "refill_streak": int(state.get("refill_streak") or 0) + 1}
         return {"plan": [], "refilled": False}
@@ -5316,7 +5516,13 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             _ag_ok, _ag_why = False, "评估完成门禁未执行"
             try:
                 from qsight.core import engagement as _eng_gate
+                from qsight.reports import final_report as _fr_gate
 
+                # low-only 评估：在 goals_done 判定前确定性登记任务级报告，
+                # 打破“完成门禁要求报告 / 报告只在终态 finalize 生成”的循环。
+                # helper 自身幂等，且有 blocked 高/中危 candidate 时会跳过。
+                with contextlib.suppress(Exception):
+                    await _fr_gate.ensure_runtime_assessment_report(store, task_id)
                 _ag_ok, _ag_why = await _eng_gate.assessment_completion_gate(store, task_id)
             except Exception as exc:                          # noqa: BLE001
                 _ag_ok = False
@@ -5548,7 +5754,13 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         if goals_done:
             try:
                 from qsight.core import engagement as _eng_fin_gate
+                from qsight.reports import final_report as _fr_fin_gate
 
+                # 与 collect / check_completion 同一口径：low-only 评估在终态
+                # 判定前确定性登记任务级报告；有 blocked 高/中危候选时 helper
+                # 会跳过，不能靠它提前收口。
+                with contextlib.suppress(Exception):
+                    await _fr_fin_gate.ensure_runtime_assessment_report(store, task_id)
                 _final_gate_ok, _final_gate_why = await _eng_fin_gate.assessment_completion_gate(
                     store, task_id)
             except Exception as exc:                          # noqa: BLE001

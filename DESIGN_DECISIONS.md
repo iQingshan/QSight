@@ -240,7 +240,7 @@
 - **理由**：项目为通用授权渗透测试而诞生；目标专用捷径会过拟合基准、污染通用行为、泄露测试目标，并让分数不可迁移。适配器可以知道题集格式，通用运行时不能知道“今天考哪道题”。
 - **本轮清理**：移除 `credential_inference.py` 的 `Tide@2026` 兜底；移除 `contradiction.py` 的 `TideSec\s*-\s*登录` 特化；清理 `credential_reuse.py`、`planner_context.py`、`bench/quality_board.py` 的目标/任务示例注释；新增 `tests/test_generic_runtime_hygiene.py` 静态守护。历史一次性整改脚本 `finding_repair.py` 仍含固定任务 ID，但不在运行路径，后续移到维护工具并参数化。
 
-> D1–D40 的实施状态（已落地/部分/未做及原因）见 [docs/366-DESIGN_DECISIONS实施状态审计.md](docs/366-DESIGN_DECISIONS实施状态审计.md)。
+> D1–D43 的实施状态（已落地/部分/未做及原因）见 [docs/366-DESIGN_DECISIONS实施状态审计.md](docs/366-DESIGN_DECISIONS实施状态审计.md)。
 
 ### D39. 验证意图走独立通道，不占探索/利用的 worker 槽
 
@@ -285,3 +285,37 @@
 - **替代方案**：关闭自动合并（失去去重、证据分散）；只保留最新 finding（丢历史证据）；放宽 proof gate 让“看起来像”的 finding 直接 verified（不安全）；继续用 `updated_at` 当新鲜度（已被本次事故证明会误杀）；用全局 ±120 字符窗口绑定端点（会跨句误绑正对照）；恢复全部否定 finding（会把 `#1` 蜜罐固定回显、`#15` 未证明 CSRF 也洗白）；直接手改 SQL（无备份、无审计票据）；把修复写成运行时自动“平反”（容易与后续新反证打架）。
 - **理由**：本次事故不是“验证太慢”，而是合并与反证传播把旧负证据错误地变成了对真实漏洞的否定。漏洞类别/极性/请求路径是三条不同的归属维度，任何一个用宽松匹配都会把“同端点/同页面”误当成“同一结论”。恢复必须有独立证书与审计链，否则只是用另一次人工改写掩盖误判。
 - **风险/边界**：反证仍是规则系统，不是形式化证明；`other` 仍是通配，可能漏掉部分跨类别反证，也可能在极端文案下误绑；证书只证明“当时复现”，不保证目标后来没变；修复脚本是维护工具，需显式指定 task/finding，不进入运行时自动路径；服务需重启加载新逻辑，历史任务已发生的误伤只能通过该修复脚本按证书恢复。
+
+### D41. 评估收口必须可满足：负向 finding 不要求正向报告，low-only 报告在运行路径生成
+
+- **决定**：
+  - `assessment_report_gate` 与 `assessment_success_status` 对 `not_reproduced/discarded/refuted` 等负向 finding 不再要求 `findings.report`；负向 finding 仍在最终报告的否定/缺口清单中列出，不得写成已验证漏洞。
+  - 新增 `ensure_runtime_assessment_report`：仅当任务是 assessment、存在 goal 节点且全部 proven、没有未验证/未证明高/中危候选、也没有已确认高/中危时，用确定性逻辑生成运行中任务级报告（不让模型调用、不改 finding/状态/终态），写入 `knowledge(kind=report, tags=assessment-runtime)`；`check_completion`、`collect`、`finalize` 的门禁前调用它。终态 finalize 仍生成正式 `assessment-final` 终稿。
+  - 区分“真的没有 goal 节点”与“已有 goal 且全部 proven”：后者只记录诊断，不再补派“拆目标/先立目标”意图。
+- **替代方案**：让负向 finding 也补一份正向报告（语义错误、会给 #15 类 finding 造交付物）；只在终态 finalize 生成报告（原循环依赖）；把 worker 的 `write_file final_*.md` 直接当任务报告（不可审计、版式不可控）；让 planner 自己写任务报告（模型可自称完成，违反 D6）。
+- **理由**：完成门禁要求“未发现高/中危 + 覆盖/缺口”，报告却只等终态才生成，是结构性的死锁；负向 finding 的正确位置是缺口/否定清单，不是正向漏洞报告。确定性 runtime report 不调用模型，既满足门禁又不扩大模型权限。
+- **风险/边界**：运行中报告和终态终稿会同时存在于 `knowledge(kind=report)`，用 tag/标题区分（`assessment-runtime` vs `assessment-final`）；没有 goal 节点的任务不会自动生成 runtime 报告；收口冷却 300 秒仍会延后终态；runtime 报告不替代终态报告，只用于解除门禁循环。
+
+### D42. 通用评估的作用域与安全默认：任务资产隔离、benchmark-only off-task、balanced 档与矩阵展开
+
+- **决定**：
+  - `context_capsule` 的 assets 只从 `task_assets` 关联投影，并用任务 scope（`tasks.scope` + task_scope）做 host 兜底；`assets_total` 改为本任务口径。scope 解析失败不回退全库。
+  - “题面关键词 × 响应”的 `out_of_task` 仅对 bench/flag/benchmark 模式启用；assessment/general 不再因响应不含题面词把 scope 内主机判死，历史残留的 off_task 计数不再参与渲染。
+  - `safety_autonomy` 默认改为 `balanced`；`high` 仍兼容但 `_HIGH_AUTONOMY_ALLOW_KINDS` 为空，特权改密/覆盖/删除/破坏性 bash 等一律需要显式 scoped grant。
+  - `probe_matrix` 分类展开 `param+values+body_tpl`（GET/POST 重置与 SQLi 语义），按“实际影响对象数”计 destructive 配额；GET 重置判定允许 body 行首参数。
+  - canary 按目标账号对象计数/归属判断：仅用户名含 canary 或注册来源可自动 canary；真实/未知账号走审批；OAuth/SSO 会话端点（`login/oauth2/.../login.json` 等）不误判为 mass 凭据变更。
+- **替代方案**：继续从全局 `assets` 取最近 N 条（跨任务泄漏）；所有模式都用题面关键词判 out_of_task（真实多子域评估误杀）；高自主档按“单对象非 mass”自动放行（admin/root 无审批改密）；按工具调用次数而非影响对象数计配额；canary 只按工具+方法+端点指纹（新 canary 首击被旧账号耗尽）；把 OAuth 登录 POST 当凭据修改。
+- **理由**：scope 是授权边界的唯一来源，不能由“响应是否像题面”反向改写；破坏性动作的安全默认必须 fail-closed；多请求工具的配额必须反映真实请求；真实用户不是 canary。安全围栏的 egress/scope 硬拦截保持不变。
+- **风险/边界**：canary 归属仍是启发式（`canary` 命名/注册来源），后续应加显式登记；`probe_matrix` 高危分类、未做非破坏性矩阵的逐请求 preflight；自定义 SSO 路径仍可能漏识别；审批 UI/agent 申请 grant 的工具仍未在本轮补齐；被过滤的第三方 WAF 跳转资产仍在 exchanges/facts 中可按 ID 查看。
+
+### D43. 成本与门禁一致性：fact 不清零停滞、默认 stop、自动派单收敛、finish_intent 真阻断、报告随状态同步
+
+- **决定**：
+  - 自适应预算：`fact` 仍记 gain_score/gain_by_kind，但**不清零** `stagnation_rounds`；仅 `finding/verified/impact` 是进展并清零。`adaptive_stop_action` 默认改为 `stop`；每个 plan 轮持久化 `task.adaptive_budget` 并刷新 `tasks.updated_at`（refill 也补 updated_at）。
+  - 收口/收敛态的确定性自动派单（覆盖、参数发散、authz/campaign、监督代派、链推进、补位、最后防线等）在 `memo.converge` 或 goals 全 proven 时抑制；参数发散按 exchanges 观测过滤 404 路径/族（保留有 2xx/3xx 或未知路径）。
+  - `finish_intent` 的 preferred_tool/角色专用工具门禁移到 `self_eval`/`ok=1` 记账之前；被拒调用记 `finish_intent ok=0`，意图不被 worker 当作完成；门禁统计只认 `ok=1`。`campaign_v2_batch` 加入 coverage_manager 工具面，campaign/authz 派单显式角色；`tool_adoption` 在匹配 source 信号前剔除 URL/绝对路径。
+  - 报告随状态同步：`verify_finding(not_reproduced/discarded)`、`discard_finding`、反证审计和负向 canonical 合并会清空旧 `findings.report`；旧数据由 `finding_report_cleanup` 清理。质量指标增加 `verified_merged_proof_backed`、`verified_total_proof_backed` 与 total 口径的 tokens/verified，保留原 canonical 口径。
+  - 自动测试覆盖：预算停滞、默认 stop、404 族过滤、收敛抑制、finish_intent ok 语义、role/campaign、报告失效、merged verified 计数。
+- **替代方案**：继续把任何 fact 当进展（t1/t2 每轮都有“假路由不存在”事实，永不刹车）；默认只 converge 不终止；只靠模型自我约束停止；门禁只提示不阻断（造成“必须调用”但同秒 completed/done）；用 `tool_runs` 的任意记录满足 preferred_tool（被 guard 拒绝也算已调用）；继续把 `.php` URL 当源码信号强推 source_audit；报告不随否定失效；merged verified 完全不计。
+- **理由**：实际运行证明 fact 噪声会让停滞刹车失效、默认 converge 不终止、自动派单绕过 planner 的收口意图、门禁文案与实际记账不一致；这些都属于“系统状态/账本与行为不一致”，必须在代码层修正，而不是加 prompt 提示。
+- **风险/边界**：默认 `stop` 会让无预算任务在连续 8 轮无 finding/verified/impact 后以 `budget_exhausted` 收口，长时间只侦察的任务需显式调高阈值或设 `converge`；404 过滤只覆盖已观测路径，软 404 仍可能漏过；preferred_tool 门禁仍是每意图一次（第二次可走 blocked_by 出口），避免角色工具不可用导致死锁；角色边界运行时仍为 enforce，docs/366 的 D4/D26 口径需在下一轮对齐；runtime report 与 final report 两份 knowledge 的展示需区分。

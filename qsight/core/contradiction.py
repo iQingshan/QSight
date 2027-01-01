@@ -1091,7 +1091,7 @@ async def _apply_plan(store: Any, task_id: str, plan: dict[str, Any]) -> dict[st
     # 1) canonical: clear proof + impact, keep a trace in verify_note.
     await store._exec(
         "UPDATE findings SET verify_state=?, impact_state='suspected', proof_level=0,"
-        " proof_basis='',"
+        " proof_basis='', report='',"
         " disposition=CASE WHEN COALESCE(disposition,'')='fixed' THEN 'open' ELSE disposition END,"
         " status=CASE WHEN COALESCE(status,'')='fixed' THEN 'open' ELSE status END,"
         " verify_note=substr(COALESCE(verify_note,'') || ?,1,1000), updated_at=?"
@@ -1121,7 +1121,7 @@ async def _apply_plan(store: Any, task_id: str, plan: dict[str, Any]) -> dict[st
         try:
             await store._exec(
                 "UPDATE findings SET verify_state=?, impact_state='suspected', proof_level=0,"
-                " proof_basis='', verify_note=substr(COALESCE(verify_note,'') || ?,1,1000),"
+                " proof_basis='', report='', verify_note=substr(COALESCE(verify_note,'') || ?,1,1000),"
                 " updated_at=? WHERE task_id=? AND id=? AND COALESCE(status,'')='merged'",
                 (child_state, c_note, ts, task_id, cid_i))
             with contextlib.suppress(Exception):

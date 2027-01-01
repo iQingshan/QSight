@@ -211,7 +211,7 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     ),
     _spec(
         "adaptive_stop_action", group="adaptive", label="自适应 STOP 动作", type="enum",
-        description="converge=只收口不终止（默认）；stop=下一次规划边界以 budget_exhausted 终止任务。",
+        description="stop=下一次规划边界以 budget_exhausted 终止任务（默认）；converge=只收口不终止。",
         effect="hot", options=_opts(("converge", "converge（只收口）"), ("stop", "stop（终止任务）")),
         confirm=True,
         effect_note="规划边界实时读取；不会打断在途 worker。",

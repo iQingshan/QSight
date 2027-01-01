@@ -192,6 +192,16 @@ def summarize_quality(
     rows = [r for r in (findings or []) if str(_row(r, "status", "") or "") != "merged"]
     verified = [r for r in rows if str(_row(r, "verify_state", "") or "") in VERIFIED_STATES]
     proof_verified = [r for r in verified if _finding_proof_backed(r)]
+    # Merged duplicates are not independent findings (so they stay out of the
+    # canonical headcount), but a merged row with verified+proof is still real
+    # verification work.  Expose it separately so merged evidence is not lost
+    # and tokens/verified can be read under both scopes.
+    merged_rows = [r for r in (findings or [])
+                   if str(_row(r, "status", "") or "").strip().lower() == "merged"]
+    merged_verified_proof = [
+        r for r in merged_rows
+        if str(_row(r, "verify_state", "") or "") in VERIFIED_STATES
+        and _finding_proof_backed(r)]
     impact_proven = [r for r in rows if str(_row(r, "impact_state", "") or "").lower()
                      in IMPACT_PROVEN_STATES]
     impact_proven_proof = [r for r in impact_proven if r in proof_verified]
@@ -323,13 +333,21 @@ def summarize_quality(
         # 的 verified”稀释，同时仍可审计原始 verified 口径。
         "verified_raw": n_verified,
         "verified_proof_backed": n_proof,
+        "verified_merged_proof_backed": len(merged_verified_proof),
+        "verified_total_proof_backed": n_proof + len(merged_verified_proof),
         "tokens_per_verified_basis": "proof_backed",
         "tokens_per_verified": round(tokens / n_proof) if n_proof else 0,
+        "tokens_per_verified_total": (
+            round(tokens / (n_proof + len(merged_verified_proof)))
+            if (n_proof + len(merged_verified_proof)) else 0),
         "tokens_per_verified_raw": round(tokens / n_verified) if n_verified else 0,
         "tokens_per_proof_verified": round(tokens / n_proof) if n_proof else 0,
         "tokens_per_impact": round(tokens / len(impact_proven_proof)) if impact_proven_proof else 0,
         "tokens_per_impact_raw": round(tokens / len(impact_proven)) if impact_proven else 0,
         "verified_per_million_tokens": round(n_proof * 1_000_000 / tokens, 2) if tokens else 0.0,
+        "verified_per_million_tokens_total": (
+            round((n_proof + len(merged_verified_proof)) * 1_000_000 / tokens, 2)
+            if tokens else 0.0),
         "verified_per_million_tokens_raw": (
             round(n_verified * 1_000_000 / tokens, 2) if tokens else 0.0),
     }

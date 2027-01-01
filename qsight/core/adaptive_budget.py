@@ -23,8 +23,11 @@
 * **收益**：只认四类正向事件 —— ``fact``（新事实）、``finding``（新发现）、
   ``verified``（独立验证通过）、``impact``（证明影响/拿到目标物）。
   权重递进：事实 < 发现 < 验证 < 影响；同 key 的重复事件用 ``dedupe_key`` 去重。
-* **停滞**：连续没有收益事件的**完整轮次**数 ``stagnation_rounds``；
-  任一次收益立刻清零。
+* **停滞**：连续没有**高价值进展**的完整轮次数 ``stagnation_rounds``；
+  ``finding`` / ``verified`` / ``impact`` 立刻清零；普通 ``fact`` 只计入
+  ``gain_score`` / ``gain_by_kind`` 供统计，不再清零停滞，否则每轮“事实 +1”
+  会让长任务永远不会触发停滞刹车（2027-01-01 实测 12 轮 0 新 finding 仍
+  ``stagnation_rounds=0``）。
 * **优先级缩放**：预算吃紧时压低泛化意图（事实/未知类型），相对保留
   高收益意图（finding/verified/impact）的优先级。
 """
@@ -52,6 +55,9 @@ GAIN_WEIGHTS: dict[str, float] = {
     "impact": 15.0,
 }
 GAIN_KINDS = tuple(GAIN_WEIGHTS)
+
+#: 真正代表任务取得进展的收益类型；普通 fact 只记分、不清零停滞。
+PROGRESS_GAIN_KINDS: frozenset[str] = frozenset({"finding", "verified", "impact"})
 
 #: 常见别名（模型/调用方可能用别的词），统一归一到四类。
 GAIN_ALIASES: dict[str, str] = {
@@ -162,6 +168,8 @@ def _new_state(task_id: str, cfg: dict[str, Any], now: float) -> dict[str, Any]:
         "round_has_gain": False,
         "last_gain_round": 0,
         "last_gain_at": 0.0,
+        "last_progress_round": 0,
+        "last_progress_at": 0.0,
         "gain_score": 0.0,
         "gain_count": 0,
         "gain_by_kind": {},
@@ -184,6 +192,7 @@ def _coerce_state(raw: Any, task_id: str, cfg: dict[str, Any], now: float) -> di
     state.update(raw)
     # 数值字段容错
     for key in ("tokens_used", "rounds", "stagnation_rounds", "last_gain_round",
+                "last_progress_round",
                 "gain_count"):
         try:
             state[key] = max(0, int(state.get(key) or 0))
@@ -191,7 +200,8 @@ def _coerce_state(raw: Any, task_id: str, cfg: dict[str, Any], now: float) -> di
             state[key] = 0
     for key in ("gain_score", "pressure", "token_ratio", "time_ratio"):
         state[key] = max(0.0, _number(state.get(key), 0.0))
-    for key in ("started_at", "updated_at", "evaluated_at", "last_gain_at"):
+    for key in ("started_at", "updated_at", "evaluated_at", "last_gain_at",
+                "last_progress_at"):
         state[key] = _number(state.get(key), now)
     for key in ("token_budget",):
         try:
@@ -383,6 +393,10 @@ class AdaptiveBudget:
         * ``count``：同一类事件的本批条数（一次工具回传可新增多条事实）；
         * ``dedupe_key``：幂等键；重复上报不会二次记账（如重放/重试）；
         * ``round_no``：归属轮次；大于当前轮次时先把轮次推进到该值。
+
+        注意：``fact`` 仍累计 ``gain_score`` / ``gain_by_kind``，但**不**设置
+        ``round_has_gain``、也不清零 ``stagnation_rounds``；只有
+        ``finding`` / ``verified`` / ``impact`` 才是推进停滞刹车的“进展”。
         """
         k = normalize_gain_kind(kind)
         try:
@@ -415,8 +429,12 @@ class AdaptiveBudget:
         by_kind[k] = int(by_kind.get(k) or 0) + n
         self.state["last_gain_round"] = round_now
         self.state["last_gain_at"] = t
-        self.state["round_has_gain"] = True
-        self.state["stagnation_rounds"] = 0
+        if k in PROGRESS_GAIN_KINDS:
+            # 只有真正进展才清零停滞；否则 fact 会每轮把 stagnation 归零（实测长任务永不刹车）。
+            self.state["round_has_gain"] = True
+            self.state["stagnation_rounds"] = 0
+            self.state["last_progress_round"] = round_now
+            self.state["last_progress_at"] = t
         events = self.state.setdefault("gain_events", [])
         events.append({"kind": k, "count": n, "weight": gained, "round": round_now, "at": t})
         if len(events) > GAIN_EVENT_LIMIT:

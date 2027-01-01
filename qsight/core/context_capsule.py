@@ -11,8 +11,75 @@ from __future__ import annotations
 import contextlib
 import json
 from typing import Any
+from urllib.parse import urlsplit
 
 DEFAULT_CAPS = {"facts": 15, "assets": 20, "intents": 12, "findings": 8}
+
+
+async def _effective_scope(store: Any, task_id: str) -> list[str]:
+    """Task effective scope entries (``tasks.scope`` + manual ``task_scope`` rows).
+
+    Best-effort: a store without task/scope loaders (or a load failure) yields an
+    empty list, which callers treat as "scope unknown, keep task-linked assets
+    only" instead of falling back to the global assets table.
+    """
+    task: Any = None
+    getter = getattr(store, "get_task", None)
+    if callable(getter):
+        with contextlib.suppress(Exception):
+            task = await getter(task_id)
+    extra: list[Any] = []
+    lister = getattr(store, "list_task_scope", None)
+    if callable(lister):
+        with contextlib.suppress(Exception):
+            extra = list(await lister(task_id) or [])
+    try:
+        from qsight.core.egress_policy import merge_task_scope
+
+        return merge_task_scope(task or {}, extra)
+    except Exception:                                        # noqa: BLE001
+        return []
+
+
+def _asset_host(asset: dict[str, Any]) -> str:
+    """Host part of an asset value/url ('' for relative paths and wildcard roots)."""
+    raw = str(asset.get("url") or asset.get("value") or "").strip()
+    if not raw or raw.startswith("/") or raw.startswith("*."):
+        return ""
+    candidate = raw if "://" in raw else "//" + raw
+    try:
+        return (urlsplit(candidate).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _asset_in_scope(asset: dict[str, Any], scope: list[str]) -> bool:
+    """Keep meta/relative assets; host-bearing assets must match the task scope.
+
+    ``task_assets`` is already the authoritative per-task link.  The scope check
+    is defense-in-depth for tasks whose linked assets include a host outside the
+    authorised scope (e.g. an out-of-scope IP that leaked into the shared asset
+    graph).  The shared ``assets`` table is global, so it must never be the only
+    filter used for planner context.
+    """
+    raw = str(asset.get("value") or asset.get("url") or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("*."):                # root_domain marker, e.g. *.example.com
+        return True
+    if raw.startswith("/") and "://" not in raw:
+        return True                         # task-linked relative endpoint (no host)
+    host = _asset_host(asset)
+    if not host or not scope:
+        return True                         # nothing host-bearing/scope unknown
+    try:
+        from qsight.core.egress_policy import policy_for_scope
+
+        # Same host matcher used by the task egress gate (wildcard covers apex +
+        # subdomains, CIDR/IP rules included).
+        return bool(policy_for_scope(scope)._match_host(host))
+    except Exception:                                        # noqa: BLE001
+        return True
 
 
 async def build(store: Any, task_id: str, *, caps: dict[str, int] | None = None,
@@ -48,12 +115,23 @@ async def build(store: Any, task_id: str, *, caps: dict[str, int] | None = None,
         out["states"] = _states
         out["hot_snapshot"] = _hot.get("snapshot_id")
     with contextlib.suppress(Exception):
+        # 只投影本任务 task_assets 关联的资产，并按任务 scope 兜底过滤；绝不能
+        # 再从全库 assets 表直接取最近 N 条（否则 planner 会看到其它任务/越界资产）。
+        scope = await _effective_scope(store, task_id)
         rows = await store._fetchall(
-            "SELECT id,value,url,type FROM assets ORDER BY id DESC LIMIT ?", (c["assets"],))
-        out["assets"] = [{"id": r["id"], "value": str(r["value"] or "")[:140],
-                          "url": str(r["url"] or "")[:140]} for r in rows or []]
-        r = await store._fetchone("SELECT COUNT(*) n FROM assets")
-        out["archived"]["assets_total"] = int((r or {"n": 0})["n"] or 0)
+            "SELECT a.id,a.value,a.url,a.type FROM assets a"
+            " JOIN task_assets ta ON ta.asset_id=a.id"
+            " WHERE ta.task_id=? ORDER BY a.id DESC", (task_id,))
+        kept: list[dict[str, Any]] = []
+        for r in rows or []:
+            item = {"id": r["id"], "value": str(r["value"] or "")[:140],
+                    "url": str(r["url"] or "")[:140], "type": str(r["type"] or "")}
+            if _asset_in_scope(item, scope):
+                kept.append(item)
+        out["assets"] = [{"id": x["id"], "value": x["value"], "url": x["url"]}
+                         for x in kept[:c["assets"]]]
+        # 任务口径：本任务关联且落在 scope 内的资产总数（不是全库资产数）。
+        out["archived"]["assets_total"] = len(kept)
     with contextlib.suppress(Exception):
         rows = await store._fetchall(
             "SELECT id,label,username,password,token,cookie,meta FROM credentials "

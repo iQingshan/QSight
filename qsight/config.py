@@ -168,13 +168,17 @@ class Settings(BaseSettings):
     adaptive_stagnation_rounds: int = 4
     #: 连续多少轮没有正向收益 → stop（0 = 不按停滞触发）
     adaptive_stagnation_stop_rounds: int = 8
-    #: adaptive 决策为 STOP 时做什么：``converge`` = 旧行为（只写 memo["converge"]，
-    #: planner 下一轮限流 1 条继续收口）；``stop`` = 下一次规划边界以 budget_exhausted 终态收尾。
-    #: 默认 converge，避免在没有预算配置时悄悄硬停正在跑的任务；已设置预算/时间上限时建议改 stop。
-    #: 建议的显式预算组合（不默认生效）：QS_ADAPTIVE_STOP_ACTION=stop +
-    #: QS_TASK_TOKEN_BUDGET=25000000 + QS_TASK_MAX_LLM_CALLS=800 + QS_TASK_BUDGET_HARD=True，
-    #: 墙钟仍由 QS_TASK_TIMEOUT_S / 平台窗口兜底；不设预算时保持 converge 仅收口。
-    adaptive_stop_action: Literal["converge", "stop"] = "converge"
+    #: adaptive 决策为 STOP 时做什么：``stop`` = 下一次规划边界以 budget_exhausted
+    #: 终态收尾；``converge`` = 旧行为（只写 memo["converge"]，planner 下一轮限流 1 条
+    #: 继续收口，不落终态）。
+    #: 默认 stop：即使没配 token/时间预算，连续 adaptive_stagnation_stop_rounds（默认 8）
+    #: 轮没有 finding/verified/impact 也以 budget_exhausted 收口，避免无预算长任务永久空转
+    #: （事实 fact 只计 gain_score，不再清零停滞）。若任务需要更长的只侦察阶段，可把
+    #: adaptive_stop_action 设回 converge，或提高 adaptive_stagnation_stop_rounds/设为 0。
+    #: 显式预算组合示例：QS_ADAPTIVE_STOP_ACTION=stop + QS_TASK_TOKEN_BUDGET=25000000 +
+    #: QS_TASK_MAX_LLM_CALLS=800 + QS_TASK_BUDGET_HARD=True；墙钟仍由 QS_TASK_TIMEOUT_S /
+    #: 平台窗口兜底。该默认只影响下一次规划边界，不打断在途 worker。
+    adaptive_stop_action: Literal["converge", "stop"] = "stop"
     #: checkpoint 保留条数（每个 thread）——不清理时实测单题能写 2400 条 / 100MB
     checkpoint_keep_per_thread: int = 40
     #: 已结束任务只留最后几条（续跑用不到那么多）
@@ -369,9 +373,10 @@ class Settings(BaseSettings):
     # ---- 安全围栏（core/safety_fence.py）：按影响分级拦截破坏性/高影响动作 ----
     #: 总开关；默认开启。即使关闭，destructive 也不会“自动放行”，只是不再由围栏拦截（逃生开关）。
     safety_fence_enabled: bool = True
-    #: 自主性档位：high（默认）= 单对象破坏性动作可在配额内自主执行，mass/批量仍需审批；
-    #: balanced/strict = 所有 destructive 都需要显式 scoped grant。
-    safety_autonomy: str = "high"
+    #: 自主性档位：balanced（默认）/strict = 所有 destructive 都需要显式 scoped grant；
+    #: high = 兼容值，但破坏性动作（含特权改密/覆盖/删除/破坏性 bash）仍一律需审批，
+    #: 不再有“单对象破坏性动作自动放行”的例外。
+    safety_autonomy: str = "balanced"
     #: 写入风暴滑动窗口（秒）
     safety_write_window_s: float = 180.0
     #: 窗口内最多写入多少个对象（一次 mass 动作按影响对象数计）

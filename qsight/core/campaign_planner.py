@@ -277,9 +277,12 @@ async def ensure_authz_experiment_intent(store: Any, task_id: str) -> int:
     payload.update({
         "experiment_id": eid, "preferred_tool": "run_authz_experiment",
         "priority": 99, "steps": 12, "source": "authz_experiment",
-        # Evidence role: mainline sequence gate must not pause this campaign
-        # hard-priority experiment behind unrelated exploration steps.
-        "mainline_role": "evidence", "role": "evidence", "purpose": "evidence",
+        # mainline_role=evidence: mainline sequence gate must not pause this
+        # campaign hard-priority experiment behind unrelated exploration steps.
+        # role=coverage_manager: valid runtime role whose tool surface now
+        # includes run_authz_experiment (previously role="evidence" fell through
+        # to infer_role -> business_tester, which the role guard denied).
+        "mainline_role": "evidence", "role": "coverage_manager", "purpose": "evidence",
         "evidence_only": True,
         "done_when": "已调用 run_authz_experiment 并把 violated/passed/inconclusive verdict 回写；有离群差异需原文复核",
         "campaign_hard_priority": True,

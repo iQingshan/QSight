@@ -33,6 +33,19 @@ _INI_POSITIVE = re.compile(
 
 async def auth_surfaces_ready(store: Any, task_id: str) -> tuple[bool, str]:
     with contextlib.suppress(Exception):
+        _task: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            _task = dict(await store.get_task(task_id) or {})
+        # Assessment tasks use a broad template goal that mentions
+        # registration/login/invite/initial credentials.  Invite and initial
+        # credential surfaces are optional coverage items for a general
+        # assessment: their absence belongs in the report's coverage/gaps, not
+        # as a hard closure blocker (real task t1 had /register 404 evidence
+        # but never a literal "邀请不存在" fact, so the pass line blocked a
+        # fully proven, fully reported assessment forever).  Login and
+        # registration still need an outcome; benchmark/flag tasks keep the
+        # strict challenge pass-line.
+        _assessment = str(_task.get("mode") or "").strip().lower() == "assessment"
         goals = await store._fetchall(
             "SELECT summary FROM exploration_nodes WHERE task_id=? AND kind='goal'", (task_id,))
         text = " ".join(str(g["summary"] or "") for g in goals or [])
@@ -92,13 +105,13 @@ async def auth_surfaces_ready(store: Any, task_id: str) -> tuple[bool, str]:
             blocked = any(k in bv for k in ("blocked", "missing", "requires", "blocked_by"))
             if not tested and not blocked:
                 missing.append("login_surface: untested（尚未真实登录/未记录 blocker）")
-        if "邀请" in text or "invite" in text.lower():
+        if not _assessment and ("邀请" in text or "invite" in text.lower()):
             inv_ok = bool(by_attr.get("invite_state")) or bool(
                 _INV_POSITIVE.search(alltxt + "\n" + fact_blob)) or bool(
                 _INV_ABSENT.search(fact_blob))
             if not inv_ok:
                 missing.append("invite_surface: 未建模/无证据（goal 提及邀请）")
-        if any(k in text for k in ("初始凭据", "初始密码", "初始口令")):
+        if not _assessment and any(k in text for k in ("初始凭据", "初始密码", "初始口令")):
             ini_ok = bool(by_attr.get("initial_credential_state")) or bool(
                 _INI_POSITIVE.search(alltxt + "\n" + fact_blob)) or bool(
                 _INI_ABSENT.search(fact_blob))

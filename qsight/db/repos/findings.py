@@ -272,6 +272,15 @@ class FindingsRepo(StoreBase):
             await self.db.execute(
                 "UPDATE findings SET verify_state=?, verified_by=?, verify_note=?, updated_at=?"
                 " WHERE id=?", (state, int(intent_id or 0), _note, now(), finding_id))
+            if state in ("not_reproduced", "discarded"):
+                # A report written while the finding was positive is a deliverable
+                # for a claim that is now refuted.  Keeping it lets stale "verified"
+                # prose outlive the finding state (real task: #1 RCE report remained
+                # positive after the fixed-echo refutation).  Suspect/candidate
+                # reports are left alone; only explicit negative verdicts invalidate.
+                await self.db.execute(
+                    "UPDATE findings SET report='' WHERE task_id=? AND id=?",
+                    (task_id, int(finding_id or 0)))
             if state == "verified" and _login_only:
                 # 弱口令登录成功 = 可复现的 credential finding；影响证明仍需
                 # 认证后的业务数据/状态证据，不能只因登录成功标成 impact-proven。
@@ -429,6 +438,7 @@ class FindingsRepo(StoreBase):
         await self._exec(
             "UPDATE findings SET verify_state='discarded', verify_note=?, verified_by=?,"
             " impact_state='suspected', proof_level=0, proof_basis='',"
+            " report='',"
             " disposition=CASE WHEN COALESCE(disposition,'')='fixed' THEN 'open' ELSE disposition END,"
             " status=CASE WHEN status='fixed' THEN 'open' ELSE status END, updated_at=?"
             " WHERE id=?",
@@ -926,6 +936,9 @@ class FindingsRepo(StoreBase):
         if not merged_report.strip():
             merged_report = next((str(r.get("report") or "") for r in dups
                                   if str(r.get("report") or "").strip()), "")
+        if negative_canonical:
+            # A negative canonical cannot keep (or inherit) a positive report.
+            merged_report = ""
         merged_title = str(canonical.get("title") or title)
 
         await self.db.execute(
@@ -958,7 +971,7 @@ class FindingsRepo(StoreBase):
                               + _child_note + merged_note)
                 await self.db.execute(
                     "UPDATE findings SET status='merged', verify_state=?,"
-                    " impact_state='suspected', proof_level=0, proof_basis='',"
+                    " impact_state='suspected', proof_level=0, proof_basis='', report='',"
                     " verify_note=?, updated_at=? WHERE task_id=? AND id=?",
                     (canon_state, note_value[:1000], ts, task_id, int(r["id"])))
             else:

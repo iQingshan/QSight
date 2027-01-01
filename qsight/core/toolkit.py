@@ -1732,7 +1732,8 @@ async def finish_intent(ctx: Any, done: bool = True, evidence: str = "",
                 "matrix_gate_asked"):
             row = await ctx.store._fetchone(
                 "SELECT COUNT(*) c FROM tool_runs WHERE task_id=? AND intent_id=?"
-                " AND tool='probe_matrix'", (ctx.task_id, int(getattr(ctx, "intent_id", 0) or 0)))
+                " AND tool='probe_matrix' AND ok=1",
+                (ctx.task_id, int(getattr(ctx, "intent_id", 0) or 0)))
             if int((row or {"c": 0})["c"] or 0) == 0:
                 ctx.extra["matrix_gate_asked"] = True
                 return ("暂不记为完成：这条意图带的是「对照矩阵」剧本，但本意图**一次 `probe_matrix` "
@@ -1825,13 +1826,11 @@ async def finish_intent(ctx: Any, done: bool = True, evidence: str = "",
         # 角色产物交接（docs/343 P1-2）：带进 self_eval，由 worker.settle 的
         # role_handoff 门禁校验；普通意图/非门禁角色可留空。
         se["artifacts"] = dict(artifacts)
-    ctx.extra["self_eval"] = se
     if downgraded:
         with __import__("contextlib").suppress(Exception):
             await ctx.store.add_activity(
                 ctx.task_id, ctx.intent_id, 0, "system", "判据未达成（自动降级）",
                 f"{why}\n判据：{criterion or '（未写判据）'}", kind="system")
-    await _done(ctx, "finish_intent", ok=True)
     # 假设闭环：模型说"这次否定了什么"时，把对应的开放假设关掉。
     # 没有这一步，假设只进不出（实测三轮只有 4 次 record_hypothesis，且从未被关闭），
     # 作战态势里永远挂着几条早就该作废的赌注，后续意图继续围着它们转。
@@ -1919,8 +1918,11 @@ async def finish_intent(ctx: Any, done: bool = True, evidence: str = "",
                 ctx.task_id, ctx.intent_id, 0, "system", "证实了一条方向",
                 _conf[:400], kind="system")
         se["refuted"] = _ref[:400]
-        ctx.extra["self_eval"] = se
     if downgraded:
+        # 判据降级/卡点冲突是"已记录的未完成"：仍算一次被接受的 finish_intent
+        # （done=False），必须写入 self_eval 才能被 worker 的 settle 使用。
+        ctx.extra["self_eval"] = se
+        await _done(ctx, "finish_intent", ok=True)
         return (f"已记录为**未完成**：{why}\n"
                 "如果确实达成了，请带 evidence 重新调用（例："
                 "evidence=\"GET http://h/admin -> 200，页面出现 用户名/退出登录\"）。")
@@ -1968,15 +1970,28 @@ async def finish_intent(ctx: Any, done: bool = True, evidence: str = "",
     if (_pref0 and not _ce0.get("preferred_tool_gate_asked")
             and (_hard0 or (ok and not _blocked_exit0))):
         with __import__("contextlib").suppress(Exception):
+            # campaign_v2_batch 是确定性批量包装器：成功时真正落 tool_runs 的是
+            # 它内部的 probe_many / probe_matrix（tools.py 的补录名单暂未含
+            # campaign_v2_batch 本身）。仍只认 ok=1，二者任一 ok=1 即视为已成功执行。
+            _tr_tools = [_pref0]
+            if _pref0 == "campaign_v2_batch":
+                _tr_tools += ["probe_many", "probe_matrix"]
+            _ph0 = ",".join("?" * len(_tr_tools))
             _tr0 = await ctx.store._fetchone(
-                "SELECT COUNT(*) c FROM tool_runs WHERE task_id=? AND intent_id=? AND tool=?",
-                (ctx.task_id, int(ctx.intent_id), _pref0))
+                "SELECT COUNT(*) c FROM tool_runs WHERE task_id=? AND intent_id=?"
+                f" AND ok=1 AND tool IN ({_ph0})",
+                (ctx.task_id, int(ctx.intent_id), *_tr_tools))
             if int((_tr0 or {"c": 0})["c"] or 0) == 0:
                 _ce0["preferred_tool_gate_asked"] = True
-                return (f"[实验工具门禁] 本意图指定 preferred_tool={_pref0}，但还没有调用过它；"
-                        f"请先调用 `{_pref0}` 写入 verdict/证据，再 finish_intent。"
-                        "即使你判断会话前提不成立，也必须先调用该工具（工具会用匿名+已存凭据做对照并写 verdict）；"
-                        "调用后如仍 blocked，再走 `finish_intent(done=false, blocked_by=\"...\", next_hint=\"...\")`。")
+                # 关键：这里必须早于 self_eval 落库与 finish_intent ok=1 记账，
+                # 否则 worker 的 terminal_tool_accepted 会把它当成已接受并同秒
+                # 写 completed/done（运行遥测里 20 次"必须调用"却 completed）。
+                await _done(ctx, "finish_intent", ok=False, error="preferred_tool_required")
+                return (f"[实验工具门禁] 本意图指定 preferred_tool={_pref0}，但还没有**成功**调用过它"
+                        f"（只认 ok=1 的工具运行记录）。**本次不计为完成**（finish_intent 记 ok=0，"
+                        f"不写 completed/done）；请先调用 `{_pref0}` 写入 verdict/证据，再 finish_intent。"
+                        "若确实做不了，改走阻塞出口 `finish_intent(done=false, blocked_by=\"...\", "
+                        "next_hint=\"...\")`。说明：本门禁每个意图只提醒一次，重试时不再重复拦截。")
     if (ok and _role and not (getattr(ctx, "extra", None) or {}).get("role_gate_asked")
             and not str(blocked_by or se.get("blocked_by") or "").strip()):
         with __import__("contextlib").suppress(Exception):
@@ -1987,17 +2002,19 @@ async def finish_intent(ctx: Any, done: bool = True, evidence: str = "",
                 _ph = ",".join("?" * len(_need))
                 _row = await ctx.store._fetchone(
                     "SELECT COUNT(*) c FROM tool_runs WHERE task_id=? AND intent_id=?"
-                    f" AND tool IN ({_ph})",
+                    f" AND tool IN ({_ph}) AND ok=1",
                     (ctx.task_id, int(getattr(ctx, "intent_id", 0) or 0), *_need))
                 if int((_row or {"c": 0})["c"] or 0) == 0:
                     ctx.extra["role_gate_asked"] = True
-                    return ("暂不记为完成：当前角色 **" + _role + "** 还没有调用本角色专用工具。"
-                            "请先在本意图工具面调用一次 " + " / ".join(_need[:6]) +
+                    await _done(ctx, "finish_intent", ok=False, error="role_tool_required")
+                    return ("暂不记为完成：当前角色 **" + _role + "** 还没有**成功**调用过本角色专用工具"
+                            "（只认 ok=1 的工具运行记录）。**本次不计为完成**（finish_intent 记 ok=0，"
+                            "不写 completed/done）。请先在本意图工具面调用一次 " + " / ".join(_need[:6]) +
                             "，再把本轮实际观察写进 evidence 后 `finish_intent`。\n"
                             "如果本角色工具确实不在当前 worker 工具面、目标不可达或没有可执行"
                             "方向：直接走阻塞出口 `finish_intent(done=false, blocked_by=\"具体原因\", "
                             "next_hint=\"下一步地址+动作\")` —— 带 blocked_by 不会触发本角色门禁，"
-                            "也不会记成完成。本门禁每意图最多提醒一次。")
+                            "也不会记成完成。说明：本门禁每意图最多提醒一次，重试时不再重复拦截。")
     # docs/257 P1-1：利用意图的 finish 必须带状态转移 + oracle（最多拦 2 次，避免无限循环）
     _ce = getattr(ctx, "extra", None) or {}
     # 只在“声称完成”(ok=True) 时强制状态转移三件套；done=false + blocked_by
@@ -2013,6 +2030,11 @@ async def finish_intent(ctx: Any, done: bool = True, evidence: str = "",
                     "`state_before`（当前身份/会话/数据/权限）、`state_after`（动作后的新状态）、"
                     "`oracle`（客观判据：时延/状态/长度/回连/数据变化/flag）。"
                     "写不出状态变化就说明这条链还没形成，把卡点写进 blocked_by 后重试。")
+    # 所有 finish_intent 门禁都通过之后，才写入 self_eval 与 ok=1 台账。
+    # 这样被门禁退回的调用不会留下 self_eval，worker 的 terminal_tool_accepted
+    # 不会提前 settle，意图保持 open 继续补证；tool_runs 也只会看到 ok=0。
+    ctx.extra["self_eval"] = se
+    await _done(ctx, "finish_intent", ok=True)
     # docs/253 C1：利用模式意图结束 → 把这次做了/卡点/下一步写进跨意图账本
     if (getattr(ctx, "extra", None) or {}).get("exploit_mode"):
         with __import__("contextlib").suppress(Exception):

@@ -388,7 +388,8 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
             _used[_name] = int(_used.get(_name) or 0) + 1
             # 台账补录（docs/222 P1）：下面这几个工具自己没调 `record_tool_run`，
             # 于是 report_finding / probe_matrix 在 tool_runs 里永远是 0 行（误导读数）。
-            if _name in ("report_finding", "verify_finding", "probe_matrix", "run_authz_experiment", "flag_hunt",
+            if _name in ("report_finding", "verify_finding", "probe_matrix", "campaign_v2_batch",
+                         "run_authz_experiment", "flag_hunt",
                          "probe_format", "diff_responses", "identity_action",
                          "identity_matrix", "business_flow", "business_race",
                          "verify_ssrf", "verify_http", "verify_session", "verify_takeover",

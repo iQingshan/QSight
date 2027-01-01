@@ -11,7 +11,13 @@
    另一个应用（Rusty Bank），378 次 LLM 里至少 2/3 烧在它上面。
    这里做"题面关键词 × 响应内容"的相关性评分，对不上的地址标 `out_of_task`。
 
-全部是词面/统计判据，没有题型分支。
+    **该启发式只在 flag/bench 任务启用**：真实授权评估（mode=assessment/general）的
+    scope 常是多个子域，子域响应本来就不会出现题面里的"漏洞评估/授权范围"等词；
+    按关键词落空判死会把 scope 内真实主机（如 crm/mail）误标为 out_of_task。
+    评估任务里一律禁用，既不写 `off_task_hosts`，也不向 planner 注入"别再派单"。
+
+判据本身是通用词面/统计，不针对具体目标或题集；唯一的模式边界是 off-task 相关性
+启发式只对 flag/bench 任务生效（真实评估禁用），见 ``off_task_enabled``。
 """
 
 from __future__ import annotations
@@ -131,6 +137,44 @@ async def render(store: Any, task_id: str) -> str:
 # P0-2 目标一致性：scope 里的地址不一定属于本题
 # --------------------------------------------------------------------------- #
 _OFF_KEY = "off_task_hosts"
+_BENCH_CATEGORIES = {"tsecbench", "benchmark", "eval"}
+_BENCH_MODES = {"bench", "benchmark", "tsecbench", "flag", "ctf"}
+_BENCH_TITLE = re.compile(r"TSecBench|\[[A-Za-z0-9]+\]|bctf\d{4}")
+
+
+async def off_task_enabled(store: Any, task_id: str) -> bool:
+    """Whether the title-keyword off-task heuristic may run for this task.
+
+    Only flag/bench tasks (platform-scored CTF) have a "题面描述的那个应用" vs
+    "容器里挂的其它服务" distinction tight enough for a keyword heuristic.
+    Real multi-subdomain assessments must never mark an in-scope host dead just
+    because its response lacks words from the assessment goal.
+    """
+    getter = getattr(store, "get_task", None)
+    if not callable(getter):
+        return False
+    try:
+        task = await getter(task_id)
+    except Exception:                                        # noqa: BLE001
+        return False
+    if not isinstance(task, dict):
+        try:                                                 # noqa: SIM105
+            task = dict(task)
+        except Exception:                                    # noqa: BLE001
+            return False
+    if str(task.get("category") or "").strip().lower() in _BENCH_CATEGORIES:
+        return True
+    if str(task.get("mode") or "").strip().lower() in _BENCH_MODES:
+        return True
+    try:
+        from qsight.core.engagement import task_mode
+
+        if task_mode(task) == "bench":
+            return True
+    except Exception:                                        # noqa: BLE001
+        if _BENCH_TITLE.search(str(task.get("title") or "")):
+            return True
+    return False
 
 
 def relevance(goal: str, body: str) -> int:
@@ -169,7 +213,11 @@ async def note_response(store: Any, task_id: str, host: str, body: str, goal: st
 
     **只有当另一个 host 明确命中题面关键词时**，才可能把某个 host 判为 off-task：
     否则会把"我们自己该打的那个应用"判死（实测 08 号的 217:80 就被误判过）。
+
+    真实评估任务（非 flag/bench）直接返回 False：不记账、不判死、不写活动。
     """
+    if not await off_task_enabled(store, task_id):
+        return False
     if not host or len(str(body or "")) < 200:
         return False
     kws = _keywords(goal)
@@ -198,6 +246,8 @@ async def note_response(store: Any, task_id: str, host: str, body: str, goal: st
 
 
 async def off_task_hosts(store: Any, task_id: str) -> set[str]:
+    if not await off_task_enabled(store, task_id):
+        return set()                     # 真实评估：禁用关键词判死（含历史残留记录）
     data = await _load(store, task_id)
     if not any(int((v or {}).get("hit") or 0) > 0 for v in data.values()):
         return set()                     # 没有任何 host 命中题面 → 无从判断，别乱标
