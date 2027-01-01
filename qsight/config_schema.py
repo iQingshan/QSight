@@ -806,6 +806,11 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         effect="hot",
     ),
     _spec(
+        "autonomy_brief_enabled", group="frontier", label="自主决策简报", type="bool",
+        description="planner 每轮注入“自主决策协议 / 当前主线下一步 / 策略记忆”简报，让模型主导策略选择、系统负责约束与证据；默认开。",
+        effect="hot",
+    ),
+    _spec(
         "run_artifact_auto", group="frontier", label="自动导出 Run Artifact", type="bool",
         description="任务结束后自动写可复现 manifest（默认关；手动导出始终可用）。", effect="hot",
     ),

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { api } from "@/lib/api";
 import type {
-  Approval, SafetyEvent, SafetyGrantRequest, SafetyStatus, Task,
+  Approval, AutonomyStatusResponse, SafetyEvent, SafetyGrantRequest, SafetyStatus, Task,
 } from "@/lib/types";
 import {
   Card, Empty, Field, Icon, KV, StatusPill, TASK_STATUS_LABEL,
@@ -31,6 +31,13 @@ const EMPTY_GRANT_FORM: GrantForm = {
   tool: "", action: "", target: "", method: "", object_ids: "",
   max_actions: "1", ttl_s: "600", allow_mass: false, note: "",
 };
+
+const AUTONOMY_MODES: { key: string; label: string; hint: string }[] = [
+  { key: "observe", label: "只读观察", hint: "拒绝一切状态变更，只允许侦察与取证" },
+  { key: "guarded", label: "默认受护", hint: "只读/可逆自动；破坏性/批量需显式 grant" },
+  { key: "bounded", label: "预授权", hint: "在 standing grants 范围内自主推进，超范围需申请" },
+  { key: "delegated", label: "委托推进", hint: "standing grants 内自主走利用链；越界仍受围栏" },
+];
 
 const CHECKBOX_STYLE: CSSProperties = {
   width: 15, height: 15, minWidth: 15, padding: 0, margin: 0,
@@ -234,6 +241,11 @@ export default function Approvals() {
   const [canaryBusy, setCanaryBusy] = useState(false);
   const [canaryErr, setCanaryErr] = useState("");
 
+  /* ---- 任务自治级别（AI 主导 / 系统约束） ---- */
+  const [autonomy, setAutonomy] = useState<AutonomyStatusResponse | null>(null);
+  const [autonomyBusy, setAutonomyBusy] = useState("");
+  const [autonomyErr, setAutonomyErr] = useState("");
+
   const taskIdRef = useRef(taskId);
   taskIdRef.current = taskId;
   const tabRef = useRef(tab);
@@ -274,9 +286,14 @@ export default function Approvals() {
     if (!silent) setSafetyLoading(true);
     setSafetyErr("");
     try {
-      const st = await api.safety(tid);
+      const [st, aut] = await Promise.all([
+        api.safety(tid),
+        api.taskAutonomy(tid).catch(() => null),
+      ]);
       if (seq !== safetyReqRef.current) return;
       setSafety(st);
+      if (aut) setAutonomy(aut);
+      else setAutonomy(null);
     } catch (e) {
       if (seq !== safetyReqRef.current) return;
       setSafetyErr(errorText(e));
@@ -310,6 +327,9 @@ export default function Approvals() {
     setCanaryName("");
     setCanaryNote("");
     setCanaryErr("");
+    setAutonomy(null);
+    setAutonomyErr("");
+    setAutonomyBusy("");
     setSafety(null);
     setSafetyErr("");
     setSafetyLoading(false);
@@ -528,12 +548,38 @@ export default function Approvals() {
     }
   };
 
+  /* ---- 任务自治级别切换（操作员显式动作；不自动授予破坏性动作） ---- */
+  const saveAutonomy = async (mode: string) => {
+    if (!taskId || autonomyBusy) return;
+    const tid = taskId;
+    setAutonomyBusy(mode);
+    setAutonomyErr("");
+    try {
+      const res = await api.setTaskAutonomy(tid, { mode });
+      push("ok", `任务自治级别已切换为：${mode}`);
+      if (taskIdRef.current !== tid) return;
+      setAutonomy(res);
+      void loadSafety(tid, true);
+    } catch (e) {
+      const msg = errorText(e);
+      setAutonomyErr(msg);
+      push("err", `自治级别切换失败：${msg}`);
+    } finally {
+      setAutonomyBusy((cur) => (cur === mode ? "" : cur));
+    }
+  };
+
   /* ---- 派生展示数据 ---- */
   const pendingCount = pending.length;
   const selectedTask = tasks.find((t) => t.id === taskId) || null;
   const activeGrants = currentSafety?.active_grants ?? [];
   const grantRequests = currentSafety?.grant_requests ?? [];
   const canaries = currentSafety?.canaries ?? [];
+  const currentAutonomy = autonomy && (
+    !autonomy.profile?.task_id || autonomy.profile.task_id === taskId
+  ) ? autonomy : null;
+  const autonomyMode = currentAutonomy?.profile?.mode || "guarded";
+  const autonomyScore = currentAutonomy?.scorecard || {};
   const safetyEvents = currentSafety?.events ?? [];
   const decisions = currentSafety?.decisions ?? {};
   const blockedTotal = toNum(currentSafety?.blocked_total);
@@ -772,6 +818,54 @@ export default function Approvals() {
                       <div className="d">已放行 {currentSafety.approved_total ?? 0} · canary {currentSafety.canary_total ?? 0}{safetyEvents.length ? ` · 最近 ${relTime(safetyEvents[safetyEvents.length - 1]?.ts)}` : ""}</div>
                     </Card>
                   </div>
+
+                  {/* ---- 任务自治级别（AI 主导 / 系统负责约束） ---- */}
+                  <Card
+                    title={<span className="row" style={{ gap: 8 }}><Icon name="bolt" size={15} /> 自治级别（AI 主导 / 系统约束）</span>}
+                    extra={<span className={`chip ${autonomyMode === "observe" ? "ok" : autonomyMode === "guarded" ? "" : "bad"}`}>{autonomyMode}</span>}
+                  >
+                    <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.65, marginBottom: 9 }}>
+                      模型负责“打哪里、为什么、怎么打”；系统负责权限、预算、证据与回放。
+                      <span className="mono"> observe</span> 只读、<span className="mono">guarded</span> 默认受护；
+                      <span className="mono">bounded</span>/<span className="mono">delegated</span> 需操作员通过
+                      <span className="mono"> /api/tasks/{"{task_id}"}/autonomy </span>预置 standing grants（明确 tool/action/target/object_ids），
+                      不会自动授予破坏性动作；切回 guarded/observe 会撤销自治 grant。
+                    </div>
+                    {autonomyErr && (
+                      <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+                        <Icon name="x" size={15} /> <span>{autonomyErr}</span>
+                      </div>
+                    )}
+                    <div className="row wrap" style={{ gap: 8 }}>
+                      {AUTONOMY_MODES.map((m) => (
+                        <button
+                          key={m.key}
+                          type="button"
+                          className={autonomyMode === m.key ? "primary" : "ghost"}
+                          onClick={() => void saveAutonomy(m.key)}
+                          disabled={autonomyBusy !== "" || autonomyMode === m.key}
+                          title={m.hint}
+                        >
+                          {autonomyBusy === m.key ? "切换中…" : m.label}
+                        </button>
+                      ))}
+                    </div>
+                    {currentAutonomy && (
+                      <div className="row wrap" style={{ gap: "6px 14px", marginTop: 10, fontSize: 11.5, color: "var(--muted)" }}>
+                        <span>standing grants <b className="mono">{toNum(autonomyScore.standing_grants)}</b></span>
+                        <span>有效 grant <b className="mono">{toNum(autonomyScore.active_grants)}</b></span>
+                        <span>人工介入 <b className="mono">{toNum(autonomyScore.human_interventions)}</b></span>
+                        <span>自动决策 <b className="mono">{toNum(autonomyScore.auto_decisions)}</b></span>
+                        <span>已证明 finding <b className="mono">{toNum(autonomyScore.verified_proof)}</b></span>
+                        <span>策略记忆 <b className="mono">{toNum(autonomyScore.strategy_memories)}</b></span>
+                        <span>自治后续链 <b className="mono">{toNum(autonomyScore.chain_followups)}</b></span>
+                      </div>
+                    )}
+                    <div className="muted" style={{ fontSize: 11, marginTop: 7 }}>
+                      当前提示：{AUTONOMY_MODES.find((m) => m.key === autonomyMode)?.hint || "默认受护"}。
+                      planner 会收到同一份自治边界与“行动前/行动后自检”协议；观察/审计记录仍进入行动日志与 safety 事件。
+                    </div>
+                  </Card>
 
                   {/* ---- agent 提交的授权申请（待操作员决定） ---- */}
                   <Card

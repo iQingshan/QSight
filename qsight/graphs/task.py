@@ -2906,6 +2906,12 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             system += await _pc.verification_routing(store, task_id)
             system += await _pc.param_space(ctx)
             system += await _pc.endpoint_exhausted(ctx)
+        if bool(getattr(settings, "autonomy_brief_enabled", True)):
+            with contextlib.suppress(Exception):
+                from qsight.core import autonomy as _aut_brief
+
+                system += await _aut_brief.strategy_brief(
+                    store, task_id, settings=settings)
         # 静/动分流（docs/152）：静态钻太久且 0 发现 → 强制转运行期验证
         with contextlib.suppress(Exception):
             system += await _pc.static_dwell(store, task_id)
@@ -5960,6 +5966,12 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                     task_id, 0, 0, "system", "自动复盘入库",
                     f"{len(eps)} 条有效动作链已写入经验库"
                     f"（{len(eps)} 条有效链 / {len(ov.goals)} 个目标）", kind="system")
+        # 策略记忆：只从 verified+proof 的成功任务蒸馏“漏洞类×动作序列×路线”，
+        # 供后续任务 planner 的自主决策简报检索；benchmark 任务不写入。
+        with contextlib.suppress(Exception):
+            from qsight.core import strategy_memory as _sm_fin
+
+            await _sm_fin.record_task_strategy(store, task_id)
         with contextlib.suppress(Exception):
             from qsight.core import wake_bus as _wb_fin
 

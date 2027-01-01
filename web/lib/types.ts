@@ -701,3 +701,47 @@ export interface SafetyRevokeResponse {
   revoked: string;
   status: SafetyStatus;
 }
+
+/** 任务级自治配置：observe / guarded / bounded / delegated。 */
+export interface AutonomyStandingGrant {
+  tool: string;
+  action: string;
+  target: string;
+  method?: string;
+  object_ids?: string[];
+  max_actions?: number;
+  ttl_s?: number;
+  allow_mass?: boolean;
+  note?: string;
+}
+
+export interface AutonomyProfile {
+  task_id?: string;
+  mode: "observe" | "guarded" | "bounded" | "delegated" | string;
+  standing_grants?: AutonomyStandingGrant[];
+  grant_ids?: string[];
+  updated_at?: string;
+  updated_by?: string;
+  note?: string;
+}
+
+export interface AutonomyScorecard {
+  mode?: string;
+  autonomy_ratio?: number | null;
+  auto_decisions?: number;
+  human_interventions?: number;
+  active_grants?: number;
+  standing_grants?: number;
+  safety?: { approved?: number; canary?: number; blocked?: number; destructive_executed?: number };
+  chain_followups?: number;
+  strategy_memories?: number;
+  verified_proof?: number;
+  impact_proven?: number;
+}
+
+export interface AutonomyStatusResponse {
+  ok?: boolean;
+  profile: AutonomyProfile;
+  scorecard: AutonomyScorecard;
+  brief?: string;
+}

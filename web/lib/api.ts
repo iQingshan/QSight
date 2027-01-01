@@ -3,7 +3,8 @@ import type {
 } from "./types";
 import type { SessionsResponse, TimelineResponse, TrafficResponse, ToolHealthResponse } from "./api-types";
 import type {
-  SafetyApproveResponse, SafetyCanary, SafetyGrantRequest, SafetyRevokeResponse, SafetyStatus,
+  AutonomyStatusResponse, SafetyApproveResponse, SafetyCanary, SafetyGrantRequest,
+  SafetyRevokeResponse, SafetyStatus,
 } from "./types";
 
 const TOKEN_KEY = "qsight.token";
@@ -145,6 +146,14 @@ export const api = {
       `/api/tasks/${encodeURIComponent(taskId)}/safety/canaries/${encodeURIComponent(name)}`,
       { method: "DELETE" },
     ),
+  /** 任务级自治配置/计分卡/planner 决策简报。 */
+  taskAutonomy: (taskId: string) =>
+    request<AutonomyStatusResponse>(`/api/tasks/${encodeURIComponent(taskId)}/autonomy`),
+  /** 设置任务自治级别（standing grants 由操作员显式配置；不会自动授予破坏性动作）。 */
+  setTaskAutonomy: (taskId: string, body: { mode: string; standing_grants?: unknown[]; note?: string }) =>
+    request<AutonomyStatusResponse>(`/api/tasks/${encodeURIComponent(taskId)}/autonomy`, {
+      method: "POST", body: JSON.stringify(body),
+    }),
   // ---- Operator handoff（验证码 / 短信 / 2FA / 浏览器人工接管）----
   handoffs: (p: { task_id?: string; intent_id?: string | number; status?: HandoffStatus; limit?: number } = {}) => {
     const q = new URLSearchParams();

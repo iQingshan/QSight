@@ -643,3 +643,22 @@
   - `business` 探测是参数篡改启发式，不等价于完整业务状态机/并发不变量验证；仍需 `business_flow`/`verify_business`。XSS 只检测反射，不覆盖 DOM/存储型；SSRF 依赖 OAST 可用；IDOR 的“同正文”信号可能来自公开数据，需 `verify_idor` 用对象标记确认。
   - 自动候选上限（4/run、16/task）与链 follow-up 上限（3/run、1/class）是降噪策略，可能在高产任务中丢掉部分候选；矩阵行数也受端点/参数上限约束。矩阵为空时需要先有真实流量/端点/参数；纯静态/新任务应先 harvest/mine_params。
   - 仍未跑真实外部靶场或公开基准；9 项新增回归（`tests_local/test_vuln_matrix.py`，不入 Git）用 mock HTTP/OAST 验证矩阵、差分、IDOR/SSRF、业务篡改、逐请求 blocked、自动候选与链投递。全量本地回归 **249 passed**；`recipe_registry validate`/`web_capability_pack validate` 通过；本轮未改前端，`web/out` 未变。对“最强”仍不作营销性断言。
+
+### D72. 自主智能内核 v1：分级自治、AI 决策简报、策略记忆与自治计分卡
+
+- **决定**：
+  - **分级自治（任务级）**：新增 `qsight.core.autonomy` 与 `/api/tasks/{id}/autonomy`。模式 `observe | guarded | bounded | delegated`：
+    - `observe`：安全围栏拒绝任何状态变更（含可逆写），只读侦察/取证；`safety_fence.preflight` 在写判定前直接 deny（`autonomy_observe_only`），`safety.status` 返回 `autonomy_mode`；
+    - `guarded`（默认）：保持既有安全语义；不允许配置 standing grants；
+    - `bounded` / `delegated`：操作员可配置 **standing grants**（明确 tool/action/target/object_ids，禁止 `*` 通配；bounded 单条 ≤20 动作/≤3600s，delegated ≤200 动作/≤86400s；`allow_mass` 必须列 object_ids）。`set_profile` 通过既有 `safety_fence.grant_approval` 创建 scoped grant，切回 guarded/observe 自动撤销本配置创建的 autonomy grant，手动 grant 不受影响。**不会自动授予破坏性动作**：grant 仍来自操作员显式配置，且不可逆/批量始终受围栏与配额约束。
+    - 审批中心“安全授权”tab 增加自治级别卡片：模式切换、当前 standing grants / 人工介入 / 自动决策 / 已验证 finding / 策略记忆 / 自治链计数；standing grants 的细粒度配置走 API（UI 只切模式，避免在未校验 scope 的情况下误配）。
+  - **AI 主导决策简报**：`autonomy.strategy_brief` 注入 planner（`autonomy_brief_enabled`，默认开）：当前自治级别与边界、当前 exploit_builder 主线的 `next_action`、已验证/未验证高危计数、行动前自检（在验证哪条假设、预期观测/失败判据、最便宜的下一步、失败换什么变量）与行动后自检；模型据此自主选择策略，系统继续负责约束、预算、证据与回放。
+  - **策略记忆**：新增 `qsight.core.strategy_memory`。任务终态时从 **verified + proof_level>=3 + evidence_quotes 非空** 的任务蒸馏 `knowledge(kind='strategy')`：漏洞类、真实成功动作序列（`successful_episodes`）、通用利用路线、证据边界；不写入目标专属 payload/秘密。planner 的 `render_advice` 按当前任务目标/finding 的漏洞类与关键词召回最多 2–3 条历史策略，明确标注“历史打法不是当前事实”。benchmark/eval 任务（category=benchmark/eval/tsecbench 等）闭卷：不写入、不召回。落库走统一 `Store.add_knowledge`，受 memory governance 约束。
+  - **自治计分卡**：`autonomy.scorecard` / `GET /api/tasks/{id}/autonomy` 返回 `autonomy_ratio`（auto vs human decisions）、人工介入、自动决策、safety approved/canary/blocked、active/standing grants、自治链 follow-up、策略记忆数、verified_proof/impact_proven；供操作员观察“自主率与安全边界”的平衡。
+- **替代方案**：直接默认放开审批追求“自主”（会把破坏性动作暴露给模型，违背安全边界）；只写一篇愿景不落控制面（无法灰度）；让 standing grants 支持通配 tool/action/target（会成为事实上的无限授权）；把策略记忆从所有任务/未验证猜测写入（会把偶然成功或假阳性扩散）；让 planner 直接读取全量历史目标数据（泄露/上下文膨胀）；只改 prompt 不做可观察指标（无法判断自主是否真的提升）。
+- **理由**：上一轮分析指出 QSight 的瓶颈是“决策闭环 + 自治边界 + 学习评测”。本轮把三件事变成可运行的控制面：模型拿到统一决策输入与策略记忆，自治级别可操作员显式配置，安全围栏对 observe 强制只读，计分卡可观测；同时保持“模型主导判断、系统主导约束”的边界。
+- **风险/边界**：
+  - `bounded`/`delegated` 的实际自治范围取决于操作员配置的 standing grants；UI 目前只切模式，细粒度 grants 需 API/运维脚本；未自动生成“高风险类别的安全策略”。`delegated` 也禁止通配且不能绕过不可逆/批量绝对上限。
+  - `strategy_brief` 是**确定性决策输入**，不是独立的 LLM 自我批评；它把当前主线、自治边界、自检问题交给 planner，是否遵循仍取决于模型。策略记忆召回是类/关键词启发式，非语义向量检索；只记录 verified+proof 成功任务，失败/否定策略暂未写入（避免把未证实教训扩散）。
+  - observe 模式会阻断所有状态变更（包括原本自动放行的可逆写），这是有意的只读档；切回 guarded 后恢复。自治 grant 与手动 grant 的撤销边界按 note 前缀 `autonomy:` 区分；若旧数据/外部脚本手写相同前缀需注意。
+  - 全量本地回归 **254 passed**（新增 5 项 `tests_local/test_autonomy_kernel.py`，不入 Git）；`tsc --noEmit`、`next build` 通过；`web/out` 已重建；实时 API 验证 `GET/POST /api/tasks/{id}/autonomy`、`safety.autonomy_mode`、审批页 200 与新 UI chunk。仍未跑公开/盲测基准，也不能据此宣称“最强”；“全部落地”在本轮落地的是自治内核 v1，而非完整的在线策略学习/外部调度器/全自主长程闭环。

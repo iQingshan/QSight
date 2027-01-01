@@ -90,6 +90,8 @@ TASK_KEYS = {
     "intent_churn": "task.intent_churn.{task_id}",
     # docs/358 P0：长程任务唯一状态（longhorizon_state.py 写/读；计划/计数/预算/租约/报告状态都在这一份 JSON 里）
     "longhorizon_state": "task.longhorizon_state.{task_id}",
+    # 任务级自治级别与 standing grants（autonomy.py 写/读；safety_fence observe 强制只读）
+    "autonomy_profile": "task.autonomy.profile.{task_id}",
 }
 
 #: 全局键（不带 task_id）

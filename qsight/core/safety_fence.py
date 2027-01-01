@@ -3226,6 +3226,12 @@ async def preflight(
     store = getattr(ctx, "store", None)
     tid = str(getattr(ctx, "task_id", "") or "")
     intent_id = int(getattr(ctx, "intent_id", 0) or 0)
+    _autonomy_mode = "guarded"
+    if store is not None and tid:
+        with contextlib.suppress(Exception):
+            from qsight.core import autonomy as _autonomy
+
+            _autonomy_mode = await _autonomy.profile_mode(store, tid)
     detail = ""
     if a.tool == "bash":
         detail = _norm_text(str((args or {}).get("command") or ""))[:260]
@@ -3313,6 +3319,14 @@ async def preflight(
                 return FenceDecision(effect=effect, impact=a.impact, assessment=a, allowed=True,
                                      message=message, reason=reason, grant_id=grant_id,
                                      event_id=event_id)
+
+            # ---------- 分级自治：observe 只读，拒绝任何状态变更 ----------
+            if _autonomy_mode == "observe":
+                return await _block(
+                    "deny", "autonomy_observe_only",
+                    note="任务自治级别为 observe（只读观察）：拒绝任何写/状态变更；"
+                         "需要推进时由操作员切换为 guarded/bounded/delegated。",
+                )
 
             # ---------- 破坏性/批量：显式 scoped approval ----------
             if a.impact is Impact.DESTRUCTIVE:
@@ -3716,6 +3730,12 @@ async def status(store: Any, task_id: str, *, settings: Any = None, now: float |
         and _float(g.get("expires_ts"), 0.0) > now
         and int(g.get("used") or 0) < int(g.get("max_actions") or 1)
     ]
+    autonomy_mode = "guarded"
+    if store is not None and tid:
+        with contextlib.suppress(Exception):
+            from qsight.core import autonomy as _autonomy_st
+
+            autonomy_mode = await _autonomy_st.profile_mode(store, tid)
     recent = _recent_writes(state, now, lim)
     decisions = {str(k): int(v or 0) for k, v in (state.get("decisions") or {}).items()}
     counts = {i.value: int((state.get("counts") or {}).get(i.value) or 0) for i in Impact}
@@ -3734,6 +3754,7 @@ async def status(store: Any, task_id: str, *, settings: Any = None, now: float |
         "task_id": tid,
         "generated_at": _now_iso(now),
         "enabled": bool(lim.enabled),
+        "autonomy_mode": autonomy_mode,
         "policy": {
             "mode": "enforce",
             "destructive": "explicit scoped approval required",

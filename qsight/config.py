@@ -220,6 +220,8 @@ class Settings(BaseSettings):
     #: 证据强门禁灰度：true 时仍执行 require_proof_cert / evidence_snapshot_required /
     #: strict_goal_evidence 检查并记录 activity，但失败不阻断收口（用于先观察误伤）。
     proof_gate_shadow: bool = False
+    #: Planner 注入“自主决策协议 / 策略记忆 / 当前主线下一步”简报（AI 主导决策）。
+    autonomy_brief_enabled: bool = True
     #: 任务结束自动导出脱敏可复现 artifact（手动导出始终可用；全量证据需显式请求）。
     run_artifact_auto: bool = True
     #: skill provenance：off / advisory / enforce。
