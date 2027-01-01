@@ -262,6 +262,10 @@ class CredentialArgs(BaseModel):
 class HarvestArgs(BaseModel):
     url: str = Field(description="入口页面 URL（SPA 首页或登录页）")
     max_chunks: int = Field(default=40, description="最多下载多少个 JS chunk")
+class MineParamsArgs(BaseModel):
+    url: str = Field(description="入口页面 URL（SPA 首页或登录页）")
+    max_chunks: int = Field(default=24, description="最多下载多少个 JS chunk")
+    max_candidates: int = Field(default=120, description="最多返回多少个参数候选")
 class PermTreeArgs(BaseModel):
     url: str = Field(description="入口页面 URL")
     max_chunks: int = Field(default=40, description="最多下载多少个 JS chunk")

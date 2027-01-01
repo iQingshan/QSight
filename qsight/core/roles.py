@@ -40,7 +40,7 @@ ROLES: dict[str, dict[str, Any]] = {
                   "identity_action", "identity_matrix",
                   "verify_http", "verify_ssrf", "verify_session", "verify_takeover",
                   "verify_business", "verify_timing", "verify_evm",
-                  "verify_sqli", "asset_search"),
+                  "verify_sqli", "verify_idor", "verify_ssti", "asset_search", "mine_params"),
     },
     "source_auditor": {
         "name": "源码审计",
@@ -77,7 +77,7 @@ ROLES: dict[str, dict[str, Any]] = {
                   "diff_responses", "traffic_search", "traffic_get", "session_open",
                   "session_send", "session_list", "record_credential", "identity_action",
                   "identity_matrix", "record_fact", "report_finding", "verify_http",
-                  "load_skill", "subagent_run"),
+                  "verify_idor", "mine_params", "load_skill", "subagent_run"),
     },
     "protocol_tester": {
         "name": "协议 / Agent / 合约 / 移动端",
@@ -106,7 +106,7 @@ ROLES: dict[str, dict[str, Any]] = {
                   "subagent_run", "identity_action", "identity_matrix",
                   "verify_ssrf", "verify_http", "verify_session", "verify_takeover",
                   "verify_business", "verify_timing", "verify_evm",
-                  "verify_sqli"),
+                  "verify_sqli", "verify_idor", "verify_ssti"),
     },
     "coverage_manager": {
         "name": "覆盖管理",
@@ -124,7 +124,7 @@ ROLES: dict[str, dict[str, Any]] = {
                   # classified as coverage_manager (覆盖/入口/矩阵/身份对照).  These
                   # tools must be on the role surface or the runtime role guard
                   # rejects every campaign_v2_batch call (12/12 observed).
-                  "campaign_v2_batch", "run_authz_experiment", "asset_search"),
+                  "campaign_v2_batch", "run_authz_experiment", "asset_search", "mine_params"),
     },
     "worker": {"name": "执行者", "prompt": "", "tools": ()},
 }
@@ -270,7 +270,7 @@ def tools_for(role: str) -> tuple[str, ...]:
 REQUIRED_TOOLS: dict[str, tuple[str, ...]] = {
     "verifier": ("verify_finding", "verify_ssrf", "verify_http", "verify_session",
                  "verify_takeover", "verify_business",
-                 "verify_timing", "verify_evm", "verify_sqli"),
+                 "verify_timing", "verify_evm", "verify_sqli", "verify_idor", "verify_ssti"),
     "business_tester": ("business_flow", "business_race", "verify_business"),
     "source_auditor": ("source_audit", "read_file", "grep_file", "apk_inspect", "bin_inspect"),
     "api_tester": ("probe_api", "probe_matrix", "probe_format", "identity_action"),

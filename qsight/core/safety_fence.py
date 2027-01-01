@@ -286,7 +286,9 @@ _HIGH_AUTONOMY_ALLOW_KINDS: frozenset[str] = frozenset()
 
 #: 一次调用会在内部发出多个真实请求的工具：破坏性配额按影响对象数计，
 #: 避免“一次 probe_matrix 打 6 个重置请求只算 1 次配额”。
-_OBJECT_QUOTA_TOOLS: frozenset[str] = frozenset({"probe_matrix", "run_authz_experiment"})
+_OBJECT_QUOTA_TOOLS: frozenset[str] = frozenset({
+    "probe_matrix", "run_authz_experiment", "verify_idor", "verify_ssti",
+})
 
 
 # --------------------------------------------------------------------------- #
@@ -1734,9 +1736,40 @@ def _classify_diff_responses(a: Mapping[str, Any]) -> Assessment:
 def _classify_verify_http(a: Mapping[str, Any]) -> Assessment:
     return _assess_http_request(
         "verify_http", str(a.get("method") or "GET"), str(a.get("url") or ""),
-        str(a.get("body") or a.get("json_body") or ""),
+        str(a.get("body") or a.get("json_body") or a.get("body_template") or ""),
         objects=1, mass=False,
     )
+
+
+def _classify_verify_idor(a: Mapping[str, Any]) -> Assessment:
+    """IDOR 验证会用两个身份打同一对象：写方法按 2 个对象动作/批量处理。"""
+    p = _assess_http_request(
+        "verify_idor", str(a.get("method") or "GET"), str(a.get("url") or ""),
+        str(a.get("body") or a.get("json_body") or ""), objects=1, mass=False)
+    if not p.state_changing:
+        return p
+    return _with(
+        p, objects=max(2, p.objects), mass=True,
+        summary="verify_idor：同一对象以两个身份各写一次（最多 2 次写请求）",
+        reasons=tuple(dict.fromkeys(list(p.reasons) + ["IDOR 验证含两个身份的重复写"])))
+
+
+def _classify_verify_ssti(a: Mapping[str, Any]) -> Assessment:
+    """SSTI 验证按 repeat 对 baseline/payload 各发请求：写方法按实际次数计批量。"""
+    p = _assess_http_request(
+        "verify_ssti", str(a.get("method") or "GET"), str(a.get("url") or ""),
+        str(a.get("body_template") or a.get("body") or ""), objects=1, mass=False)
+    if not p.state_changing:
+        return p
+    try:
+        reps = max(1, min(4, int(a.get("repeat") or 2)))
+    except (TypeError, ValueError):
+        reps = 2
+    total = max(2, 2 * reps)
+    return _with(
+        p, objects=total, mass=True,
+        summary=f"verify_ssti：baseline/payload 各 {reps} 次（最多 {total} 次写请求）",
+        reasons=tuple(dict.fromkeys(list(p.reasons) + [f"SSTI 正/负对照共 {total} 次请求"])))
 
 
 def _classify_verify_timing(a: Mapping[str, Any]) -> Assessment:
@@ -2367,7 +2400,7 @@ _LOCAL_READ_ONLY_TOOLS = frozenset({
     "ldap_search", "list_assets", "list_companies", "list_credentials", "list_facts",
     "list_findings", "list_goals", "list_proofs", "list_skills", "list_untested_assets",
     "list_worker_traces", "load_skill", "node_detail", "oast_check", "oast_new",
-    "perm_tree", "port_scan", "progress_check", "prove_goal", "read_file",
+    "perm_tree", "port_scan", "progress_check", "prove_goal", "read_file", "mine_params",
     "record_credential", "record_experience", "record_fact", "record_hypothesis",
     "record_intelligence", "report_finding", "request_tool_approval", "rev_template",
     "safety_status", "request_safety_grant",
@@ -2453,6 +2486,10 @@ def classify(tool: str, args: Mapping[str, Any] | None = None) -> Assessment:
             return _classify_diff_responses(a)
         if t == "verify_http":
             return _classify_verify_http(a)
+        if t == "verify_idor":
+            return _classify_verify_idor(a)
+        if t == "verify_ssti":
+            return _classify_verify_ssti(a)
         if t == "verify_timing":
             return _classify_verify_timing(a)
         if t == "verify_sqli":

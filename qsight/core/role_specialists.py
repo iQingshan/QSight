@@ -366,6 +366,7 @@ _register(_build_role(
         "bash", "traffic_get", "traffic_search", "evidence_search", "goal_list",
         "goal_update", "goal_todo", "subagent_run", "load_skill", "exploit_search",
         "rev_template", "apk_inspect", "bin_inspect", "verify_finding", "verify_http",
+        "verify_idor", "verify_ssti", "mine_params",
         "http_request", "report_finding", "record_fact", "finish_intent",
     ),
     required_tools=("probe_matrix", "session_open", "identity_action", "business_flow",
@@ -518,7 +519,7 @@ _register(_build_role(
 - 先锁定 claim 与原始证据引用（`traffic_get` / `evidence_search`），再在不复用原意图结论的
   前提下重放最小请求（必要时新建会话/身份）。
 - 用 `verify_finding` 或对应类别工具（`verify_http` / `verify_ssrf` / `verify_business` /
-  `verify_timing` / `verify_evm` / `verify_sqli`）与 `diff_responses` 对照；
+  `verify_timing` / `verify_evm` / `verify_sqli` / `verify_idor` / `verify_ssti`）与 `diff_responses` 对照；
   记录 `compared_to` 与 `observed`。
 - 分级：suspect（仅状态码/长度/错误差异，无内容证据）→ reproducible（稳定复现同一行为）
   → impact-proven（读到他人/内部数据、状态/金额/权限改变、执行、目标物）。
@@ -529,13 +530,14 @@ _register(_build_role(
             "可复现/影响已证明；状态码或长度差异不算影响。",
     tools=(
         "verify_finding", "verify_http", "verify_ssrf", "verify_business", "verify_timing",
-        "verify_evm", "verify_sqli", "discard_finding", "invalidate_fact", "diff_responses",
+        "verify_evm", "verify_sqli", "verify_idor", "verify_ssti", "discard_finding", "invalidate_fact", "diff_responses",
         "traffic_get", "traffic_search", "evidence_search", "http_request", "session_open",
         "session_send", "session_list", "probe_matrix", "identity_action", "identity_matrix",
         "report_finding", "record_fact", "finish_intent", "subagent_run", "load_skill",
     ),
     required_tools=("verify_finding", "verify_http", "verify_ssrf", "verify_business",
-                    "verify_timing", "verify_evm", "verify_sqli", "discard_finding"),
+                    "verify_timing", "verify_evm", "verify_sqli", "verify_idor", "verify_ssti",
+                    "discard_finding"),
     acceptance=(
         _art("claim_under_test", "待证命题", "要验证的具体 claim、来源引用与预期影响",
              ("claim", "source_ref", "expected_impact")),

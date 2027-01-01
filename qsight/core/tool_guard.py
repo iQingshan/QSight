@@ -86,7 +86,8 @@ _HTTP_TOOLS = frozenset({
     "html_extract", "diff_responses", "business_flow", "business_race",
     "identity_action", "identity_matrix", "verify_http", "verify_ssrf",
     "verify_session", "verify_takeover", "verify_business", "verify_timing",
-    "verify_evm", "verify_sqli", "oast_new", "oast_check",
+    "verify_evm", "verify_sqli", "verify_idor", "verify_ssti", "oast_new", "oast_check",
+    "mine_params",
 })
 
 

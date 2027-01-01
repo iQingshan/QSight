@@ -607,3 +607,19 @@
   - canary strict 模式下必须预先登记自建对象，否则凭据变更一律审批；`safety_status`/`request_safety_grant` 已挂到 worker 核心工具与 COMMON_SAFE_TOOLS，但模型是否主动调用取决于提示词。
   - 新设置已进入 `config_schema`（安全/前沿组），但未对每个新开关做真实 UI 点击回归；审批中心新增卡片通过 `tsc`、`next build` 与实时 API smoke。
   - 全量本地回归 **231 passed**（其中新增 15 项 `tests_local/test_backlog_landing.py`，不入 Git）；`tsc --noEmit`、`next build` 通过；实时 API 验证 `safety` 新字段、canary 增删、统一 goals 返回（persistent 1 + task_goal 5）。多主机/长程仍按 D36 既有边界，未新增调度接管。
+
+### D70. 挖洞能力强化：IDOR/SSTI 专用验证、参数挖掘与「找到→验证」路由
+
+- **决定**：
+  - **`verify_idor`（IDOR/BOLA 身份×对象验证）**：新增 `Verifiers.verify_idor` 与工具 schema。输入对象 URL、受害凭据、攻击凭据（0=匿名）、受害对象唯一标记 `expect_contains`、负向对照 `control_url`。要求受害身份与攻击身份是**不同凭据/不同用户名且各自解析出认证头**；受害/攻击响应都含唯一标记，而匿名或 `control_url` 不含该标记才判 reproduced；拒绝同一凭据/同一账号、共用认证头、无会话头、非 GET 却无 `control_url` 等误判路径。记录受害/攻击/负控 exchange，经统一 bridge 升级 finding；写方法按“双身份两次写”计对象配额并归入 `_OBJECT_QUOTA_TOOLS`，不会变成只读旁路。
+  - **`verify_ssti`（模板求值验证）**：同一模板位点分别注入 `baseline_value` 与表达式 `payload`，各重复 `repeat` 次；要求 payload 响应稳定包含唯一 `expect_contains`，baseline 不包含；拒绝 baseline 也命中、payload 不稳定、或 payload 与 baseline 完全相同（疑似回显）的情形。记录 baseline/payload exchanges 并经 bridge 升级；写方法按正/负重复次数计入批量对象配额。
+  - **`mine_params` 参数挖掘**：从真实入口页/同源 JS/表单提取 `form name`、URL 查询键、JS 请求体对象字段（`data/params/body/query/payload/...`、`JSON.stringify({...})`、`URLSearchParams`）与高信号 JS 字段名；写入 `task_memo.param_candidates` 与 endpoint book 的 `candidate_params`，由 `endpoints.summary` 和 planner `param_space` 展示。`harvest_frontend` 自动顺带挖掘并落候选（不需要额外一步）；工具本身只做只读侦察，不发爆破请求。
+  - **候选→专用验证器路由**：`planner_context.verification_routing` 对未 verified 的 high/critical finding 按机制词路由到 `verify_idor` / `verify_ssti` / `verify_sqli` / `verify_ssrf` / `verify_takeover|session` / `verify_business` / `verify_http`，并明确传 `finding_id`；接入 planner 上下文，避免“发现了却停在 candidate”。
+  - **能力面与路由同步**：新工具进 `toolkit.SPECS`、`agents.T_WORKER`、`TOOL_HINTS`、`roles`（verifier/exploit_builder/coverage_manager/api_tester）、`role_specialists`、`web_capability_pack`（access_control/ssti 阶段与 KNOWN_TOOLS）、`recipe_registry`（新增 verify-idor/verify-ssti oracle，清单内相应 gap 清除）、`tool_guard._HTTP_TOOLS` 与 safety fence 分类。`recipe_registry validate` 与 `web_capability_pack.validate` 均通过。
+- **替代方案**：只用 `probe_matrix`/`verify_http` 手工拼接越权证据（无专用 verifier，证据字段/正负对照/写回口径不统一）；把 IDOR 简化成“状态码不同”（会误判 200 页面/公开数据）；SSTI 只看回显或报错（会把反射当注入）；让 planner 自己从 JS 里猜参数名（噪声大且不可复用）；直接做自动利用/自动批量写入（越过授权边界且证据不可控）。
+- **理由**：IDOR/BOLA 与 SSTI 是 Web/API 评估中最常见、也最容易误判的高价值类型；把“对象专属标记 + 不同真实身份 + 负向对照”和“表达式求值标记 + baseline 对照”做成确定性 verifier，才能让挖洞从“发现候选”稳定走到“可回放、可写回、可复核”的结论。参数挖掘补上“有端点但不知道参数位”的缺口，`verification_routing` 则把发现和专用验证器接上。
+- **风险/边界**：
+  - 本轮新增的 9 项测试（`tests_local/test_discovery_upgrade.py`，不入 Git）用 mock HTTP 验证了正/负/回显/重复/身份头守卫/安全分类与注册；**未在真实外部目标上重新跑 IDOR/SSTI 实网验证**。`verify_idor` 要求受害对象有唯一可验证标记和两个真实不同身份；匿名越权需显式 `attacker_credential_id=0` 且提供 `control_url`。`verify_ssti` 只证明“模板求值”这一层，不自动证明文件读取/命令执行；需要 worker 先用 `template_probe` 提供正确引擎/载荷。
+  - 仍无专用 `verify_xss` / `verify_upload` / `verify_graphql` / `verify_oauth` / `verify_jwt` / `verify_rce` verifier；这些仍复用 `verify_http`/`verify_session`/浏览器/OAST/`verify_finding`，属于下一步。
+  - 新工具沿用原有 proof gate、canary、安全围栏与操作员审批；`verify_idor`/`verify_ssti` 的写方法按多对象/批量计额，可能需要 scoped grant/审批，这是有意的安全边界而非回归。
+  - 全量本地回归 **240 passed**（231 + 9）；`recipe_registry validate`、`web_capability_pack validate` 通过；本轮未改前端，`web/out` 未变。按 D1/D20 口径，不能仅凭新增 verifier 宣称“渗透测试最强 agent”；还需公开/盲测基准、真实靶场与误报率数据支撑。本轮目标是把可验证的挖洞硬能力补齐并保留安全边界，而不是做营销性结论。

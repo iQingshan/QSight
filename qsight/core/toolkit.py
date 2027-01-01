@@ -3334,6 +3334,20 @@ SPECS.extend([
          "升级 finding（仅 status=200 不足以 verified）。",
          _verifiers_tools.VerifyHTTPArgs, _verifiers_tools.verify_http, True,
          ("验证", "复现", "影响", "复核", "status", "contains", "json", "oracle")),
+    Spec("verify_idor",
+         "IDOR/BOLA 身份×对象对照 oracle：受害凭据能读对象专属标记、攻击凭据也能读同一标记、"
+         "匿名/control_url 读不到；两个凭据必须是不同身份。验证成功经 proof gate / ProofObject "
+         "升级 finding，失败不会把状态码差异当越权。",
+         _verifiers_tools.VerifyIdorArgs, _verifiers_tools.verify_idor, True,
+         ("idor", "越权", "未授权", "水平越权", "垂直越权", "bola", "对象", "归属",
+          "access control", "authorization", "身份对照")),
+    Spec("verify_ssti",
+         "SSTI 求值 oracle：同一模板位点分别注入 baseline 与表达式载荷，重复验证表达式产出唯一标记"
+         "而 baseline 不产出；仅报错/原样反射/页面常量不算。传 finding_id 或按 URL 匹配后经 "
+         "proof gate / ProofObject 升级 finding。",
+         _verifiers_tools.VerifySstiArgs, _verifiers_tools.verify_ssti, True,
+         ("ssti", "模板注入", "服务端模板", "template injection", "template", "模板",
+          "表达式", "jinja", "twig", "freemarker", "thymeleaf", "spel", "ognl")),
     Spec("verify_session",
          "会话/登录有效性 oracle：给定 credential_id + 受保护 URL，做匿名/认证双请求；"
          "必要时用保存的登录配方有界重登一次。登录页/密码错误/与匿名同形 → 判未认证并把凭据标 "

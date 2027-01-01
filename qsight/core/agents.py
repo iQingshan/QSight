@@ -36,6 +36,7 @@ T_WORKER = ["http_request", "probe_many", "http_scan", "tcp_probe", "sqlmap_scan
             "credential_rule_infer",
             "oast_new", "oast_check", "discard_finding",
             "exploit_search", "browse", "browser", "harvest_frontend", "perm_tree",
+            "mine_params",
             "ws_probe", "graphql_introspect",
             # `flag_hunt` / `rev_template` 曾经只在工具层实现、没进白名单 ——
             # 绑定模型根本看不到它们（1782 次调用里 0 次）。
@@ -143,6 +144,8 @@ TOOL_HINTS: dict[str, tuple[str, ...]] = {
     "request_tool_approval": ("审批", "高危", "授权", "危险操作"),
     "safety_status": ("安全", "围栏", "授权", "审批", "拦截", "canary"),
     "request_safety_grant": ("授权", "审批", "拦截", "危险", "安全", "放行", "canary", "申请"),
+    "mine_params": ("参数", "字段", "隐藏参数", "参数发现", "参数名", "参数位", "表单", "请求体",
+                    "param", "parameter", "params", "field", "fields", "query"),
     "record_hypothesis": ("假设", "预判", "猜想", "验证思路"),
     "service": ("后台", "服务", "监听", "常驻", "端口", "起服务", "长跑", "回调", "服务器"),
     "probe_variants": ("变体", "编码", "绕过", "变形", "大小写"),
@@ -174,6 +177,10 @@ TOOL_HINTS: dict[str, tuple[str, ...]] = {
     "identity_matrix": ("身份矩阵", "越权", "未授权", "不同身份", "匿名", "低权", "高权", "idor", "身份对照"),
     "verify_ssrf": ("回连", "ssrf", "xxe", "带外", "oob", "复现", "验证"),
     "verify_http": ("验证", "复现", "影响", "复核", "status", "contains", "json", "oracle"),
+    "verify_idor": ("idor", "越权", "未授权", "水平越权", "垂直越权", "bola", "对象", "归属",
+                    "access control", "authorization", "身份对照"),
+    "verify_ssti": ("ssti", "模板注入", "服务端模板", "template injection", "template", "模板",
+                    "表达式", "jinja", "twig", "freemarker", "thymeleaf", "spel", "ognl"),
     "payload_build": ("payload", "artifact", "base64", "编码", "序列化", "multipart",
                       "gadget", "waf", "绕过", "二进制", "ysoserial"),
     "context_tail": ("tail", "增量", "前缀", "前缀版本", "兄弟进展", "latest", "since"),
@@ -305,6 +312,7 @@ _NEW_CAP_TOOLS = {
     "verify_takeover",
     "verify_business", "verify_timing", "verify_evm", "verify_sqli", "subagent_run", "run_oracle",
     "browser", "graph_walk", "template_probe", "race_experiment", "blind_extract",
+    "verify_idor", "verify_ssti", "mine_params",
 }
 # 非 profile 常驻、仅按提示词命中的工具：probe_api 只在接口/字段类意图里值得付 schema；
 # 结论复核/推翻/丢弃三件套也按关键词放行（否则 T_WORKER 里配了、worker 实际仍拿不到）。

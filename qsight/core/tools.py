@@ -56,7 +56,7 @@ from qsight.core.tool_schemas import (
     GetTraceHandleArgs, GoalMetArgs, GraphOverviewArgs, GraphqlArgs, HarvestArgs, HttpRequestArgs, HttpScanArgs,
     InsertAssetsArgs, IntelArgs, InvalidateFactArgs, KillWorkArgs, ListAssetsArgs,
     ListCompaniesArgs, ListFactsArgs, ListFindingsArgs, ListGoalsArgs, ListProofsArgs,
-    ListUntestedArgs,
+    ListUntestedArgs, MineParamsArgs,
     NodeDetailArgs, OastCheckArgs, OastNewArgs, PermTreeArgs, ProbeApiArgs, ProbeFormatArgs,
     ProbeMatrixArgs, ProbeManyArgs, AuthzRunArgs, ReconFusionArgs, CampaignV2BatchArgs,
     ProveGoalArgs, ReadFileArgs, RecordExperienceArgs, RecordFactArgs, ReportFindingArgs,
@@ -3874,6 +3874,9 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
     async def discover_endpoints(**kw: Any) -> str:
         return await _recon.discover_endpoints(ctx, **kw)
 
+    async def mine_params(**kw: Any) -> str:
+        return await _recon.mine_params(ctx, **kw)
+
     # ---------------- 浏览器/协议/请求格式（实现下沉到 tools_protocol.py） ----------------
     from qsight.core import tools_protocol as _proto
 
@@ -4002,6 +4005,10 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                              "先跑它比逐个猜路径高效得多。", HarvestArgs, harvest_frontend),
         _tool("discover_endpoints", "从一个页面及其同源 JS 里提取**真实存在的接口路径**并登记为资产。要测之前先跑它，别猜文件名（猜路径是实测里最烧步数的失败模式）。",
               DiscoverArgs, discover_endpoints),
+        _tool("mine_params", "从入口页/同源 JS/表单中挖**真实参数名**（表单 name、URL 查询键、JS 请求体字段），"
+                             "写入任务参数候选供后续 probe_many/probe_matrix/probe_api 使用；只做侦察，不发爆破请求。"
+                             "发现接口后应先跑它，再决定注入/越权/业务逻辑方向。",
+              MineParamsArgs, mine_params, read_only=True),
         _tool("perm_tree", "从前端代码重建权限点清单（权限码 + 路由映射），给越权/IDOR 测试提供靶点列表。", PermTreeArgs,
               perm_tree, read_only=True),
         _tool("browse", "用真实浏览器渲染页面（等 JS 执行完），返回渲染后的正文/链接/脚本/表单/localStorage/Cookie 名/控制台错误。"

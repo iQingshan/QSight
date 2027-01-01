@@ -2903,6 +2903,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         with contextlib.suppress(Exception):
             system += await _pc.conclusion_gap(store, task_id)
             system += await _pc.exploit_pairing(store, task_id)
+            system += await _pc.verification_routing(store, task_id)
             system += await _pc.param_space(ctx)
             system += await _pc.endpoint_exhausted(ctx)
         # 静/动分流（docs/152）：静态钻太久且 0 发现 → 强制转运行期验证

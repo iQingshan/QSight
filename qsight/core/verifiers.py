@@ -1847,9 +1847,357 @@ async def verify_takeover(ctx: Any, login_url: str = "", username: str = "",
     }, ensure_ascii=False)[:10000]
 
 
+class VerifyIdorArgs(BaseModel):
+    url: str = Field(description="包含受害对象（对象 id/路径）的完整 URL")
+    method: str = Field(default="GET", description="GET/POST/PUT/PATCH/DELETE")
+    headers: dict[str, str] = Field(default_factory=dict, description="附加头（不含认证，认证由 credential_id 注入）")
+    body: str = Field(default="", description="可选请求体；越权对象在 body 中时传入")
+    victim_credential_id: int = Field(description="对象所属/高权身份 credential id（必须属于本任务）")
+    attacker_credential_id: int = Field(default=0, description="攻击者身份 credential id；0=匿名")
+    expect_contains: str = Field(min_length=4, description="只在受害对象响应中出现的唯一标记（如他人邮箱/私有字段值）")
+    control_url: str = Field(default="", description="负向对照 URL（攻击者访问自己的/无对象资源）；attacker=0 时必填")
+    finding_id: int = Field(default=0, description="可选：验证通过时写回该 finding 的 verified 状态")
+    timeout_s: float = Field(default=25.0, description="单请求超时秒")
+
+
+async def verify_idor(ctx: Any, url: str = "", method: str = "GET",
+                      headers: dict[str, str] | None = None, body: str = "",
+                      victim_credential_id: int = 0, attacker_credential_id: int = 0,
+                      expect_contains: str = "", control_url: str = "",
+                      finding_id: int = 0, timeout_s: float = 25.0) -> str:
+    """IDOR/BOLA 对照 oracle：受害身份可读、攻击身份也可读、匿名/对照不可读。
+
+    这不是“状态码不同就算越权”：要求一个**对象专属标记**（如受害者的邮箱、
+    私有字段值）同时出现在受害/攻击身份响应中，并且不出现在匿名（或
+    control_url）负向对照里。两个凭据必须属于本任务且不是同一身份；同一账号
+    的两个会话不能充当“低权/高权”对照。用于把已发现的越权候选升级为可回查
+    evidence + ProofObject 的 finding；只有 confirmed 才写回。
+    """
+    from qsight.core import sessions as _sessions
+
+    target = str(url or "").strip()
+    marker = str(expect_contains or "").strip()
+    vcid = int(victim_credential_id or 0)
+    acid = int(attacker_credential_id or 0)
+    base: dict[str, Any] = {
+        "kind": "idor", "url": target, "method": str(method or "GET").upper(),
+        "victim_credential_id": vcid, "attacker_credential_id": acid,
+        "verdict": "unknown", "writeback": None,
+    }
+    if not target or vcid <= 0 or len(marker) < 4:
+        return json.dumps({**base, "error": "需要 url、victim_credential_id>0 且 expect_contains>=4 字符"}, ensure_ascii=False)[:4000]
+    if acid == vcid:
+        return json.dumps({**base, "error": "attacker_credential_id 不能等于 victim_credential_id；同一身份不构成越权对照"}, ensure_ascii=False)[:4000]
+    ctrl = str(control_url or "").strip()
+    if not ctrl and acid == 0:
+        return json.dumps({**base, "error": "匿名攻击（attacker=0）必须提供 control_url 作为负向对照"}, ensure_ascii=False)[:4000]
+    if not ctrl and base["method"] != "GET":
+        return json.dumps({**base, "error": "非 GET 的越权验证必须提供 control_url，避免额外发送匿名写请求"}, ensure_ascii=False)[:4000]
+
+    store = getattr(ctx, "store", None)
+    cred_rows: dict[int, dict[str, Any]] = {}
+    for cid in {vcid, acid} - {0}:
+        row = None
+        with contextlib.suppress(Exception):
+            row = await store.get_credential(cid) if store is not None else None
+        if row is None or (row.get("task_id") not in (None, getattr(ctx, "task_id", None))):
+            return json.dumps({**base, "error": f"凭据 #{cid} 不存在或不属于本任务"}, ensure_ascii=False)[:4000]
+        cred_rows[cid] = dict(row)
+    if acid and vcid in cred_rows and acid in cred_rows:
+        u1 = str(cred_rows[vcid].get("username") or "").strip().lower()
+        u2 = str(cred_rows[acid].get("username") or "").strip().lower()
+        if u1 and u2 and u1 == u2:
+            return json.dumps({**base, "error": "两个凭据用户名相同，不能作为不同身份；请换低权/高权账号"}, ensure_ascii=False)[:4000]
+
+    for _k in (headers or {}):
+        if str(_k).lower() in ("authorization", "cookie", "x-auth-token", "x-api-key"):
+            return json.dumps({**base, "error": "不要在 headers 里传认证头；认证必须通过 "
+                                                "victim_credential_id/attacker_credential_id 注入，"
+                                                "否则两种身份会共用同一会话"}, ensure_ascii=False)[:4000]
+    base_headers = {"User-Agent": "QSight/0.9", **(headers or {})}
+
+    async def _headers_for(cid: int) -> dict[str, str]:
+        h = dict(base_headers)
+        if cid > 0:
+            with contextlib.suppress(Exception):
+                h.update(await _sessions.auto_headers(ctx, target, h, credential_id=cid))
+        return h
+
+    victim_headers = await _headers_for(vcid)
+    attacker_headers = await _headers_for(acid) if acid else dict(base_headers)
+    def _identity_header(h: dict[str, str]) -> bool:
+        return any(k not in base_headers or base_headers.get(k) != v for k, v in h.items())
+    if not _identity_header(victim_headers):
+        return json.dumps({**base, "error": f"受害凭据 #{vcid} 未解析出可用会话/认证头；"
+                                            "请先登录/刷新凭据，不要用匿名请求冒充受害身份"},
+                          ensure_ascii=False)[:4000]
+    if acid and not _identity_header(attacker_headers):
+        return json.dumps({**base, "error": f"攻击凭据 #{acid} 未解析出可用会话/认证头；"
+                                            "请先登录/刷新凭据；若要验证匿名越权请传 attacker_credential_id=0"},
+                          ensure_ascii=False)[:4000]
+    if acid:
+        def _auth_fp(h: dict[str, str]) -> str:
+            for k, v in h.items():
+                if str(k).lower() in ("authorization", "cookie", "x-auth-token", "x-api-key"):
+                    return f"{str(k).lower()}={v}"
+            return ""
+        fp1, fp2 = _auth_fp(victim_headers), _auth_fp(attacker_headers)
+        if fp1 and fp2 and fp1 == fp2:
+            return json.dumps({**base, "error": "两个凭据解析出相同的认证头，无法作为不同身份对照；请改用匿名或另一账号"}, ensure_ascii=False)[:4000]
+
+    timeout = float(timeout_s or 25)
+    low_label = f"凭据#{acid}" if acid else "匿名"
+    victim = await _http_one(ctx, base["method"], target, headers=victim_headers,
+                             body=body, timeout=timeout, follow_redirects=True, body_limit=8000)
+    attacker = await _http_one(ctx, base["method"], target, headers=attacker_headers,
+                               body=body, timeout=timeout, follow_redirects=True, body_limit=8000)
+    if ctrl:
+        neg = await _http_one(ctx, "GET", ctrl, headers=attacker_headers,
+                              timeout=timeout, follow_redirects=True, body_limit=8000)
+        neg_target = ctrl
+    else:
+        # acid>0 且 GET：用匿名访问同一对象作为负向对照（匿名不应看到受害标记）。
+        neg = await _http_one(ctx, "GET", target, headers=dict(base_headers),
+                              timeout=timeout, follow_redirects=True, body_limit=8000)
+        neg_target = target
+
+    def _has_marker(res: dict[str, Any]) -> bool:
+        if not res.get("ok"):
+            return False
+        try:
+            status = int(res.get("status") or 0)
+        except (TypeError, ValueError):
+            status = 0
+        return 200 <= status < 400 and marker in str(res.get("body") or "")
+
+    if not victim.get("ok"):
+        return json.dumps({**base, "error": f"受害身份请求失败：{victim.get('error') or 'unknown'}",
+                           "victim": {"status": victim.get("status"), "error": victim.get("error")},
+                           "attacker": {"status": attacker.get("status")}}, ensure_ascii=False)[:6000]
+    if not _has_marker(victim):
+        return json.dumps({**base, "verdict": "unknown",
+                           "error": "受害身份响应不含 expect_contains，无法建立正对照",
+                           "victim": {"status": victim.get("status"), "len": victim.get("len")},
+                           "attacker": {"status": attacker.get("status"), "len": attacker.get("len")}},
+                          ensure_ascii=False)[:6000]
+    if not attacker.get("ok") or not _has_marker(attacker):
+        return json.dumps({**base, "verdict": "unknown",
+                           "error": f"攻击身份（{low_label}）未读到受害标记，不能判定越权",
+                           "victim": {"status": victim.get("status"), "len": victim.get("len")},
+                           "attacker": {"status": attacker.get("status"), "len": attacker.get("len"),
+                                        "error": attacker.get("error")},
+                           "control": {"url": neg_target, "status": neg.get("status"),
+                                       "contains_marker": marker in str(neg.get("body") or "")}},
+                          ensure_ascii=False)[:6000]
+    if not neg.get("ok") or marker in str(neg.get("body") or ""):
+        return json.dumps({**base, "verdict": "unknown",
+                           "error": "负向对照失败或也命中受害标记：标记不唯一/匿名也能访问；"
+                                    "请换 control_url 或改用 verify_http 验证未授权访问",
+                           "victim": {"status": victim.get("status")},
+                           "attacker": {"status": attacker.get("status")},
+                           "control": {"url": neg_target, "status": neg.get("status"),
+                                       "ok": bool(neg.get("ok")),
+                                       "contains_marker": marker in str(neg.get("body") or "")}},
+                          ensure_ascii=False)[:6000]
+
+    def _payload(res: dict[str, Any], h: dict[str, str], label: str) -> dict[str, Any]:
+        return _exchange_payload(
+            method=base["method"], url=target, status=int(res.get("status") or 0),
+            req_body=body, resp_body=str(res.get("body") or ""),
+            req_headers={"qsight-identity": label},
+            resp_headers=res.get("headers") or {},
+        )
+
+    attack_payload = _payload(attacker, attacker_headers, low_label)
+    victim_payload = _payload(victim, victim_headers, f"victim#{vcid}")
+    neg_payload = _exchange_payload(
+        method="GET", url=neg_target, status=int(neg.get("status") or 0),
+        req_body="", resp_body=str(neg.get("body") or ""),
+        req_headers={"qsight-identity": low_label},
+        resp_headers=neg.get("headers") or {},
+    )
+    quotes: list[str] = []
+    for line in str(attacker.get("body") or "").splitlines():
+        if marker in line:
+            quotes.append(line.strip()[:240])
+            if len(quotes) >= 3:
+                break
+    if not quotes:
+        quotes = [marker[:240]]
+    vst, ast, nst = victim.get("status"), attacker.get("status"), neg.get("status")
+    detail = (f"verify_idor：对象 {target} 受害#{vcid} HTTP {vst} 含标记；"
+              f"{low_label} HTTP {ast} 也含同一标记；对照 {neg_target} HTTP {nst} 不含标记")
+    positive = (f"正对照：受害凭据 #{vcid} 访问对象返回 HTTP {vst} 且含唯一标记 {marker[:120]!r}；"
+                f"攻击身份 {low_label} 也返回 HTTP {ast} 且含该标记")
+    negative = (f"负向对照：{low_label} 访问 {neg_target} 返回 HTTP {nst}，不含受害标记；"
+                "同一对象在匿名/对照身份下不可读（或 control_url 不含标记）。")
+    oracle = ("身份×对象对照 oracle：同一对象 URL，高权/低权两个不同凭据均读到对象专属标记，"
+              "而匿名/control_url 不命中；标记只在目标对象响应中出现。")
+    wb = await _bridge_verify_success(
+        ctx, int(finding_id or 0), source="verify_idor", url=target,
+        hint_urls=[target],
+        exchange_payloads=[victim_payload, attack_payload, neg_payload],
+        success_detail=detail, positive=positive, negative=negative,
+        oracle=oracle, evidence_quotes="\n".join(quotes), proof_level=3,
+        note=f"verify_idor 独立复现：{detail[:300]}",
+        minimal_request=f"{base['method']} {target} (victim #{vcid} / {low_label})",
+        scope_asset=target,
+        retests=[f"verify_idor: victim HTTP {vst}, attacker HTTP {ast}, control HTTP {nst}"],
+        extra={"kind": "access_control", "victim_credential_id": vcid,
+               "attacker_credential_id": acid, "control_url": neg_target,
+               "expect_contains": marker[:200]},
+        tokens=[marker] if len(marker) >= 6 else [],
+    )
+    return json.dumps({
+        **base, "verdict": "reproduced", "writeback": wb,
+        "victim": {"status": vst, "len": victim.get("len")},
+        "attacker": {"status": ast, "len": attacker.get("len")},
+        "control": {"url": neg_target, "status": nst,
+                    "contains_marker": False},
+        "exchange_refs": wb.get("exchange_refs") or [],
+        "note": "已完成越权对照并经 proof gate 回写；若 writeback.gate=gap 查看 proof gap。",
+    }, ensure_ascii=False)[:12000]
+
+
+class VerifySstiArgs(BaseModel):
+    url: str = Field(default="", description="请求 URL；可含 {{payload}} 占位符")
+    method: str = Field(default="", description="GET/POST/...；留空时 body_template 非空用 POST，否则 GET")
+    headers: dict[str, str] = Field(default_factory=dict)
+    body_template: str = Field(default="", description="请求体模板，含 {{payload}}")
+    baseline_value: str = Field(default="qsight_baseline", description="负向对照输入（原样文本，不应触发求值）")
+    payload: str = Field(description="模板表达式载荷，如 {{7*191}}")
+    expect_contains: str = Field(min_length=2, description="仅 payload 求值后出现的标记，如 1337")
+    repeat: int = Field(default=2, ge=1, le=4, description="payload/baseline 各重复次数")
+    finding_id: int = Field(default=0)
+    timeout_s: float = Field(default=25.0)
+
+
+async def verify_ssti(ctx: Any, url: str = "", method: str = "",
+                      headers: dict[str, str] | None = None,
+                      body_template: str = "", baseline_value: str = "qsight_baseline",
+                      payload: str = "", expect_contains: str = "",
+                      repeat: int = 2, finding_id: int = 0,
+                      timeout_s: float = 25.0) -> str:
+    """SSTI 求值 oracle：同一模板位点注入 baseline 与表达式，只有表达式产出标记。
+
+    必须由 worker 提供真实模板上下文与已通过 ``template_probe`` 的载荷；本工具
+    只负责重复正/负对照、记录 exchange 并经 proof bridge 升级。仅报错、仅原样
+    反射、baseline 也命中标记都不构成 SSTI。
+    """
+    target = str(url or "").strip()
+    body_tpl = str(body_template or "")
+    marker = str(expect_contains or "")
+    payload_s = str(payload or "")
+    reps = max(1, min(4, int(repeat or 1)))
+    meth = str(method or ("POST" if body_tpl else "GET")).upper()
+    base: dict[str, Any] = {
+        "kind": "ssti", "url": target, "method": meth, "verdict": "unknown",
+        "payload": payload_s, "expect_contains": marker, "writeback": None,
+    }
+    if not payload_s or not marker:
+        return json.dumps({**base, "error": "需要 payload 与 expect_contains"}, ensure_ascii=False)[:4000]
+    if "{{payload}}" not in target and "{{payload}}" not in body_tpl:
+        return json.dumps({**base, "error": "url 或 body_template 必须包含 {{payload}} 占位符"}, ensure_ascii=False)[:4000]
+
+    timeout = float(timeout_s or 25)
+
+    async def _one(value: str) -> dict[str, Any]:
+        u = target.replace("{{payload}}", quote(value, safe="")) if "{{payload}}" in target else target
+        b = body_tpl.replace("{{payload}}", value) if "{{payload}}" in body_tpl else ""
+        return await _http_one(ctx, meth, u, headers=headers or {}, body=b,
+                               timeout=timeout, follow_redirects=True, body_limit=8000)
+
+    baselines: list[dict[str, Any]] = []
+    attacks: list[dict[str, Any]] = []
+    for _ in range(reps):
+        baselines.append(await _one(str(baseline_value or "qsight_baseline")))
+        attacks.append(await _one(payload_s))
+    if any(not r.get("ok") for r in baselines + attacks):
+        return json.dumps({**base, "error": "baseline 或 payload 请求失败",
+                           "baseline": [r.get("error") for r in baselines],
+                           "attacks": [r.get("error") for r in attacks]}, ensure_ascii=False)[:6000]
+    if any(marker in str(r.get("body") or "") for r in baselines):
+        return json.dumps({**base, "error": "baseline 响应已包含 expect_contains；标记不唯一，"
+                                           "请换随机算术结果/唯一标记",
+                           "baseline_status": [r.get("status") for r in baselines]},
+                          ensure_ascii=False)[:6000]
+    if not all(marker in str(r.get("body") or "") for r in attacks):
+        return json.dumps({**base, "error": "payload 响应未稳定包含 expect_contains",
+                           "attacks_status": [r.get("status") for r in attacks],
+                           "attacks_len": [r.get("len") for r in attacks]},
+                          ensure_ascii=False)[:6000]
+
+    # At least one payload response must materially differ from its baseline
+    # (marker insertion could be a reflection of a literal marker; reject that).
+    if marker in payload_s and all(
+            str(a.get("body") or "") == str(b.get("body") or "")
+            for a, b in zip(attacks, baselines)):
+        return json.dumps({**base, "error": "payload 响应与 baseline 完全相同；疑似只回显/未求值"},
+                          ensure_ascii=False)[:6000]
+
+    resp_headers = attacks[0].get("headers") or {}
+    attack_url = (target.replace("{{payload}}", quote(payload_s, safe=""))
+                  if "{{payload}}" in target else target)
+    baseline_url = (target.replace("{{payload}}", quote(str(baseline_value or ""), safe=""))
+                    if "{{payload}}" in target else target)
+    payloads: list[dict[str, Any]] = []
+    for r in baselines:
+        payloads.append(_exchange_payload(
+            method=meth, url=baseline_url, status=int(r.get("status") or 0),
+            req_body=body_tpl.replace("{{payload}}", str(baseline_value or "")),
+            resp_body=str(r.get("body") or ""),
+            req_headers={"qsight-probe": "baseline"}, resp_headers=r.get("headers") or {}))
+    for r in attacks:
+        payloads.append(_exchange_payload(
+            method=meth, url=attack_url, status=int(r.get("status") or 0),
+            req_body=body_tpl.replace("{{payload}}", payload_s),
+            resp_body=str(r.get("body") or ""),
+            req_headers={"qsight-probe": "payload"}, resp_headers=resp_headers))
+    quotes: list[str] = []
+    for r in attacks:
+        for line in str(r.get("body") or "").splitlines():
+            if marker in line:
+                quotes.append(line.strip()[:240])
+                if len(quotes) >= 4:
+                    break
+        if len(quotes) >= 4:
+            break
+    if not quotes:
+        quotes = [marker[:240]]
+    first_a, first_b = attacks[0], baselines[0]
+    detail = (f"verify_ssti：{meth} {target} 载荷 {payload_s[:120]!r} 重复 {reps} 次均出现 "
+              f"{marker[:80]!r}；baseline 重复 {reps} 次均无该标记")
+    positive = (f"求值正对照：payload={payload_s[:160]!r} 的 {reps} 次响应均 HTTP "
+                f"{first_a.get('status')} 且含 {marker[:80]!r}（响应片段 {str(first_a.get('body'))[:160]!r}）")
+    negative = (f"负向对照：baseline={str(baseline_value or '')[:80]!r} 的 {reps} 次响应均不含 "
+                f"{marker[:80]!r}；说明标记来自模板求值而非页面常量/回显")
+    oracle = ("同模板位点、同请求上下文的正/负对照：baseline 与表达式 payload 只差求值语义，"
+              "marker 仅出现在 payload 响应中且重复稳定。")
+    wb = await _bridge_verify_success(
+        ctx, int(finding_id or 0), source="verify_ssti", url=attack_url,
+        exchange_payloads=payloads, success_detail=detail, positive=positive,
+        negative=negative, oracle=oracle, evidence_quotes="\n".join(quotes),
+        proof_level=3, note=f"verify_ssti 独立复现：{detail[:300]}",
+        minimal_request=f"{meth} {attack_url} payload={payload_s[:300]} body={body_tpl[:300]}",
+        scope_asset=attack_url,
+        retests=[f"verify_ssti: repeats={reps}, method={meth}, marker={marker[:60]}"],
+        extra={"payload": payload_s[:300], "baseline_value": str(baseline_value or "")[:200],
+               "expect_contains": marker[:200], "method": meth},
+        tokens=[marker] if len(marker) >= 6 else [],
+    )
+    return json.dumps({
+        **base, "verdict": "reproduced", "writeback": wb,
+        "baseline_status": [r.get("status") for r in baselines],
+        "attack_status": [r.get("status") for r in attacks],
+        "exchange_refs": wb.get("exchange_refs") or [],
+        "note": "已按 SSTI 求值 oracle 重复对照并尝试经 proof bridge 升级 linked finding。",
+    }, ensure_ascii=False)[:12000]
+
+
 __all__ = ["VerifySSRFArgs", "verify_ssrf", "VerifyHTTPArgs", "verify_http",
            "VerifySessionArgs", "verify_session",
            "VerifyTakeoverArgs", "verify_takeover",
            "VerifyBusinessArgs", "verify_business", "VerifyTimingArgs", "verify_timing",
            "VerifySqliArgs", "verify_sqli",
-           "VerifyEvmArgs", "verify_evm"]
+           "VerifyEvmArgs", "verify_evm",
+           "VerifyIdorArgs", "verify_idor", "VerifySstiArgs", "verify_ssti"]

@@ -448,27 +448,42 @@ async def param_space(ctx: Any, *, limit: int = 3) -> str:
     import contextlib as _cx
 
     out: list[str] = []
+    global_candidates: dict[str, str] = {}
     with _cx.suppress(Exception):
         from qsight.core import endpoints as _eps
 
+        global_candidates = _eps.param_candidates(ctx)
         book = _eps._memo(ctx)
         items = sorted(book.items(), key=lambda kv: -int(kv[1].get("n") or 0))[:limit]
         for key, ent in items:
             if int(ent.get("n") or 0) < 3:
                 continue
             tried = set(ent.get("params") or [])
+            mined = [str(c) for c in (ent.get("candidate_params") or [])
+                     if str(c) not in tried]
             untried = [p for p in ("fields", "projection", "collection", "sort", "limit",
                                    "q[$ne]", "q[$gt]", "q[$exists]", "q[$regex]", "q[]")
                        if p not in tried]
-            if not untried:
+            if not untried and not mined:
                 continue
-            out.append(f"- `{key}`（调用 {ent.get('n')} 次）：还没试过 "
-                       + "、".join(f"`{u}`" for u in untried[:6]))
-    if not out:
+            parts: list[str] = []
+            if mined:
+                parts.append("页面/JS 参数候选 " + "、".join(f"`{u}`" for u in mined[:8]))
+            if untried:
+                parts.append("通用维度 " + "、".join(f"`{u}`" for u in untried[:6]))
+            out.append(f"- `{key}`（调用 {ent.get('n')} 次）：还没试过 " + "；".join(parts))
+    if not out and not global_candidates:
         return ""
-    return ("\n\n## 参数空间（还没试过的维度）\n" + "\n".join(out)
-            + "\n同一个端点换**参数名/类型/操作符/投影**，比换参数值的信息量大得多；"
-              "一次只改一个维度，才能把差异归因。")
+    block = ("\n\n## 参数空间（还没试过的维度）\n" + "\n".join(out)
+             + "\n同一个端点换**参数名/类型/操作符/投影**，比换参数值的信息量大得多；"
+               "一次只改一个维度，才能把差异归因。")
+    if global_candidates:
+        vals = list(global_candidates)[:18]
+        block += ("\n\n### 真实参数候选（来自页面/JS/表单；由 mine_params 提取）\n- "
+                  + "、".join(f"`{v}`" for v in vals)
+                  + "\n这些不是已试参数；优先把它们用于 `probe_many`/`probe_matrix`/`probe_api`，"
+                    "一次只测一个参数位，并先做 baseline 与身份对照。")
+    return block
 
 
 def rewrite_hint(text: str, reason: str) -> str:
@@ -1331,6 +1346,75 @@ async def exploit_pairing(store: Any, task_id: str, *, limit: int = 4) -> str:
     return ("\n\n## 已确认漏洞 → 还没被利用（客观）\n" + "\n".join(out)
             + "\n漏洞确认不等于拿到结果：**下一条意图必须是「用它」**，"
               "并把利用得到的数据写成事实/发现（有 flag 立刻 submit_flag）。")
+
+
+_VERIFIER_ROUTES: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (("越权", "idor", "bola", "bfla", "对象级", "水平", "垂直", "跨租户", "未授权访问", "access control"),
+     "verify_idor",
+     "双身份×对象对照：verify_idor(url, victim_credential_id, attacker_credential_id, "
+     "expect_contains=受害对象唯一标记, control_url=对照, finding_id=N)"),
+    (("ssti", "模板注入", "模板表达式", "template injection", "jinja", "twig", "freemarker", "spel", "ognl"),
+     "verify_ssti",
+     "先 template_probe 找随机算术指纹，再用 verify_ssti(url, method, body_template, payload, "
+     "expect_contains=乘积, finding_id=N)"),
+    (("sql注入", "sqli", "sql injection", "盲注", "布尔盲", "时间盲", "union"),
+     "verify_sqli",
+     "用 verify_sqli/verify_timing 做正/负对照并提取目标数据；不得用于密码重置/批量改密端点"),
+    (("ssrf", "服务端请求伪造", "回连", "带外", "xxe"),
+     "verify_ssrf",
+     "先用 oast_new 生成回调，再用 verify_ssrf(oast_token, finding_id=N) 绑定回连证据"),
+    (("接管", "登录成功", "管理员", "admin", "会话", "takeover", "session"),
+     "verify_takeover/verify_session",
+     "身份/后台访问用 verify_session(credential_id, url, expect_contains, finding_id=N)；"
+     "完整登录链用 verify_takeover(login_url, username, password, protected_url, finding_id=N)"),
+    (("业务", "不变量", "并发", "竞态", "订单", "库存", "余额", "优惠券", "限购"),
+     "verify_business",
+     "还原最小合法序列后用 verify_business(base_url, steps_json, finding_id=N) 回读状态"),
+    (("上传", "webshell", "命令执行", "rce", "代码执行", "任意文件读", "文件读取", "lfi"),
+     "verify_http",
+     "用真实回显/读取/执行结果断言：verify_http(url, method, body, expect_contains=执行或文件内容标记, "
+     "control_url=基线, finding_id=N)；仅 200/报错不算"),
+)
+
+
+def _verifier_for_finding(title: str, evidence: str = "", parameter: str = "") -> tuple[str, str]:
+    text = f"{title or ''} {evidence or ''} {parameter or ''}".lower()
+    for terms, tool, advice in _VERIFIER_ROUTES:
+        if any(str(t).lower() in text for t in terms):
+            return tool, advice
+    return "", ""
+
+
+async def verification_routing(store: Any, task_id: str, *, limit: int = 4) -> str:
+    """把未验证的高危候选路由到**专用验证器**，避免停在 candidate。
+
+    与 ``exploit_pairing``（已验证漏洞 → 下一步利用）互补：这里只列仍未 verified
+    的高/危 finding，按标题/证据/参数里的机制词推荐 verify_idor / verify_ssti /
+    verify_sqli / verify_ssrf / verify_session / verify_business / verify_http，
+    并明确需传 finding_id 才能写回。只读、失败返回空串。
+    """
+    rows = await _rows(store,
+                       "SELECT id, title, severity, evidence, verify_state, parameter"
+                       " FROM findings WHERE task_id=? AND COALESCE(status,'')<>'merged'"
+                       " AND severity IN ('critical','high')"
+                       " AND COALESCE(verify_state,'candidate') NOT IN"
+                       " ('verified','not_reproduced','discarded','refuted')"
+                       " ORDER BY id DESC LIMIT ?", (task_id, limit))
+    out: list[str] = []
+    for r in rows or []:
+        tool, advice = _verifier_for_finding(
+            str(r["title"] or ""), str(r["evidence"] or ""), str(r["parameter"] or ""))
+        if not tool:
+            tool, advice = "verify_http", (
+                "用 verify_http 重复请求并给出 expect_contains/expect_json 或 control_url；"
+                "仅状态码/长度差异不算影响")
+        out.append(f"- #{r['id']} [{r['severity']}] {str(r['title'] or '')[:70]}"
+                   f"（verify={r['verify_state'] or 'candidate'}）→ **{tool}**\n  {advice}")
+    if not out:
+        return ""
+    return ("\n\n## 未验证高危候选 → 专用验证器（客观）\n" + "\n".join(out)
+            + "\n候选不是结论：优先派一条独立验证意图，使用对应 verify_* 并显式传 finding_id；"
+              "若判 unknown/失败，写明缺口与下一步，不要靠重述标题把它“说成”已验证。")
 
 
 async def static_dwell(store: Any, task_id: str, *, keep_min: int = 12,

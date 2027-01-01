@@ -21,7 +21,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
-from typing import Any
+from typing import Any, Iterable
 
 #: 每个任务最多建模多少个接口
 MAX_ENDPOINTS = 120
@@ -80,6 +80,52 @@ def _req_fields(body: str) -> set[str]:
     return set()
 
 
+def param_candidates(ctx: Any) -> dict[str, str]:
+    """页面/JS/表单里挖到的真实参数候选（name -> 来源），不是已试参数。"""
+    memo = getattr(ctx, "task_memo", None)
+    if not isinstance(memo, dict):
+        extra = getattr(ctx, "extra", None)
+        memo = extra.setdefault("task_memo", {}) if isinstance(extra, dict) else {}
+    raw = memo.get("param_candidates")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if str(k).strip()}
+
+
+def note_param_candidates(ctx: Any, names: Iterable[str], *, source: str = "mine_params",
+                          endpoint: str = "") -> int:
+    """Record mined parameter names globally and (optionally) under one endpoint."""
+    memo = getattr(ctx, "task_memo", None)
+    if not isinstance(memo, dict):
+        extra = getattr(ctx, "extra", None)
+        memo = extra.setdefault("task_memo", {}) if isinstance(extra, dict) else {}
+    store = memo.setdefault("param_candidates", {})
+    added = 0
+    for raw in names or ():
+        name = str(raw or "").strip().lstrip("$")
+        if not name or len(name) > 48 or name in store:
+            continue
+        store[name] = f"{source}" + (f"@{endpoint}" if endpoint else "")
+        added += 1
+    if endpoint:
+        key = key_of("GET", endpoint)
+        book = memo.setdefault("endpoints", {})
+        ent = book.get(key) or {"status": 0, "params": [], "resp_keys": [], "auth": False,
+                                "n": 0, "codes": []}
+        cur = list(ent.get("candidate_params") or [])
+        for raw in names or ():
+            name = str(raw or "").strip().lstrip("$")
+            if name and name not in cur and len(cur) < MAX_FIELDS:
+                cur.append(name)
+        ent["candidate_params"] = cur
+        ent["candidate_source"] = source
+        book[key] = ent
+        if len(book) > MAX_ENDPOINTS:
+            for k in list(book)[: MAX_ENDPOINTS // 2]:
+                book.pop(k, None)
+    return added
+
+
 def key_of(method: str, url: str) -> str:
     from urllib.parse import urlsplit
 
@@ -132,8 +178,11 @@ def summary(ctx: Any, *, limit: int = 10) -> str:
         auth = "需要身份" if ent.get("auth") else "未要求身份"
         untried = [k for k in (ent.get("resp_keys") or []) if _PARAMISH.search(k)
                    and k not in (ent.get("params") or [])][:4]
+        cand = [k for k in (ent.get("candidate_params") or [])
+                if k not in (ent.get("params") or [])][:6]
         rows.append(f"- `{key}` 状态 {codes}；调用 {ent.get('n')} 次；{auth}；"
                     f"试过参数：{params}；响应键：{keys}"
+                    + (f"；**页面/JS 参数候选（未测）**：{'、'.join(cand)}" if cand else "")
                     + (f"；**没用过的可试键**：{'、'.join(untried)}" if untried else ""))
     return ("\n\n## 接口契约（系统建模，客观）\n" + "\n".join(rows)
             + "\n优先把「没用过的可试键」和「调用 1 次就停下的接口」补完 —— "

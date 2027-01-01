@@ -31,7 +31,8 @@ async def _fetch_js(ctx: Any, u: str) -> str:
     return ""
 
 
-async def _collect_frontend(ctx: Any, url: str, max_chunks: int) -> dict:
+async def _collect_frontend(ctx: Any, url: str, max_chunks: int,
+                            *, include_blob: bool = False) -> dict:
     """抓入口页 + 清单 + runtime chunk 映射，返回端点/路由/权限码/凭据。"""
     page = await _fetch_js(ctx, url)
     if not page:
@@ -142,8 +143,143 @@ async def _collect_frontend(ctx: Any, url: str, max_chunks: int) -> dict:
     perms_u = [p for p in dict.fromkeys(perms) if p not in creds_u]
     eps_clean = _clean(eps)
     eps_clean = [e for e in eps_clean if not re.match(r"^/(assets|js|css|img|fonts?|static|media)/", e)]
-    return {"chunks": len(texts), "chunks_total": chunk_refs, "endpoints": eps_clean,
-            "routes": _clean(routes), "perms": perms_u[:60], "creds": creds_u}
+    out = {"chunks": len(texts), "chunks_total": chunk_refs, "endpoints": eps_clean,
+           "routes": _clean(routes), "perms": perms_u[:60], "creds": creds_u}
+    if include_blob:
+        out["blob"] = blob
+        out["js_texts"] = texts
+        out["page"] = page
+    return out
+
+
+_FORM_FIELD_RE = re.compile(
+    r"""<(?:input|select|textarea|button)\b[^>]*\bname\s*=\s*["']?([^"'\s>]+)""", re.I)
+_QUERY_KEY_RE = re.compile(r"""[?&]([A-Za-z_][\w.\-\[\]]{0,40})=(?=[^&"'\s]*)""")
+_JS_BODY_OBJ_RE = re.compile(
+    r"""(?:data|params|body|query|payload|fields|form|json|variables)\s*[:=]\s*"""
+    r"""(\{[^{}]{0,3500}\})""", re.I)
+_JS_STRINGIFY_RE = re.compile(r"""JSON\.stringify\(\s*(\{[^{}]{0,3500}\})""", re.I)
+_URL_PARAMS_RE = re.compile(
+    r"""(?:new\s+URLSearchParams|URLSearchParams)\s*\(\s*(\{[^{}]{0,2000}\})""", re.I)
+_JS_KEY_RE = re.compile(r"""["']([A-Za-z_][A-Za-z0-9_.\-]{1,40})["']\s*:""")
+_JS_BARE_KEY_RE = re.compile(
+    r"""(?:^|[,{]\s*)([A-Za-z_][A-Za-z0-9_.\-]{1,40})\s*:""")
+_PARAM_HINT_RE = re.compile(
+    r"(?i)(?:^|[_.\-])(id|user|uid|name|file|path|url|page|size|sort|q|query|cmd|action|type|"
+    r"lang|code|flag|secret|debug|admin|role|token|key|email|phone|password|passwd|amount|"
+    r"price|order|item|object|target|redirect|callback|next|include|template|format|filter)($|[_.\-])")
+_JS_META_KEYS = frozenset({
+    "type", "value", "label", "message", "msg", "status", "code", "data", "result", "error",
+    "success", "path", "method", "headers", "timeout", "response", "request", "body", "params",
+    "query", "payload", "fields", "form", "json", "variables", "key", "keys", "items", "list",
+    "rows", "total", "href", "src", "className", "style", "children", "props", "state", "options",
+    "enabled", "disabled", "visible", "hidden", "default", "required", "placeholder", "title",
+})
+
+
+def _keys_of_object(blob: str) -> set[str]:
+    out = {str(m) for m in _JS_KEY_RE.findall(blob or "") if len(str(m)) <= 42}
+    out |= {str(m) for m in _JS_BARE_KEY_RE.findall(blob or "") if len(str(m)) <= 42}
+    return out
+
+
+def extract_param_candidates(page: str = "", js_texts: list[str] | None = None) -> dict[str, list[str]]:
+    """Extract *candidate request parameters* from real page/JS artefacts.
+
+    Pure function (no network, no writes) so the extraction rules are testable.
+    Sources are kept separate by confidence:
+
+    * ``form`` - HTML input/select/textarea/button ``name=`` attributes;
+    * ``query`` - real query keys in links/fetch URLs;
+    * ``js_body`` - keys inside request-like object literals (``data/params/body/
+      query/payload/fields/form/json/variables = {...}``, ``JSON.stringify({...})``,
+      ``new URLSearchParams({...})``);
+    * ``js_key`` - high-signal parameter names appearing as JSON-like keys anywhere.
+    """
+    page = str(page or "")
+    js_texts = [str(x or "") for x in (js_texts or [])]
+    blob = page + "\n" + "\n".join(js_texts)
+    form: list[str] = []
+    for name in _FORM_FIELD_RE.findall(page):
+        name = str(name).strip()
+        if name and name not in form:
+            form.append(name)
+    query: list[str] = []
+    for name in _QUERY_KEY_RE.findall(blob):
+        name = str(name).strip()
+        if name and name not in query and name.lower() not in ("_", "t", "timestamp"):
+            query.append(name)
+    js_body: list[str] = []
+    for rx in (_JS_BODY_OBJ_RE, _JS_STRINGIFY_RE, _URL_PARAMS_RE):
+        for obj in rx.findall(blob):
+            for name in _keys_of_object(obj):
+                if name.lower() in _JS_META_KEYS or name in js_body:
+                    continue
+                js_body.append(name)
+    js_key: list[str] = []
+    for name in _keys_of_object(blob):
+        low = name.lower()
+        if low in _JS_META_KEYS or name in js_key or name in form or name in query or name in js_body:
+            continue
+        if _PARAM_HINT_RE.search(name):
+            js_key.append(name)
+    return {"form": form[:60], "query": query[:60],
+            "js_body": js_body[:80], "js_key": js_key[:80]}
+
+
+async def mine_params(ctx: Any, url: str = "", max_chunks: int = 24,
+                      max_candidates: int = 120, **_: Any) -> str:
+    """从入口页 + 同源 JS/表单挖**真实参数名**，写入任务参数候选供 planner 使用。
+
+    与 ``harvest_frontend``（找端点）互补：本工具只找 request 参数位，不猜路径、
+    不发爆破请求。结果存入 ``task_memo``（全局候选 + 入口 URL 的 candidate_params），
+    由 ``endpoints.summary`` / planner 的“参数空间”提示继续消费。
+    """
+    if not str(url or "").strip():
+        return "ERROR: 需要 url"
+    try:
+        ctx.policy.check_url(url)
+    except ScopeViolation as exc:
+        return f"ERROR: {exc}"
+    data = await _collect_frontend(ctx, url, max(1, int(max_chunks or 24)), include_blob=True)
+    if not data:
+        return "ERROR: 入口页取不到内容（地址不通或需要鉴权）"
+    found = extract_param_candidates(str(data.get("page") or ""),
+                                     list(data.get("js_texts") or []))
+    names: list[str] = []
+    for group in ("form", "js_body", "query", "js_key"):
+        for name in found.get(group) or []:
+            if name not in names:
+                names.append(name)
+    names = names[: max(1, int(max_candidates or 120))]
+    if not names:
+        return (f"未从 {url} 的页面/JS 中提取到参数候选。"
+                "可改用 discover_endpoints 找入口，或检查页面是否由客户端渲染/需要登录。")
+    from qsight.core import endpoints as _eps
+
+    _eps.note_param_candidates(ctx, names, source="mine_params", endpoint=str(url))
+    # Mine the extracted endpoint paths too: candidate names are global; endpoint
+    # book entries get the same candidates so `param_space` can suggest testing
+    # them against the real paths.
+    for ep in (data.get("endpoints") or [])[:30]:
+        try:
+            _eps.note_param_candidates(ctx, names, source="mine_params", endpoint=str(ep))
+        except Exception:
+            continue
+    await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "mine_params", True, 0,
+                                    "allow", target=_host_of(url))
+    parts = [f"参数挖掘 {url}：从 {data.get('chunks', 0)} 个 JS chunk + 页面中提取 {len(names)} 个候选参数"]
+    labels = {"form": "表单 name", "js_body": "JS 请求体对象", "query": "URL 查询键",
+              "js_key": "JS 高频字段名"}
+    for group in ("form", "js_body", "query", "js_key"):
+        vals = (found.get(group) or [])[:24]
+        if vals:
+            parts.append(f"## {labels[group]}（{len(found.get(group) or [])}）\n- " + "、".join(vals))
+    parts.append("下一步：把这些参数名用于 `probe_many` 的 query/body、"
+                 "`probe_matrix` 的 param 或 `probe_api` 的字段变异；"
+                 "一次只改一个参数位，并先做基线与对照。"
+                 "已写入任务参数候选，planner 后续会在“接口契约/参数空间”中看到。")
+    return "\n\n".join(parts)
 
 
 async def harvest_frontend(ctx: Any, url: str = "", max_chunks: int = 40, **_: Any) -> str:
@@ -154,7 +290,7 @@ async def harvest_frontend(ctx: Any, url: str = "", max_chunks: int = 40, **_: A
         ctx.policy.check_url(url)
     except ScopeViolation as exc:
         return f"ERROR: {exc}"
-    data = await _collect_frontend(ctx, url, max_chunks)
+    data = await _collect_frontend(ctx, url, max_chunks, include_blob=True)
     if not data:
         return "ERROR: 入口页取不到内容（地址不通或需要鉴权）"
     with contextlib.suppress(Exception):
@@ -162,6 +298,21 @@ async def harvest_frontend(ctx: Any, url: str = "", max_chunks: int = 40, **_: A
             ctx.task_id,
             [{"type": "endpoint", "value": e, "url": e} for e in data["endpoints"][:60]],
             ctx.intent_id)
+    # 前端侦察顺手挖参数名：端点 + 表单字段 + JS 请求体键一起沉淀，避免
+    # “有端点但不知道参数位”导致后续只能盲猜/换值（docs/129 P1-3）。
+    param_found = extract_param_candidates(
+        str(data.get("page") or ""), list(data.get("js_texts") or []))
+    param_names: list[str] = []
+    for _group in ("form", "js_body", "query", "js_key"):
+        for _name in param_found.get(_group) or []:
+            if _name not in param_names:
+                param_names.append(_name)
+    if param_names:
+        with contextlib.suppress(Exception):
+            from qsight.core import endpoints as _eps
+
+            _eps.note_param_candidates(ctx, param_names[:160], source="harvest_frontend",
+                                       endpoint=str(url))
     await ctx.store.record_tool_run(ctx.task_id, ctx.intent_id, "harvest_frontend", True, 0,
                                     "allow", target=_host_of(url))
     # 前端产物里出现的主机 = 题目自带的第三方面（docs/194 P0-B）。
@@ -182,13 +333,20 @@ async def harvest_frontend(ctx: Any, url: str = "", max_chunks: int = 40, **_: A
     parts.append("## 权限码候选\n" + ("\n".join(f"- {p}" for p in data["perms"][:40]) or "（无）"))
     if data["creds"]:
         parts.append("## 硬编码凭据\n" + "\n".join(f"- {c}" for c in data["creds"]))
+    if param_names:
+        parts.append("## 参数候选（来自表单/JS/查询键，未验证）\n- "
+                     + "、".join(param_names[:40])
+                     + "\n这些是真实页面/JS 中出现的参数名；下一步用 probe_matrix/probe_many/probe_api "
+                       "一次只测一个参数位，先做基线与身份对照。")
     # 覆盖台账用（docs/226 P0-1）：把"前端抽出多少端点 / 读了多少 chunk"落 fact
     with contextlib.suppress(Exception):
         await ctx.store.record_fact(
             ctx.task_id, ctx.intent_id,
             f"前端侦察 {url}：抽到 {len(data['endpoints'])} 个端点、读 {data['chunks']} 个 chunk"
             f"（入口页共引用 {data.get('chunks_total', data['chunks'])} 个）",
-            "端点候选：" + "、".join(data["endpoints"][:30])[:1500], synthetic=True)
+            ("端点候选：" + "、".join(data["endpoints"][:30])[:900]
+             + ("\n参数候选：" + "、".join(param_names[:40]) if param_names else ""))[:1800],
+            synthetic=True)
     return "\n\n".join(parts)
 
 
