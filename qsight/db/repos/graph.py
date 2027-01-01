@@ -328,6 +328,16 @@ class GraphRepo(StoreBase):
                 " AND COALESCE(status,'') <> 'merged'", (task_id,))
             if row is not None:
                 active_findings = int(row["c"] or 0)
+        # The facts list above is intentionally capped for recent/prompt display
+        # (focus mode samples even fewer).  node_stats must report the real total
+        # so UI task counts match the DB instead of the page size.
+        facts_total = len(facts)
+        with contextlib.suppress(Exception):
+            row = await self._fetchone(
+                "SELECT COUNT(*) c FROM exploration_nodes WHERE task_id=?"
+                " AND kind='fact' AND state != 'archived'", (task_id,))
+            if row is not None:
+                facts_total = int(row["c"] or 0)
         return Overview(
             goals=goals,
             assets=[{k: a[k] for k in ("id", "type", "value", "url", "port")} for a in assets],
@@ -340,7 +350,7 @@ class GraphRepo(StoreBase):
             node_stats={
                 "goals": len(goals),
                 "intents": len(intents),
-                "facts": len(facts),
+                "facts": facts_total,
                 "findings": active_findings,
                 "assets": asset_count["c"] if asset_count else 0,
             },

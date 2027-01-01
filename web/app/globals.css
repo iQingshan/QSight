@@ -2003,14 +2003,32 @@ input:focus, textarea:focus, select:focus {
 .sight-metric:nth-child(4) .sight-metric-v { color: var(--accent) !important; }
 .sight-metric:nth-child(5) .sight-metric-v { color: var(--text) !important; }
 
-/* ---- Large workspace: file tree + big artifact viewer ---- */
-.workspace-shell { display: grid; grid-template-columns: minmax(230px, 280px) minmax(0, 1fr); gap: 14px; align-items: stretch; }
+/* ---- Large workspace: file tree + big artifact viewer (draggable split) ---- */
+/* 左列宽度由 --ws-list-w 控制：默认 38%，夹在 260px 与 min(70%, 容器-320px) 之间；
+   预览列始终吃剩余空间，因此窗口缩放/保存值过大也不会横向溢出。 */
+.workspace-shell { display: grid; grid-template-columns: clamp(260px, var(--ws-list-w, 38%), min(70%, calc(100% - 320px))) 14px minmax(0, 1fr); gap: 0; align-items: stretch; min-width: 0; }
+.workspace-shell > .card { min-width: 0; }
 .workspace-shell > .card:first-child { max-height: calc(100vh - 245px); min-height: 560px; overflow: auto; }
 .workspace-shell > .card:last-child { min-height: calc(100vh - 245px); display: flex; flex-direction: column; }
 .workspace-shell > .card:last-child pre { max-height: none !important; min-height: calc(100vh - 390px); font-size: 12px; line-height: 1.7; }
 .workspace-shell .file-row { padding: 7px 8px; border-radius: 7px; cursor: pointer; }
 .workspace-shell .file-row:hover { background: var(--surface-2); }
-@media (max-width: 900px) { .workspace-shell { grid-template-columns: 1fr; } .workspace-shell > .card:first-child { min-height: 0; max-height: 360px; } .workspace-shell > .card:last-child { min-height: 420px; } .workspace-shell > .card:last-child pre { min-height: 300px; } }
+/* 可拖动分隔手柄：14px 整列都是命中区，中间是竖线 + 握把。 */
+.workspace-resizer { position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; border-radius: 8px; cursor: col-resize; touch-action: none; user-select: none; outline: none; }
+.workspace-resizer::before { content: ""; position: absolute; top: 10px; bottom: 10px; left: 50%; width: 2px; transform: translateX(-50%); border-radius: 2px; background: var(--line); transition: background .15s ease, width .15s ease; }
+.workspace-resizer-grip { position: relative; z-index: 1; width: 4px; height: 46px; border-radius: 999px; background: var(--line-strong); box-shadow: 0 0 0 3px var(--bg); transition: background .15s ease, height .15s ease; }
+.workspace-resizer:hover::before, .workspace-resizer:focus-visible::before, .workspace-shell.is-resizing .workspace-resizer::before { width: 3px; background: var(--accent); }
+.workspace-resizer:hover .workspace-resizer-grip, .workspace-resizer:focus-visible .workspace-resizer-grip, .workspace-shell.is-resizing .workspace-resizer-grip { height: 66px; background: var(--accent); }
+.workspace-resizer:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+.workspace-shell.is-resizing { cursor: col-resize; user-select: none; }
+.workspace-shell.is-resizing .card { pointer-events: none; }
+@media (max-width: 900px) {
+  .workspace-shell { grid-template-columns: minmax(0, 1fr); row-gap: 14px; }
+  .workspace-resizer { display: none; }
+  .workspace-shell > .card:first-child { min-height: 0; max-height: 360px; }
+  .workspace-shell > .card:last-child { min-height: 420px; }
+  .workspace-shell > .card:last-child pre { min-height: 300px; }
+}
 .tg-search { width: 110px; border: 1px solid var(--line); background: var(--surface); color: var(--text); border-radius: 7px; padding: 4px 7px; font-size: 10px; outline: none; }
 .tg-search:focus { border-color: var(--accent); }
 .tg-stats { flex-wrap: wrap; }

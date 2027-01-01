@@ -8,17 +8,25 @@ from fastapi import APIRouter, Request
 
 router = APIRouter(prefix="/api/traffic", tags=["traffic"])
 
+# 列表默认保持 200 条（旧前端/脚本兼容）；上限放宽到 2000，避免一次请求拖垮页面。
+# 正文仍不在列表里返回，按需走 /api/traffic/exchange?id=。
+DEFAULT_LIST_LIMIT = 200
+MAX_LIST_LIMIT = 2000
+
 
 @router.get("")
 async def list_traffic(request: Request, task_id: str = "", host: str = "", q: str = "",
-                       limit: int = 200, offset: int = 0) -> dict:
+                       limit: int = DEFAULT_LIST_LIMIT, offset: int = 0) -> dict:
     # 列表**不返回正文**：一次 50 条带 body 就是 1.4MB，前端打开流量页直接顿住。
     # 正文按需取：/api/traffic/exchange?id= 或 /api/traffic/blob?id=
-    limit = max(1, min(500, int(limit or 200)))
+    limit = max(1, min(MAX_LIST_LIMIT, int(limit or DEFAULT_LIST_LIMIT)))
     offset = max(0, int(offset or 0))
-    items = await request.app.state.store.list_exchanges(
-        task_id=task_id, host=host, q=q, limit=limit + offset)
-    items = items[offset:offset + limit]
+    store = request.app.state.store
+    # total 按同一组过滤条件计数（不是当前页/已取回条数），q 命中也会反映在 total 上。
+    # 分页用 SQL OFFSET 下推，避免旧实现“取 limit+offset 再切片”在深分页时多读数据。
+    total = int(await store.count_exchanges(task_id=task_id, host=host, q=q))
+    items = await store.list_exchanges(
+        task_id=task_id, host=host, q=q, limit=limit, offset=offset)
     keep = ("id", "task_id", "ts", "method", "host", "path", "url", "status",
             "resp_len", "intent_id")
     lite = []
@@ -26,7 +34,8 @@ async def list_traffic(request: Request, task_id: str = "", host: str = "", q: s
         row = {k: it.get(k) for k in keep if k in it}
         row["has_body"] = bool(it.get("resp_body"))
         lite.append(row)
-    return {"items": lite, "limit": limit, "offset": offset, "count": len(lite)}
+    return {"items": lite, "limit": limit, "offset": offset, "count": len(lite),
+            "total": total, "has_more": offset + len(lite) < total}
 
 
 @router.get("/hosts")

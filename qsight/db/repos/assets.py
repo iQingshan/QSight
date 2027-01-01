@@ -22,10 +22,59 @@ from qsight.db.base import (
 )
 
 
+#: 合并 provenance 时按列表追加（去重 + 截断）的 meta 键；其它键新值覆盖旧值。
+_MERGE_LIST_KEYS = ("asset_search", "asset_search_providers")
+#: 单个资产最多保留多少条外部测绘来源（避免资产 meta 无限膨胀）。
+_ASSET_SEARCH_MAX_SOURCES = 20
+
+
+def _merge_meta_lists(old: Any, new: Any, *, key: str) -> list:
+    """合并两个 provenance 列表：去重、保序（旧在前、新在后）、保留最近 N 条。"""
+    out: list = []
+    seen: set[str] = set()
+    for value in list(old or []) + list(new or []):
+        if key == "asset_search" and isinstance(value, dict):
+            ident = "|".join(str(value.get(k) or "") for k in
+                             ("provider", "query", "fetched_at", "title", "product"))
+        else:
+            ident = str(value)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        out.append(value)
+    if key == "asset_search":
+        return out[-_ASSET_SEARCH_MAX_SOURCES:]
+    return out[-50:]
+
+
+def _merge_asset_meta(existing: Any, incoming: Any) -> dict:
+    """把新观测合并进已有 asset.meta：来源列表追加合并，其余顶层键以新值为准。
+
+    这样外部测绘导入时不会擦掉既有 meta（例如 seed 标记或其它来源写入的字段），
+    同一资产被多次/多个 provider 命中时 ``asset_search`` 来源列表只增不减。
+    """
+    base = dict(existing) if isinstance(existing, dict) else {}
+    new = dict(incoming) if isinstance(incoming, dict) else {}
+    merged: dict = {**base}
+    for key, value in new.items():
+        if key in _MERGE_LIST_KEYS and isinstance(value, list):
+            merged[key] = _merge_meta_lists(merged.get(key), value, key=key)
+        else:
+            merged[key] = value
+    return merged
+
+
 class AssetsRepo(StoreBase):
     """assets 域方法。全部通过 StoreBase 的连接与写锁工作。"""
 
-    async def insert_assets(self, task_id: str, assets: list[dict], owner_node: int = 0) -> list[int]:
+    async def insert_assets(self, task_id: str, assets: list[dict], owner_node: int = 0, *,
+                            merge_meta: bool = False) -> list[int]:
+        """批量 upsert 资产并建立任务关联。
+
+        ``merge_meta=True`` 时，命中 ``(type, value)`` 的既有资产不再用新 meta 整体覆盖，
+        而是把 ``asset_search`` / ``asset_search_providers`` 列表追加合并（其它顶层键
+        以新值为准）；默认 ``False`` 保持旧行为（meta 覆盖）。
+        """
         ids: list[int] = []
         ts = now()
         for a in assets:
@@ -35,7 +84,15 @@ class AssetsRepo(StoreBase):
             value = _clean_asset_value(value)
             if not value:
                 continue
+            extra = {k: v for k, v in a.items() if k not in {"type", "value", "url", "ip", "port"}}
             async with self._write_lock:
+                if merge_meta and extra:
+                    cur = await self.db.execute(
+                        "SELECT meta FROM assets WHERE type=? AND value=?", (atype, value))
+                    prev = await cur.fetchone()
+                    await cur.close()
+                    if prev is not None:
+                        extra = _merge_asset_meta(_loads(prev["meta"], {}), extra)
                 await self.db.execute(
                     "INSERT INTO assets(type,value,url,ip,port,meta,first_seen,last_seen,"
                     "first_task,last_task)"
@@ -44,7 +101,7 @@ class AssetsRepo(StoreBase):
                     " last_task=excluded.last_task",
                     (atype, value,
                      _clean_asset_value(str(a.get("url") or "")) or None, a.get("ip"), a.get("port"),
-                     _dumps({k: v for k, v in a.items() if k not in {"type", "value", "url", "ip", "port"}}),
+                     _dumps(extra),
                      ts, ts, task_id, task_id),
                 )
                 cur = await self.db.execute("SELECT id FROM assets WHERE type=? AND value=?", (atype, value))

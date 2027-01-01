@@ -1,5 +1,6 @@
 "use client";
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { api, openActivityStream } from "@/lib/api";
 import type { Activity, Approval, Asset, Finding, Graph, Task } from "@/lib/types";
 import { Card, Copyable, Empty, Icon, Mark, StatusPill, relTime, useToast } from "@/components/ui";
@@ -13,6 +14,7 @@ import WorldModelPanel from "@/components/WorldModelPanel";
 import SightOverview from "@/components/SightOverview";
 import ThreeGraphWorkspace from "@/components/ThreeGraphWorkspace";
 import QuestionBoard from "@/components/QuestionBoard";
+import AssetSearchPanel from "@/components/AssetSearchPanel";
 
 type Tab = "graphs" | "overview" | "world" | "activity" | "questions" | "graph" | "findings" | "coverage" | "agents" | "facts" | "assets" | "traffic" | "approvals" | "files" | "traces";
 
@@ -34,6 +36,54 @@ const SUMMARY_THROTTLE_MS = 3000;
 // 活动流兜底轮询：从 5s 放宽到 15s，SSE 健康时基本不轮询。
 const ACTIVITY_POLL_MS = 15000;
 const SSE_RECONNECT_MS = 5000;
+
+// 工作区文件列表宽度：默认占容器 38%，可拖动分隔手柄调整；限制在 260px ~ min(70%, 容器 - 320px)。
+const WS_LIST_MIN = 260;
+const WS_PREVIEW_MIN = 320;
+const WS_LIST_MAX_RATIO = 0.7;
+const WS_LIST_DEFAULT_RATIO = 0.38;
+const WS_LIST_STORAGE_KEY = "qsight.workspace.listWidth";
+const WS_KEY_STEP = 16;
+const WS_KEY_STEP_BIG = 40;
+
+/** 文件列表宽度上限：不超过容器 70%，且给预览卡至少留 320px；容器过窄时退回最小宽度。 */
+function wsMaxWidth(container: number): number {
+  return Math.max(WS_LIST_MIN, Math.min(container * WS_LIST_MAX_RATIO, container - WS_PREVIEW_MIN));
+}
+
+/** 把期望宽度限幅到合法区间并取整；container 为 0（尚未测量）时按最小宽度处理。 */
+function wsClampWidth(preferred: number, container: number): number {
+  const max = wsMaxWidth(container);
+  return Math.round(Math.min(Math.max(preferred, WS_LIST_MIN), max));
+}
+
+/** 读取本地保存的宽度：只接受有限正数；缺省、NaN、负数、损坏数据等一律忽略。 */
+function wsReadStoredWidth(): number | null {
+  try {
+    const raw = window.localStorage.getItem(WS_LIST_STORAGE_KEY);
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function wsStoreWidth(width: number) {
+  try {
+    window.localStorage.setItem(WS_LIST_STORAGE_KEY, String(Math.round(width)));
+  } catch {
+    /* 隐私模式 / 配额不足时忽略：仅本次会话生效。 */
+  }
+}
+
+function wsClearStoredWidth() {
+  try {
+    window.localStorage.removeItem(WS_LIST_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
 
 /** 有界图内容签名：只有节点/边/状态真的变了才 setGraph，避免每次刷新都重建布局 + 重画整张 SVG。 */
 function graphSignature(g: Graph): string {
@@ -75,6 +125,7 @@ export default function TaskDetail({ id }: { id: string }) {
   const [files, setFiles] = useState<{ name: string; path: string; is_dir: boolean; size: number }[]>([]);
   const [dir, setDir] = useState("");
   const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
+  const [assetSearchOpen, setAssetSearchOpen] = useState(false);
   const [err, setErr] = useState("");
   const [traces, setTraces] = useState<any[]>([]);
   const [traffic, setTraffic] = useState<any>(null);
@@ -86,7 +137,14 @@ export default function TaskDetail({ id }: { id: string }) {
   const [cont, setCont] = useState("");
   const [graphLoading, setGraphLoading] = useState(false);
   const [graphIsFull, setGraphIsFull] = useState(false);
+  // 工作区文件列表宽度（px）：null 表示用 CSS 默认 38%；wsShellW 用来限幅和计算 aria 数值。
+  const [wsWidth, setWsWidth] = useState<number | null>(null);
+  const [wsShellW, setWsShellW] = useState(0);
+  const [wsDragging, setWsDragging] = useState(false);
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const wsShellRef = useRef<HTMLDivElement | null>(null);
+  const wsWidthRef = useRef<number | null>(null);
+  const wsDragRef = useRef<{ pointerId: number; startX: number; startW: number; container: number } | null>(null);
   const lastSeqRef = useRef(0);        // SSE 从这里之后开始推，避免重放历史
   const graphVerRef = useRef("");      // 已经成功应用到图的 graph_version
   const summaryVerRef = useRef("");    // summary 最近一次返回的 graph_version
@@ -240,6 +298,34 @@ export default function TaskDetail({ id }: { id: string }) {
   };
 
   useEffect(() => { if (tab === "files") loadFiles(dir); }, [tab]);
+  // 资产 tab 使用 /api/assets 全量视图（summary 为了瘦身只带前 200 条且不含 last_seen/ip/meta）。
+  useEffect(() => {
+    if (tab !== "assets") return;
+    api.assets(id, 1000).then((r) => setAssets((r.items || []) as any)).catch(() => {});
+  }, [tab, id]);
+  // 工作区宽度：挂载后恢复本地保存值（首屏保持默认，避免服务端/客户端水合不一致）。
+  useEffect(() => {
+    const stored = wsReadStoredWidth();
+    if (stored != null) {
+      wsWidthRef.current = stored;
+      setWsWidth(stored);
+    }
+  }, []);
+  // 进入工作区 tab 后测量容器宽度并跟随尺寸变化；限幅和 aria-valuenow/max 都用它。
+  useEffect(() => {
+    if (tab !== "files") return;
+    const el = wsShellRef.current;
+    if (!el) return;
+    const measure = () => setWsShellW(el.getBoundingClientRect().width || 0);
+    measure();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [tab]);
   // 切到"探索图"时才拉图：首次进入或 graph_version 变了才拉，且最多 10s 一次。
   useEffect(() => {
     if (tab !== "graph") {
@@ -456,6 +542,93 @@ export default function TaskDetail({ id }: { id: string }) {
     } catch (e) { push("err", String(e)); }
   };
 
+  // ------------------------------ 工作区拖拽调整宽度 ------------------------------
+  const wsContainer = () => wsShellRef.current?.getBoundingClientRect().width || 0;
+
+  /** 当前生效宽度：优先用户设定值，否则用 CSS 默认的 38%，再按当前容器限幅。 */
+  const wsEffectiveWidth = (container: number) =>
+    wsClampWidth(wsWidthRef.current ?? container * WS_LIST_DEFAULT_RATIO, container);
+
+  /** 应用新宽度：按容器限幅并立即生效，返回实际值。 */
+  const wsApplyWidth = (preferred: number, container = wsContainer()) => {
+    const w = wsClampWidth(preferred, container);
+    wsWidthRef.current = w;
+    setWsWidth(w);
+    return w;
+  };
+
+  const onWsPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (wsDragRef.current) return; // 已有指针在拖动（多指触摸时忽略第二根手指）
+    const container = wsContainer();
+    if (!container) return;
+    // 以实际渲染宽度为起点：即使保存值超出当前容器被 CSS 限幅，拖拽也不会跳变。
+    const startW = wsEffectiveWidth(container);
+    wsDragRef.current = { pointerId: e.pointerId, startX: e.clientX, startW, container };
+    setWsDragging(true);
+    // 不调用 preventDefault：保留原生双击事件与点击聚焦；拖动时的防选中由 user-select / touch-action 负责。
+    try {
+      e.currentTarget.focus({ preventScroll: true });
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch { /* 某些环境不支持指针捕获 */ }
+  };
+
+  const onWsPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = wsDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    // 拖动过程中窗口可能缩放：用最新容器宽度重新限幅。
+    const container = wsContainer() || drag.container;
+    wsApplyWidth(drag.startW + (e.clientX - drag.startX), container);
+  };
+
+  /** 结束拖拽（pointerup / pointercancel 共用）：落盘最终宽度。 */
+  const endWsDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = wsDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    wsDragRef.current = null;
+    setWsDragging(false);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch { /* ignore */ }
+    if (wsWidthRef.current != null) wsStoreWidth(wsWidthRef.current);
+  };
+
+  /** 捕获被浏览器意外收回时兜底复位，避免一直停留在拖拽态。 */
+  const onWsLostCapture = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = wsDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    wsDragRef.current = null;
+    setWsDragging(false);
+    if (wsWidthRef.current != null) wsStoreWidth(wsWidthRef.current);
+  };
+
+  /** 双击 / Enter：清掉本地保存值并回到 CSS 默认宽度。 */
+  const resetWsWidth = () => {
+    wsDragRef.current = null;
+    wsWidthRef.current = null;
+    setWsWidth(null);
+    setWsDragging(false);
+    wsClearStoredWidth();
+  };
+
+  const onWsKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const container = wsContainer();
+    if (!container) return;
+    const step = e.shiftKey ? WS_KEY_STEP_BIG : WS_KEY_STEP;
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      const w = wsApplyWidth(wsEffectiveWidth(container) + (e.key === "ArrowLeft" ? -step : step), container);
+      wsStoreWidth(w);
+    } else if (e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      const w = wsApplyWidth(e.key === "Home" ? WS_LIST_MIN : wsMaxWidth(container), container);
+      wsStoreWidth(w);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      resetWsWidth();
+    }
+  };
+
   if (!task) {
     return <div className="stack"><div className="skeleton" style={{ height: 40, width: "40%" }} /><div className="skeleton" style={{ height: 120 }} /></div>;
   }
@@ -463,6 +636,10 @@ export default function TaskDetail({ id }: { id: string }) {
   const nodes = graph?.nodes ?? [];
   const byKind = (k: string) => nodes.filter((n) => n.kind === k).slice(0, 12);
   const counts = task.counts ?? {};
+  // 手柄 aria 数值：与 CSS 的限幅规则保持一致（默认 38%，260px ~ min(70%, 容器 - 320px)）。
+  const wsMax = Math.round(wsMaxWidth(wsShellW));
+  const wsNow = wsClampWidth(wsWidth ?? wsShellW * WS_LIST_DEFAULT_RATIO, wsShellW);
+  const wsStyle = wsWidth != null ? ({ "--ws-list-w": `${wsWidth}px` } as CSSProperties) : undefined;
 
   return (
     <div>
@@ -549,7 +726,7 @@ export default function TaskDetail({ id }: { id: string }) {
 
       <div className="row" style={{ margin: "20px 0 12px", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
         <div className="tabs">
-          {(["overview", "activity", "questions", "findings", "coverage", "graphs", "files"] as Tab[]).map((t) => (
+          {(["overview", "activity", "questions", "findings", "assets", "coverage", "graphs", "files"] as Tab[]).map((t) => (
             <div key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
               {t === "files" ? "工作区" : TAB_LABEL[t]}
             </div>
@@ -747,22 +924,49 @@ export default function TaskDetail({ id }: { id: string }) {
       )}
 
       {tab === "assets" && (
-        assets.length === 0 ? <Empty icon="server" title="暂无资产" hint="scope 种子资产与 worker 发现的资产都会出现在这里。" /> :
-        <Card title={`资产（${assets.length}）`}>
-          <table className="table">
-            <thead><tr><th>类型</th><th>值</th><th>URL</th><th>最近出现</th></tr></thead>
-            <tbody>
-              {assets.map((a) => (
-                <tr key={a.id}>
-                  <td><span className="chip">{a.type}</span></td>
-                  <td className="mono">{a.value}</td>
-                  <td className="mono muted">{a.url || "-"}</td>
-                  <td className="muted">{relTime(a.last_seen)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </Card>
+        <div className="stack">
+          <Card
+            title={`资产（${assets.length}）`}
+            extra={
+              <button
+                type="button"
+                className={assetSearchOpen ? "primary" : "ghost"}
+                onClick={() => setAssetSearchOpen((v) => !v)}
+                title="通过 FOFA / Hunter / Quake 检索 *.scope 资产，预览 scope 过滤后导入本任务"
+              >
+                <Icon name="search" size={13} /> {assetSearchOpen ? "收起外部测绘" : "外部测绘"}
+              </button>
+            }
+          >
+            {assets.length === 0 ? (
+              <Empty icon="server" title="暂无资产" hint="scope 种子资产与 worker 发现的资产都会出现在这里；也可以点右上角“外部测绘”从 FOFA / Hunter / Quake 导入。" />
+            ) : (
+              <table className="table">
+                <thead><tr><th>类型</th><th>值</th><th>URL</th><th>最近出现</th></tr></thead>
+                <tbody>
+                  {assets.map((a) => (
+                    <tr key={a.id}>
+                      <td><span className="chip">{a.type}</span></td>
+                      <td className="mono">{a.value}</td>
+                      <td className="mono muted">{a.url || "-"}</td>
+                      <td className="muted">{relTime(a.last_seen)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </Card>
+          {assetSearchOpen ? (
+            <AssetSearchPanel
+              taskId={id}
+              onImported={() => {
+                loadTask();
+                api.assets(id, 1000).then((r) => setAssets((r.items || []) as any)).catch(() => {});
+                push("ok", "外部测绘资产已导入，正在刷新资产表");
+              }}
+            />
+          ) : null}
+        </div>
       )}
 
       {tab === "traces" && (
@@ -815,7 +1019,11 @@ export default function TaskDetail({ id }: { id: string }) {
       )}
 
       {tab === "files" && (
-        <div className="workspace-shell">
+        <div
+          ref={wsShellRef}
+          className={`workspace-shell${wsDragging ? " is-resizing" : ""}`}
+          style={wsStyle}
+        >
           <Card
             title={`工作区${dir ? ` / ${dir}` : ""}`}
             extra={<div className="row" style={{ gap: 6 }}>
@@ -855,6 +1063,27 @@ export default function TaskDetail({ id }: { id: string }) {
               </div>
             )}
           </Card>
+          <div
+            className="workspace-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整文件列表宽度"
+            aria-valuenow={wsNow}
+            aria-valuemin={WS_LIST_MIN}
+            aria-valuemax={wsMax}
+            aria-valuetext={`文件列表宽度 ${wsNow} 像素`}
+            tabIndex={0}
+            title="拖动调整文件列表宽度；双击或按 Enter 恢复默认"
+            onPointerDown={onWsPointerDown}
+            onPointerMove={onWsPointerMove}
+            onPointerUp={endWsDrag}
+            onPointerCancel={endWsDrag}
+            onLostPointerCapture={onWsLostCapture}
+            onDoubleClick={resetWsWidth}
+            onKeyDown={onWsKeyDown}
+          >
+            <span className="workspace-resizer-grip" aria-hidden="true" />
+          </div>
           <Card title={preview ? preview.path : "预览"}
             extra={preview && <button className="ghost" onClick={() => setPreview(null)}>关闭</button>}>
             {!preview ? <Empty icon="file" title="点左侧文件预览" /> : (

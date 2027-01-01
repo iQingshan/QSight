@@ -80,6 +80,7 @@ GROUPS: tuple[SettingGroup, ...] = (
     SettingGroup("security", "访问边界与审批", "security", "私网访问、bash 审批、受控执行与操作员接管等安全边界；改动前请确认风险。", 70),
     SettingGroup("sandbox", "沙箱运行时", "security", "沙箱后端、镜像、网络、CPU/内存/PID 限额；在任务 Runner 创建时构建。", 75),
     SettingGroup("oast", "OAST 带外回连", "oast", "回调基地址、provider（local/relay/interactsh）、relay API 与密钥；密钥只写不读。", 80),
+    SettingGroup("asset_search", "资产测绘（FOFA / Hunter / Quake）", "runtime", "外部资产搜索引擎的全局开关、默认限额、超时/限速与凭据；凭据只写不读，provider 级配置走 /api/asset-search/providers。", 85),
     SettingGroup("retention", "Checkpoint 保留", "runtime", "checkpoint 保留条数与后台 GC 间隔；轮转策略在下次 GC 读取，GC 周期仅启动时读取。", 90),
 )
 
@@ -611,6 +612,91 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         description="interactsh 可选认证 token。只写不读，留空表示不修改。",
         effect="hot", secret=True, max_length=1_024,
         effect_note="下一次 interactsh 调用读取；保存后写入 .env，但 API/审计不回显。",
+    ),
+    # ---- 资产测绘（docs/370）----
+    _spec(
+        "asset_search_enabled", group="asset_search", label="启用资产测绘", type="bool",
+        description="关闭后资产测绘 preview 直接拒绝；单 provider 连通性测试仍可用。",
+        effect="hot",
+        effect_note="下一次 preview 读取。",
+    ),
+    _spec(
+        "asset_search_providers", group="asset_search", label="默认启用 Provider", type="string",
+        description="逗号分隔的默认启用列表：fofa,hunter,quake；单个 provider 的 enabled 可在测绘配置里覆盖。",
+        effect="hot", max_length=200,
+    ),
+    _spec(
+        "asset_search_max_results", group="asset_search", label="单 Provider 最大结果数", type="int",
+        description="单 provider 单次 preview 最多保留多少条结果；请求里的 max_results 可再收紧。",
+        effect="hot", min=1, max=500, step=1, unit="条",
+    ),
+    _spec(
+        "asset_search_page_size", group="asset_search", label="单页条数", type="int",
+        description="每次向 provider 请求的条数（1..100；Hunter 会归一到 10/50/100）。",
+        effect="hot", min=1, max=100, step=1, unit="条",
+    ),
+    _spec(
+        "asset_search_max_pages", group="asset_search", label="最大页数", type="int",
+        description="单 provider 每个查询最多翻几页，与最大结果数共同截断。",
+        effect="hot", min=1, max=10, step=1, unit="页",
+    ),
+    _spec(
+        "asset_search_timeout_s", group="asset_search", label="Provider 请求超时", type="float",
+        description="单次访问资产搜索引擎 API 的超时时间（秒）。",
+        effect="hot", min=0.5, max=60, step=0.5, unit="秒",
+    ),
+    _spec(
+        "asset_search_rate_limit_s", group="asset_search", label="Provider 限速间隔", type="float",
+        description="同一 provider 相邻请求的最小间隔（秒）；每 provider 串行队列。",
+        effect="hot", min=0, max=30, step=0.1, unit="秒",
+    ),
+    _spec(
+        "asset_search_max_retries", group="asset_search", label="429/超时重试次数", type="int",
+        description="429、超时与瞬时连接错误的有界重试次数；其它 4xx 不重试。",
+        effect="hot", min=0, max=5, step=1, unit="次",
+    ),
+    _spec(
+        "asset_search_retry_backoff_s", group="asset_search", label="重试退避基数", type="float",
+        description="指数退避的基数（秒）；实际等待有上限，429 优先遵循 Retry-After（有上限）。",
+        effect="hot", min=0, max=10, step=0.1, unit="秒",
+    ),
+    _spec(
+        "fofa_base_url", group="asset_search", label="FOFA API 根地址", type="url",
+        description="必须为 https 且属于 fofa.info 允许域名；仅 origins 生效，固定路径由适配器拼接。",
+        effect="hot", max_length=512,
+    ),
+    _spec(
+        "hunter_base_url", group="asset_search", label="Hunter API 根地址", type="url",
+        description="必须为 https 且属于 hunter.qianxin.com。",
+        effect="hot", max_length=512,
+    ),
+    _spec(
+        "quake_base_url", group="asset_search", label="Quake API 根地址", type="url",
+        description="必须为 https 且属于 quake.360.net。",
+        effect="hot", max_length=512,
+    ),
+    _spec(
+        "fofa_email", group="asset_search", label="FOFA 账号邮箱", type="string",
+        description="FOFA 可选的 email 参数；只写不读，留空表示不修改/不发送。",
+        effect="hot", secret=True, max_length=255,
+    ),
+    _spec(
+        "fofa_key", group="asset_search", label="FOFA API Key", type="string",
+        description="FOFA API Key；只写不读，留空表示不修改。",
+        effect="hot", secret=True, max_length=512,
+        effect_note="下一次 provider 调用读取；保存后写入 .env，但 API/审计/活动不回显。",
+    ),
+    _spec(
+        "hunter_api_key", group="asset_search", label="Hunter API Key", type="string",
+        description="奇安信 Hunter api-key；只写不读，留空表示不修改。",
+        effect="hot", secret=True, max_length=512,
+        effect_note="下一次 provider 调用读取；保存后写入 .env，但 API/审计/活动不回显。",
+    ),
+    _spec(
+        "quake_api_key", group="asset_search", label="Quake API Key", type="string",
+        description="360 Quake X-QuakeToken；只写不读，留空表示不修改。",
+        effect="hot", secret=True, max_length=512,
+        effect_note="下一次 provider 调用读取；保存后写入 .env，但 API/审计/活动不回显。",
     ),
     # ---- checkpoint 保留 ----
     _spec(

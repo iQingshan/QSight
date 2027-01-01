@@ -364,6 +364,35 @@ class Settings(BaseSettings):
     #: Interactsh 可选 provider（需要可选依赖 python-interactsh；未安装时明确报错）。
     oast_interactsh_server: str = "https://oast.pro"
     oast_interactsh_token: str = ""
+    # ---- 资产测绘 / 外部资产搜索（docs/370；FOFA / Hunter / Quake）----
+    #: 全局开关；关闭后 preview 直接拒绝（单 provider 连通性测试仍可用）。
+    asset_search_enabled: bool = True
+    #: 默认启用的 provider（逗号分隔）；单个 provider 的 enabled 可在资产测绘配置里覆盖。
+    asset_search_providers: str = "fofa,hunter,quake"
+    #: 单 provider 单次 preview 的最大结果数（1..500；请求里的 max_results 可再收紧）。
+    asset_search_max_results: int = 100
+    #: 单页条数（1..100；Hunter 会归一到 10/50/100）。
+    asset_search_page_size: int = 50
+    #: 单 provider 每个查询最多翻几页（1..10）。
+    asset_search_max_pages: int = 3
+    #: 单次 provider HTTP 请求超时（秒，0.5..60）。
+    asset_search_timeout_s: float = 15.0
+    #: 同 provider 相邻请求的最小间隔（秒，0..30；串行队列 + 限速）。
+    asset_search_rate_limit_s: float = 1.0
+    #: 429/超时/瞬时连接错误的有界重试次数（0..5）。
+    asset_search_max_retries: int = 2
+    #: 重试退避基数（秒，0..10）；指数退避，并有上限。
+    asset_search_retry_backoff_s: float = 1.0
+    #: 各 provider 的官方 API 根地址；仅允许 https + provider 域名允许列表（防 SSRF）。
+    fofa_base_url: str = "https://fofa.info"
+    hunter_base_url: str = "https://hunter.qianxin.com"
+    quake_base_url: str = "https://quake.360.net"
+    #: 凭据只写不读：fofa_email / fofa_key / hunter_api_key / quake_api_key。
+    #: 可通过 PUT /api/asset-search/providers/{kind} 或 .env（QS_*）配置；任何 API/日志不回显。
+    fofa_email: str = ""
+    fofa_key: str = ""
+    hunter_api_key: str = ""
+    quake_api_key: str = ""
     #: 外部工具路径（留空则自动探测常见位置）
     sqlmap_path: str = ""
     #: pgvector（Postgres）语义检索；留空则用本地 FTS5+哈希向量

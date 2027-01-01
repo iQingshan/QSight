@@ -546,6 +546,36 @@ def _uncomparable_diff(actual: Mapping[str, Any], *, history_mode: str) -> dict[
 # --------------------------------------------------------------------------- #
 # rebuild
 # --------------------------------------------------------------------------- #
+async def _reconcile_verify_questions_best_effort(store: Any,
+                                                 task_id: str) -> dict[str, Any]:
+    """Resolve open verify questions after a real replay write (best effort).
+
+    ``world_state_v2`` owns the write-lock / re-entrancy guards around
+    ``control_plane.reconcile_verify_questions``; delegating keeps direct callers
+    of this module (ops CLI, repair scripts, tests) at parity with the lazy
+    wrappers there.  Failures never propagate: a replay result must stay valid
+    even when the control plane is unavailable or its write lock is held.
+    """
+    tid = str(task_id or "")
+    helper = getattr(_ws, "_reconcile_verify_questions_best_effort", None)
+    if callable(helper):
+        try:
+            out = await helper(store, tid)
+        except Exception:                                          # noqa: BLE001
+            return {"resolved": []}
+        return out if isinstance(out, dict) else {"resolved": []}
+    # Compatibility fallback for an older world_state_v2 without the helper.
+    lock = getattr(store, "_write_lock", None)
+    if lock is not None and getattr(lock, "inside", False):
+        return {"resolved": []}
+    try:
+        from qsight.core import control_plane as _cp
+        out = await _cp.reconcile_verify_questions(store, tid)
+    except Exception:                                              # noqa: BLE001
+        return {"resolved": []}
+    return out if isinstance(out, dict) else {"resolved": []}
+
+
 async def rebuild_world_state_from_events(store: Any, task_id: str, *, clear: bool = True,
                                           verify: bool = True, expected: Any = None,
                                           history_mode: str = "recovery") -> dict[str, Any]:
@@ -558,9 +588,16 @@ async def rebuild_world_state_from_events(store: Any, task_id: str, *, clear: bo
     await _ws.ensure(store)
     tid = str(task_id or "")
     async with _ws._state_lock(store, tid):
-        return await _rebuild_world_state_locked(
+        result = await _rebuild_world_state_locked(
             store, tid, clear=clear, verify=verify, expected=expected,
             history_mode=history_mode)
+    # Replay bypasses control_plane.on_state_committed (it writes projections
+    # directly), so an open verify:finding:N question can outlive the restored
+    # verified state.  Repair outside the state lock after the real write; the
+    # shared best-effort helper also checks the store write lock and guards
+    # re-entrancy, and swallows failures so the rebuild result stays intact.
+    await _reconcile_verify_questions_best_effort(store, tid)
+    return result
 
 
 async def _rebuild_world_state_locked(store: Any, tid: str, *, clear: bool = True,
@@ -735,7 +772,13 @@ async def reconcile_world_state_events(store: Any, task_id: str, *,
     await _ws.ensure(store)
     tid = str(task_id or "")
     async with _ws._state_lock(store, tid):
-        return await _reconcile_world_state_locked(store, tid, dry_run=dry_run)
+        result = await _reconcile_world_state_locked(store, tid, dry_run=dry_run)
+    if not dry_run:
+        # A dry run is read-only and must stay side-effect free; a real
+        # reconciliation can have repaired verified state whose verify question
+        # was never resolved by the normal on_state_committed hook.
+        await _reconcile_verify_questions_best_effort(store, tid)
+    return result
 
 
 async def _reconcile_world_state_locked(store: Any, tid: str, *,

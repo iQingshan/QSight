@@ -35,8 +35,8 @@ import {
 const POLL_MS = 8000;
 // 任意两次请求之间的最小间隔：事件风暴最多每 2s 多打一次。
 const MIN_FETCH_GAP_MS = 2000;
-// 待解决 / 已解决分组各自的每页条数；分页只是对已加载数据的客户端切片，不额外请求。
-const PAGE_SIZE = 5;
+// 问题列表每页条数（整个筛选结果共用一条分页）；分页只是对已加载数据的客户端切片，不额外请求。
+const PAGE_SIZE = 10;
 // 只有标题/类型命中这些词的活动才触发刷新；其余事件等兜底轮询。
 const ACTIVITY_HINT_RE = /问题|尝试|取代|恢复|暂停|claim|question|lock|waiter|租约/i;
 const TERMINAL_TASK_STATUS = new Set([
@@ -335,8 +335,8 @@ function WaiterView({ w, currentKey }: { w: QuestionActionWaiter; currentKey: st
 }
 
 /**
- * 分组分页条：上一页 / 下一页 + “第 x / y 页 · 共 n 条”。
- * 纯客户端翻页：只改页码，不触发任何数据请求；首尾页按钮禁用。
+ * 问题列表分页条：上一页 / 下一页 + “第 x / y 页 · 共 n 条”。
+ * 整个筛选结果共用一条分页；纯客户端翻页，只改页码，不触发任何数据请求；首尾页按钮禁用。
  */
 function Pager({ label, page, pageCount, total, onPage }: {
   label: string;
@@ -522,9 +522,8 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
   const [error, setError] = useState("");
   const [loadedAt, setLoadedAt] = useState(0);
   const [filter, setFilter] = useState<QuestionFilter>("all");
-  // 两个分组各自独立的页码（1 起）；只在本地切片，不触发额外请求。
-  const [openPage, setOpenPage] = useState(1);
-  const [resolvedPage, setResolvedPage] = useState(1);
+  // 当前筛选结果共用的页码（1 起）；只在本地切片，不触发额外请求。
+  const [page, setPage] = useState(1);
 
   const reqSeqRef = useRef(0);
   const inFlightRef = useRef(0);
@@ -714,25 +713,26 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
     };
   }, [data]);
 
-  // 页码派生：页码上限来自当前已加载数据；渲染前先夹一次，避免数据收缩时闪出一帧空页。
-  const openTotal = view?.open.length ?? 0;
-  const resolvedTotal = view?.resolved.length ?? 0;
-  const openPageCount = Math.max(1, Math.ceil(openTotal / PAGE_SIZE));
-  const resolvedPageCount = Math.max(1, Math.ceil(resolvedTotal / PAGE_SIZE));
+  // 当前筛选下的扁平列表：全部 = 待解决在前、已解决在后；分页对整个列表做客户端切片。
+  const filteredQs = useMemo(() => {
+    if (!view) return [];
+    if (filter === "open") return view.open;
+    if (filter === "resolved") return view.resolved;
+    return [...view.open, ...view.resolved];
+  }, [view, filter]);
+  const total = filteredQs.length;
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const listTitle = filter === "open" ? "待解决问题" : filter === "resolved" ? "已解决问题" : "全部问题";
 
-  // 筛选变化或切换任务：两个分组都回到第一页。
+  // 筛选变化或切换任务：回到第一页。
   useEffect(() => {
-    setOpenPage(1);
-    setResolvedPage(1);
+    setPage(1);
   }, [filter, taskId]);
 
   // 数据变化（轮询刷新、问题被解决/重开、筛选）导致条数收缩时，把页码夹回有效范围。
   useEffect(() => {
-    setOpenPage((p) => Math.min(Math.max(1, p), openPageCount));
-  }, [openPageCount]);
-  useEffect(() => {
-    setResolvedPage((p) => Math.min(Math.max(1, p), resolvedPageCount));
-  }, [resolvedPageCount]);
+    setPage((p) => Math.min(Math.max(1, p), pageCount));
+  }, [pageCount]);
 
   if (!data && loading) {
     return (
@@ -782,15 +782,9 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
   const counts = data.counts;
   const unavailable = data.available === false;
   const taskEnded = TERMINAL_TASK_STATUS.has(String(data.task_status || ""));
-  const openQs = view.open;
-  const resolvedQs = view.resolved;
-  const openPageSafe = Math.min(Math.max(1, openPage), openPageCount);
-  const resolvedPageSafe = Math.min(Math.max(1, resolvedPage), resolvedPageCount);
-  const openShown = openQs.slice((openPageSafe - 1) * PAGE_SIZE, openPageSafe * PAGE_SIZE);
-  const resolvedShown = resolvedQs.slice(
-    (resolvedPageSafe - 1) * PAGE_SIZE,
-    resolvedPageSafe * PAGE_SIZE,
-  );
+  // 渲染时再夹一次页码，避免数据收缩的同一帧闪出空页。
+  const safePage = Math.min(Math.max(1, page), pageCount);
+  const shownQs = filteredQs.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
   const filterCount = (key: QuestionFilter) =>
     key === "all" ? counts.questions : key === "open" ? counts.open : counts.resolved;
   const historyCount = Math.max(0, (counts.attempt_intents_total || 0) - (counts.queued_attempts || 0));
@@ -873,8 +867,7 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
                 onClick={() => {
                   setFilter(key);
                   // 同步复位，避免切换筛选后先闪一帧旧页码再被 effect 拉回第 1 页。
-                  setOpenPage(1);
-                  setResolvedPage(1);
+                  setPage(1);
                 }}
               >
                 {label} {filterCount(key)}
@@ -928,71 +921,60 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
           )}
         </Card>
       ) : (
-        <div className="stack">
-          {filter === "open" && openQs.length === 0 ? (
-            <Card title="待解决问题（0）">
+        <Card
+          title={`${listTitle}（${total}）`}
+          extra={
+            <div className="row wrap" style={{ gap: 6 }}>
+              {filter !== "resolved" ? (
+                <span className="chip" title="当前仍需证据回答的问题数">
+                  <Icon name="activity" size={12} /> {counts.open} 待解决
+                </span>
+              ) : null}
+              {filter !== "open" ? (
+                <span className="chip chip-ok" title="已有结论引用的问题数">
+                  <Icon name="check" size={12} /> {counts.resolved} 已解决
+                </span>
+              ) : null}
+            </div>
+          }
+        >
+          {total === 0 ? (
+            filter === "open" ? (
               <Empty
                 icon="check"
-              title="没有待解决的问题"
-              hint="所有问题都已解决；切换到“已解决”查看结论引用、尝试与租约历史。"
+                title="没有待解决的问题"
+                hint="所有问题都已解决；切换到“已解决”查看结论引用、尝试与租约历史。"
               />
-            </Card>
-          ) : filter !== "resolved" ? (
-            <Card
-              title={`待解决问题（${openQs.length}）`}
-              extra={<span className="chip"><Icon name="activity" size={12} /> {counts.open} 待解决</span>}
-            >
-              {openQs.length === 0 ? (
-                <div className="qb-empty-line">当前没有待解决的问题。</div>
-              ) : (
-                <>
-                  <div className="qb-list">
-                    {openShown.map((v) => <QuestionCard key={v.question.question_key} view={v} />)}
-                  </div>
-                  <Pager
-                    label="待解决问题"
-                    page={openPageSafe}
-                    pageCount={openPageCount}
-                    total={openQs.length}
-                    onPage={setOpenPage}
-                  />
-                </>
-              )}
-            </Card>
-          ) : null}
-
-          {filter === "resolved" && resolvedQs.length === 0 ? (
-            <Card title="已解决问题（0）">
+            ) : filter === "resolved" ? (
               <Empty
                 icon="clock"
                 title="还没有已解决的问题"
                 hint="问题被事实或验证结果解决后会移到这里，并显示 resolved_by_ref。"
               />
-            </Card>
-          ) : filter !== "open" ? (
-            <Card
-              title={`已解决问题（${resolvedQs.length}）`}
-              extra={<span className="chip chip-ok"><Icon name="check" size={12} /> {counts.resolved} 已解决</span>}
-            >
-              {resolvedQs.length === 0 ? (
-                <div className="qb-empty-line">还没有已解决的问题。</div>
-              ) : (
-                <>
-                  <div className="qb-list">
-                    {resolvedShown.map((v) => <QuestionCard key={v.question.question_key} view={v} />)}
-                  </div>
-                  <Pager
-                    label="已解决问题"
-                    page={resolvedPageSafe}
-                    pageCount={resolvedPageCount}
-                    total={resolvedQs.length}
-                    onPage={setResolvedPage}
-                  />
-                </>
-              )}
-            </Card>
-          ) : null}
-        </div>
+            ) : (
+              <Empty
+                icon="search"
+                title="还没有问题记录"
+                hint="任务开始规划后，每个信息问题、尝试租约、动作锁与等待者都会出现在这里。"
+              />
+            )
+          ) : (
+            <>
+              <div className="qb-list">
+                {shownQs.map((v) => (
+                  <QuestionCard key={v.question.question_key} view={v} />
+                ))}
+              </div>
+              <Pager
+                label={listTitle}
+                page={safePage}
+                pageCount={pageCount}
+                total={total}
+                onPage={setPage}
+              />
+            </>
+          )}
+        </Card>
       )}
     </div>
   );

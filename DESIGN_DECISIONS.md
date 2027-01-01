@@ -507,3 +507,65 @@
 - **替代方案**：立即按 FOFA 单家硬编码实现（缺 Hunter/Quake，且套餐/查询字段未确认）；先做通用 REST provider 插件（范围过大、SSRF 与字段映射复杂）；直接把搜索结果全量写入资产表（越界资产污染任务，违反 scope）；跳过方案直接写代码（用户明确要求先给方案，且密钥/套餐/查询语法需确认）。
 - **理由**：这是跨外部服务、凭据、scope 与资产导入的架构级改动；用户要求先看方案和前序未完成项，确认 provider 与触发方式后再落代码可以避免返工和越界风险。
 - **风险/边界**：方案尚未实现，当前没有 FOFA/Hunter/Quake 密钥、没有套餐额度/查询字段验证；`quark` 可能不是 Quake，需用户确认；外部查询会把目标根域发给第三方，需要显式同意；导入后的 planner 联动、资产去重/来源合并、限流退避和审计需在实现阶段落地并以本地测试验证。
+
+### D62. 工作区文件列表可拖拽拉宽，默认不再固定 230–280px
+
+- **决定**：
+  - 工作区使用 `minmax` 分栏：文件列表默认 38%（约 437px），预览占剩余空间；中间加入 14px 可拖拽分隔条（pointer capture，支持鼠标/触摸/笔）。
+  - 宽度持久化到 `localStorage["qsight.workspace.listWidth"]`，恢复时只接受有限正数并夹取；双击/Enter 复位默认；键盘 Left/Right/Home/End 可调；分隔条 `role=separator` + `aria-valuenow/min/max`。
+  - 窄屏（≤900px）回退单栏并隐藏分隔条；文件点击、目录进入、下载、预览和其他 tab 行为不变。
+- **替代方案**：只把固定宽度从 280 调到 500（用户仍需可调）；点击弹出独立文件浏览器（丢上下文）；全局记忆但不持久化（刷新丢失）；用 CSS resize 属性（无法精确控制两栏与键盘可达性）。
+- **理由**：文件名、路径和大小在 230–280px 内经常被截断，用户明确要求“可以拉宽调节”；可拖拽 + 持久化在不改变数据流的情况下直接解决。
+- **风险/边界**：窄容器下 38% 可能触发最小 260px 与最大 `100%-320px` 夹取；存储值异常已夹取；分隔条依赖 pointer 事件，极老浏览器需退回键盘；本次用 headless Chrome 几何检查和真实页面拖拽验证（433px→613px，localStorage=613），未做触屏设备实测。
+
+### D63. 流量页从 200 条改为服务端全量分页 + 完整请求/响应详情
+
+- **决定**：
+  - `/api/traffic` 增加 `total` / `has_more`；`limit` 上限从 500 提到 2000、默认仍 200；`offset` 下推到 SQL（`LIMIT/OFFSET`），并新增同 WHERE 口径的 `count_exchanges`；`q` 搜索扩展到 URL/路径/主机/方法/状态码/请求响应头/请求响应正文。
+  - `/traffic` 页改用新的 `TrafficCenter`：每页 50 条服务端分页（首页/上一页/下一页/末页、总数、当前区间）、任务/主机/关键字筛选、15 秒自动刷新当前页且不重置页码、加载/错误/空态。
+  - 点击行后按 id 拉 `/api/traffic/exchange` 的完整记录：请求/响应头（解析成表格）、完整请求/响应正文、状态/长度/任务/意图/时间、分区复制与生成 cURL；>20,000 字符显示大小提示和“显示全部”，不静默截断，复制始终是全文。
+- **替代方案**：只把页面 limit 从 200 改 2000（仍会在 2000 处截断，且下载大 payload）；继续用 DataPage 本地分页（数据仍只加载一次、详情没有正文）；列表直接带正文（首屏 1.4MB 级卡顿）；只增加“加载更多”而不显示总数（用户不知道还有多少）。
+- **理由**：DB 实际保留 277/153 条甚至更多，原来只显示 200 条是前端 limit 与 DataPage 的截断；详情里 `req_body/resp_body` 在 lite 行中不存在，导致原页面详情基本为空。服务端分页 + 按需取详情能同时解决“看不到全部”和“看不到细节”。
+- **风险/边界**：DB 写入时仍限制请求体约 100k / 响应体约 200k / 头 8k 字符（记录上限，不是展示上限）；归档为 `sha1:` 的正文可在详情还原，但服务端 `q` 的 SQL `LIKE` 无法搜索归档正文；任务下拉最多拉 1000 个任务；timeout/大正文渲染依赖浏览器内存；隐藏 tab 或后台不刷新；本轮 12 项 traffic 测试 + 真实浏览器详情抽屉验证通过。
+
+### D64. 调度分页重做为“筛选后单一列表 + 单一分页器”
+
+- **决定**：
+  - 取消按待解决/已解决分组的独立分页器和两个分组卡片；筛选（全部/待解决/已解决）产生一个扁平列表（全部时待解决在前、已解决在后），每页 10 条，底部只保留一个分页器（第 x / y 页、共 n 条、上一页/下一页、首尾禁用）。
+  - 每张问题卡保留状态徽标（待解决/已解决）和左右色条；筛选/任务变化回到第 1 页，数据收缩时夹取有效页；轮询刷新不重置页码；空态与 7 个统计卡保留。
+- **替代方案**：继续按分组各自分页（用户反馈“分页不对”：两个页码和列表总数不对应，容易误判）；后端只返回一页但把 claims/locks 也切页（协议改动大，且全局统计需要额外口径）；每页只显示待解决（失去历史排查）；无限滚动（难以定位、打印/分享不稳定）。
+- **理由**：用户关心的是“全部问题按顺序分页浏览”，一个筛选结果一条分页才符合通用预期；在前端当前快照模式下，扁平切片即可纠正交互且不改变 API 兼容性。
+- **风险/边界**：仍是客户端分页，底层一次拉取全量快照；问题上千或快照大时需要后续升级服务端分页；全部模式下待解决/已解决混排但按状态排序；本次 tsc 通过，真实页面显示“第 1 / 5 页 · 共 44 条”且单 pager；无独立 API 分页测试。
+
+### D65. 资产测绘 P0 全链路：FOFA/Hunter/Quake Provider、wildcard scope 过滤、预览导入与配置 UI
+
+- **决定**：
+  - 新增 `asset_search_providers.py` / `asset_search.py` 与 `/api/asset-search/*` 路由：FOFA、Hunter、Quake 适配器；17 项本地 mocked HTTP 测试覆盖请求契约、规范化、scope 丢弃、去重、导入 provenance、429/超时、密钥脱敏等。
+  - wildcard/根域/URL/IP/CIDR 从任务 scope 推导查询目标；默认模板 FOFA/Hunter `domain="xx.com"`、Quake `domain:"xx.com"`；可覆盖 query_template / raw_query。预览不写任何资产；导入时服务端**重新**做 `ScopePolicy.host_allowed` + URL host 校验，范围外只计数、绝不扩 scope。
+  - 导入写 `assets`/`task_assets`/资产图，provenance `asset_search` + `asset_search_providers` 合并且不覆盖旧 meta；写 activity/audit 并 `wake_bus.notify`。`insert_assets` 新增可选 `merge_meta=True`（默认 false 保持旧调用行为）。
+  - 设置组 `asset_search` 管理全局开关/默认 provider/限额/超时/限速/重试与 `fofa_key`、`fofa_email`、`hunter_api_key`、`quake_api_key`（secret 只写）；provider 配置走 `GET/PUT /api/asset-search/providers` 与测试端点，密钥永不回显；provider 基址限制为官方域名 HTTPS allowlist，`trust_env=False`、不跟随重定向。
+  - 新增 `能力 → 测绘` 页面（provider 配置、测试连接、任务选择、查询预览、选择导入、run 历史）；任务详情新增可见“资产” tab，并在资产卡右上提供“外部测绘”入口复用 `AssetSearchPanel`（导入后刷新资产/计数）。
+  - 真实 FOFA 验证：配置 key 后 test 返回 10 条 sample；`*.shfuyi.com.cn` 预览 `fetched=92/in_scope=91/dropped=0/duplicates=1`；导入 `imported=91/skipped=1`，任务资产 DB 从 166 增至 257（API 资产列表 1000 上限下可达全部）；响应、日志、DB 活动/审计均未出现 key 明文。
+- **替代方案**：直接按 FOFA 单家硬编码（不满足 FOFA/Hunter/Quake 与自定义）；只做 provider 配置不接任务资产导入（无后续全域测试价值）；导入时信任客户端 in_scope（越界入库）；把结果直接写 finding/verified（把情报当结论，危险）；预览即写资产（无法先审查）；自动扩 scope（超出授权范围）；把 key 回显给前端便于复制（泄漏）。
+- **理由**：用户要求把外部资产搜索引擎接入为 `*.xx.com` 的信息收集途径，并明确“全部落地 + 测试”；P0 先提供可审查的两步式预览/导入，保证不越界、不泄密、不污染证据。FOFA key 已真实可用，Hunter/Quake 暂无 key。
+- **风险/边界**：Hunter/Quake 只有 mock 请求契约测试，未做真实调用；preview 不做 DNS/`check_url`（只做 host_allowed + URL host），候选资产的后续探测仍走原 scope/egress/rebinding 校验；outbound 为直连 HTTPS，暂不支持代理；preview 在请求内完成，慢 provider 可能耗时数十秒；P1 自动测绘 opt-in、来源优先级/planner 优先级和 P2 自定义 REST provider 未实现；设置的 `fofa_email` 经 provider PUT 会存入 DB 覆盖值（只写不读，但非 `.env` secret 语义）；公开 API 的 `configured` 布尔只表示有 key，不代表套餐/额度正常。
+
+### D66. 长跑残留修复：推断角色一律免硬门禁、事实总数真实统计、replay 直调补 verify 对账
+
+- **决定**：
+  - `finish_intent` 的 required-tool gate 只在角色被**显式**指定时生效（`role_explicit is True`）；推断角色（`False`）一律跳过，但缺省字段的旧测试/fixture 仍按门禁生效；worker 的“结束前必须调用角色工具”提示同样只对显式/缺省角色显示。`preferred_tool` 门禁不变。
+  - `Overview.node_stats["facts"]` 改为 `COUNT(*)` 非归档 fact 节点，不再使用 recent 列表长度（20）；任务详情的事实计数与 DB 对齐，任务列表口径保持。
+  - `world_state_replay.rebuild_world_state_from_events` 与真实 `reconcile_world_state_events(dry_run=False)` 在释放状态锁后调用 `control_plane.reconcile_verify_questions`（经 best-effort/reentrancy helper）；dry-run 保持只读；CLI `--apply` 通过调用这些函数生效。
+- **替代方案**：为每个误判角色逐个加豁免（browser_client/oracle_engineer/coverage_manager/source_auditor 会继续漏）；给所有角色豁免（显式角色也失去工具约束）；facts 仍显示截断列表长度（UI 与 DB 不一致）；只修 v2 wrapper 不修 replay 直调/CLI（直接回放仍留 open verify 问题）；在持写锁时同步 reconcile（死锁）。
+- **理由**：长跑中非 api_tester 推断角色仍有 12 次 role_tool_required；角色推断是启发式，不应成为硬阻断。事实计数与回放对账是用户明确指出的前序残留，且改动局部、可测试。
+- **风险/边界**：推断角色仍可被 preferred_tool、增量/收口/role_handoff 等其它门禁拦住；`role_explicit` 只识别 payload 的 role/specialist/role_specialist，technique 推断仍视为 inferred；overview 排除 archived facts 而 task_counts_map 未排除（历史归档数据可能列表/详情差）；replay 若在调用方已持 `_write_lock` 时会跳过 repair 由后续正常路径补；本轮本地新增 18 项 quick hardening 测试，完整本地 212 项通过。
+
+### D67. 审批中心增加操作员安全授权管理（UI），agent 端只读/申请工具仍未做
+
+- **决定**：
+  - `/approvals` 增加“安全授权”tab：任务选择、安全围栏状态摘要（已阻断 / 有效授权 / 写入窗口 / 最近事件）、有效授权列表（范围/配额/TTL/对象 ID/备注）与撤销；新建授权表单覆盖 `tool/action/target/method/object_ids/max_actions/ttl_s/allow_mass/note`，提交前展示范围/配额/过期/`allow_mass` 警告和将发送的 JSON，需二次确认才 POST；`granted_by` 固定为 `operator`。
+  - 提供从“最近阻断事件”的 `approval` JSON 一键填入表单；通配 `*`、`allow_mass`、空 `object_ids` 给出明确风险提示；撤销为两步确认，已消费配额不回滚；保留原待审批/最近放行流程。
+  - 本轮**未实现** worker/agent 侧的 grant 查询/申请工具，仍由操作员页面独占授权；相关后端接口沿用既有 `safety_fence` 与 `/api/tasks/{id}/safety/*`，不新增自动审批路径。
+- **替代方案**：让 agent 自助申请/自动生成 grant（会绕过“仅操作员显式授予”的安全边界）；继续只暴露 API/DB 没有页面（用户明确指出审批 UI 缺失）；把 `allow_mass` 默认勾选（危险）；仅显示原始 safety JSON（难以操作）；为审批新增一套独立 API（重复后端能力）。
+- **理由**：安全围栏的默认拒绝已经生效，但操作员缺少直观的 scoped grant 入口；把已有 API 做成带确认和风险提示的 UI，可以在不降低安全门槛的前提下让合法的高危验证继续推进。
+- **风险/边界**：UI 只做客户端校验，最终仍由服务端 `grant_approval` 校验范围/配额；`object_ids` 在 `allow_mass=false` 时是警告而非硬性必填（某些 bash hash 场景合法为空）；任务列表最多 200 条；`granted_by` 固定 operator 因 `/api/me` 仍是占位；未做真实浏览器点击级完整回归（tsc + 结构/页面加载验证），且 agent 端 grant 工具仍缺失，属于下一轮。

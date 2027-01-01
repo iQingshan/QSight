@@ -1992,13 +1992,15 @@ async def finish_intent(ctx: Any, done: bool = True, evidence: str = "",
                         f"不写 completed/done）；请先调用 `{_pref0}` 写入 verdict/证据，再 finish_intent。"
                         "若确实做不了，改走阻塞出口 `finish_intent(done=false, blocked_by=\"...\", "
                         "next_hint=\"...\")`。说明：本门禁每个意图只提醒一次，重试时不再重复拦截。")
-    # task-40：只有**推断出来**的 api_tester（意图 payload 未显式指定
-    # role/specialist/role_specialist）跳过专用工具门禁。显式 api_tester 与
-    # 其它角色（verifier/coverage/business/source/campaign 等）保持原门禁。
-    # 旧测试/fixture 没有 role_explicit 字段时按「非推断」处理，门禁照常生效。
+    # task-40 / task-51：只有**推断出来**的角色（意图 payload 未显式指定
+    # role/specialist/role_specialist）跳过专用工具门禁。显式角色（verifier/
+    # coverage/business/source/campaign 等）与旧测试/fixture 缺省 role_explicit
+    # 的路径按「非推断」处理，门禁照常生效。推断出的 coverage_manager/
+    # browser_client/oracle_engineer/source_auditor 等若被 required-tools 硬拦，
+    # 会把普通探索意图整轮退回；preferred_tool 门禁不受此跳过影响。
     _role_explicit = (getattr(ctx, "extra", None) or {}).get("role_explicit", True)
-    _skip_inferred_api_gate = bool(_role == "api_tester" and _role_explicit is False)
-    if (ok and _role and not _skip_inferred_api_gate
+    _skip_inferred_role_gate = bool(_role_explicit is False)
+    if (ok and _role and not _skip_inferred_role_gate
             and not (getattr(ctx, "extra", None) or {}).get("role_gate_asked")
             and not str(blocked_by or se.get("blocked_by") or "").strip()):
         with __import__("contextlib").suppress(Exception):

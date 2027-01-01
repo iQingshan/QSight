@@ -646,10 +646,11 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
                 if isinstance(_np, dict):
                     _payload.update({k: v for k, v in _np.items()
                                      if v not in (None, "", [], {})})
-        # task-40：意图 payload 是否显式给出角色选择（role/specialist/
-        # role_specialist）。toolkit.finish_intent 只对**推断**出来的 api_tester
-        # 跳过 required-tool 门禁；显式 api_tester 以及缺省该字段的旧 fixture
-        # 仍走原门禁。每次 prepare 都重算，避免复用 ctx 时残留上一意图的值。
+        # task-40 / task-51：意图 payload 是否显式给出角色选择（role/specialist/
+        # role_specialist）。toolkit.finish_intent 与下方 prompt 只对**推断**出来
+        # 的角色跳过 required-tool 门禁与「必须调用」提示；显式角色以及缺省该
+        # 字段的旧 fixture 仍走原门禁。每次 prepare 都重算，避免复用 ctx 时
+        # 残留上一意图的值。
         _explicit_role = ""
         for _rk in ("role", "specialist", "role_specialist"):
             _rv = _payload.get(_rk)
@@ -1152,14 +1153,13 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
                 default="", source="qsight.core.role_handoff", intent_id=iid)
             if isinstance(_rhb.value, str) and _rhb.value:
                 system += "\n\n" + _rhb.value
-        # task-6：角色门禁要求结束前至少调用一次本角色专用工具（否则 finish_intent 会被
-        # 退回）。这里把同一份 required_tools 提前写进 system prompt（每意图最多一次），
-        # 减少第一次收口被整轮退回；门禁本身仍是每意图最多提醒一次。
-        # 推断出的 api_tester 已跳过 finish 门禁，不再用「必须调用」提示倒逼
-        # probe_api；显式 api_tester 与其它角色仍保留该提前提示。
-        _role_gate_applies = not (
-            _role == "api_tester"
-            and not bool((getattr(ctx, "extra", None) or {}).get("role_explicit", True)))
+        # task-6 / task-51：角色门禁要求结束前至少调用一次本角色专用工具（否则
+        # finish_intent 会被退回）。这里把同一份 required_tools 提前写进 system
+        # prompt（每意图最多一次），减少第一次收口被整轮退回；门禁本身仍是每意图
+        # 最多提醒一次。推断出的角色已跳过 finish 门禁，不再用「必须调用」提示
+        # 倒逼专用工具；显式角色与缺省 role_explicit 的旧路径仍保留该提前提示。
+        _role_gate_applies = (
+            (getattr(ctx, "extra", None) or {}).get("role_explicit", True) is not False)
         if _role and _role != "worker" and _role_gate_applies:
             with contextlib.suppress(Exception):
                 from qsight.core import roles as _roles_need

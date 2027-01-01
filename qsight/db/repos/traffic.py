@@ -68,22 +68,46 @@ class TrafficRepo(StoreBase):
                     await _ei_tr.link_exchange(self, task_id, _cid, eid,
                                                intent_id=int(intent_id or 0))
             return eid
-    async def list_exchanges(self, *, task_id: str = "", host: str = "", q: str = "",
-                             limit: int = 200) -> list[dict]:
-        sql, args = "SELECT * FROM exchanges WHERE 1=1", []
+    @staticmethod
+    def _exchange_where(task_id: str = "", host: str = "", q: str = "") -> tuple[str, list[Any]]:
+        """exchanges 列表/计数共用的过滤条件（保证 total 与 items 口径一致）。"""
+        where = "1=1"
+        args: list[Any] = []
         if task_id:
-            sql += " AND task_id=?"
+            where += " AND task_id=?"
             args.append(task_id)
         if host:
-            sql += " AND host=?"
+            where += " AND host=?"
             args.append(host)
         if q:
-            sql += " AND (url LIKE ? OR resp_body LIKE ?)"
-            args += [f"%{q}%", f"%{q}%"]
-        sql += " ORDER BY id DESC LIMIT ?"
-        args.append(limit)
-        rows = await self._fetchall(sql, args)
+            # q 覆盖 URL/路径/主机/方法/状态码 + 请求/响应头与正文；原先只查 url/resp_body。
+            # 状态码也参与匹配：旧前端是本地搜 method/url/status，改成服务端搜索后别丢这项能力。
+            cols = ("url", "path", "host", "method", "req_headers", "resp_headers",
+                    "req_body", "resp_body")
+            clauses = [f"{c} LIKE ?" for c in cols] + ["CAST(status AS TEXT) LIKE ?"]
+            where += " AND (" + " OR ".join(clauses) + ")"
+            like = f"%{q}%"
+            args += [like] * len(clauses)
+        return where, args
+    async def list_exchanges(self, *, task_id: str = "", host: str = "", q: str = "",
+                             limit: int = 200, offset: int = 0) -> list[dict]:
+        where, args = self._exchange_where(task_id=task_id, host=host, q=q)
+        try:
+            lim = max(1, int(limit))
+        except (TypeError, ValueError):
+            lim = 200
+        try:
+            off = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            off = 0
+        sql = f"SELECT * FROM exchanges WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?"
+        rows = await self._fetchall(sql, [*args, lim, off])
         return [dict(r) for r in rows]
+    async def count_exchanges(self, *, task_id: str = "", host: str = "", q: str = "") -> int:
+        """与 list_exchanges 同过滤条件下的总条数（分页 total / has_more 用）。"""
+        where, args = self._exchange_where(task_id=task_id, host=host, q=q)
+        row = await self._fetchone(f"SELECT COUNT(*) AS n FROM exchanges WHERE {where}", args)
+        return int(row["n"]) if row is not None else 0
     async def get_exchange(self, eid: int) -> dict | None:
         row = await self._fetchone("SELECT * FROM exchanges WHERE id=?", (eid,))
         return dict(row) if row else None

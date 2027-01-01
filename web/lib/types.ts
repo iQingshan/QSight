@@ -304,3 +304,364 @@ export interface TaskQuestionsResponse {
   object_locks: QuestionObjectLock[];
   counts: TaskQuestionCounts;
 }
+
+/* ------------------------------------------------------------------ */
+/* 资产测绘（FOFA / Hunter / Quake，docs/370）                          */
+/* ------------------------------------------------------------------ */
+
+/** 内置三家测绘引擎；后端若新增 adapter，kind 仍按字符串原样传递。 */
+export type AssetSearchProviderKind = "fofa" | "hunter" | "quake";
+export type AssetSearchProviderId = AssetSearchProviderKind | string;
+
+/** 单家测绘引擎的配置状态（GET /api/asset-search/providers 归一化后）。
+ *  密钥只写不读：这里只有 configured 标记，**绝不含明文 api_key**。 */
+export interface AssetSearchProvider {
+  kind: AssetSearchProviderId;
+  /** 展示名（FOFA / Hunter / Quake；缺省时前端按 kind 映射）。 */
+  label: string;
+  /** 是否启用（只有「已启用且已配置密钥」的引擎才会出现在任务检索里）。 */
+  enabled: boolean;
+  /** 是否已配置密钥（后端只返回标记，不回显密钥）。 */
+  configured: boolean;
+  /** 后端判定：enabled && configured（可用）。 */
+  usable: boolean;
+  base_url: string;
+  /** 后端拼接好的实际 API 端点（只读展示用；base_url 为其源站）。 */
+  endpoint?: string;
+  /** 邮箱同样只写不回显：这里恒为空字符串；是否已配置见 email_configured。 */
+  email: string;
+  email_configured: boolean;
+  query_template: string;
+  max_results?: number;
+  page_size?: number;
+  max_pages?: number;
+  timeout_s?: number;
+  rate_limit_s?: number;
+  max_retries?: number;
+  retry_backoff_s?: number;
+  /** 可提供密钥的环境变量名（仅提示用）。 */
+  env_key?: string;
+  /** 后端默认值（重置/占位提示用）。 */
+  defaults: AssetSearchProviderConfig;
+  /** 后端允许的 base_url 白名单（防 SSRF，仅用于提示）。 */
+  base_url_allowed?: string[];
+  /** 后端补充说明 / 最近一次错误。 */
+  note?: string;
+  error?: string;
+  [key: string]: unknown;
+}
+
+/** 单家测绘引擎的可写字段（PUT /api/asset-search/providers/{kind} 请求体）。
+ *  api_key 只写：留空/不传表示保持已保存的密钥不变。 */
+export interface AssetSearchProviderConfig {
+  enabled?: boolean;
+  base_url?: string;
+  email?: string;
+  api_key?: string;
+  query_template?: string;
+  max_results?: number;
+  page_size?: number;
+  max_pages?: number;
+  timeout_s?: number;
+  rate_limit_s?: number;
+}
+
+/** 归一化后的单家引擎配置（数值字段已解析为 number | undefined）。 */
+export interface AssetSearchProviderResolved extends AssetSearchProvider {
+  defaults: AssetSearchProviderConfig;
+}
+
+/** 预览请求（POST /api/tasks/{task_id}/asset-search/preview）。 */
+export interface AssetSearchPreviewRequest {
+  providers?: string[];
+  raw_query?: string;
+  query_template?: string;
+  max_results?: number;
+}
+
+/** 单条归一化测绘结果（后端可能带更多原始字段，统一收在索引签名里）。 */
+export interface AssetSearchItem {
+  provider: string;
+  query?: string;
+  host?: string;
+  ip?: string;
+  port?: number | null;
+  url?: string;
+  title?: string;
+  product?: string;
+  service?: string;
+  root_domain?: string;
+  /** 是否在任务授权范围内（仅 in_scope && !duplicate && !dropped 才允许勾选导入）。 */
+  in_scope?: boolean;
+  /** 范围外（被 ScopePolicy 丢弃）。 */
+  dropped?: boolean;
+  /** 与已有资产或同批结果重复。 */
+  duplicate?: boolean;
+  /** 后端给出的可导入判定（等价于 in_scope && !duplicate && !dropped）。 */
+  importable?: boolean;
+  /** 后端预览条目的稳定 key（导入时随条目回传）。 */
+  key?: string;
+  /** 后端预览行的唯一 id（形如 asr_...#<index>）；key 在重复行上可能相同，列表 key 优先用它。 */
+  uid?: string;
+  /** 规范化资产类型 / 值（非 Web 服务如 ssh 可能没有 url，asset_value=host:port）。 */
+  asset_type?: string;
+  asset_value?: string;
+  /** 后端判定原因代码：in_scope / out_of_scope / url_out_of_scope / host_url_mismatch / invalid_host / unsupported_scheme / duplicate。 */
+  reason_code?: string;
+  /** 丢弃/重复原因（后端可选）。 */
+  reason?: string;
+  drop_reason?: string;
+  duplicate_of?: string | number | null;
+  [key: string]: unknown;
+}
+
+/** 预览计数（后端 counts 可能只给一部分，缺省由前端按 items 兜底）。 */
+export interface AssetSearchCounts {
+  total: number;
+  in_scope: number;
+  dropped: number;
+  duplicate: number;
+  importable: number;
+  [key: string]: number | undefined;
+}
+
+/** provider 级错误/警告（字符串或 {provider, error} 归一化后）。 */
+export interface AssetSearchIssue {
+  provider?: string;
+  kind?: string;
+  target?: string;
+  query?: string;
+  code?: string;
+  error: string;
+  message?: string;
+  detail?: string;
+  [key: string]: unknown;
+}
+
+/** 预览实际执行的单条查询（多根域 / 多目标时可能一个引擎多条）。 */
+export interface AssetSearchQuery {
+  provider: string;
+  query: string;
+  target?: string;
+}
+
+/** 预览响应（api 层归一化后；items/counts/errors 一定存在）。 */
+export interface AssetSearchPreview {
+  ok: boolean;
+  task_id?: string;
+  preview_id?: string;
+  fetched_at?: string;
+  scope: string[];
+  root_domains: string[];
+  providers: string[];
+  items: AssetSearchItem[];
+  counts: AssetSearchCounts;
+  errors: AssetSearchIssue[];
+  warnings: string[];
+  /** 本次预览实际使用的查询（provider → query），后端给出时回显。 */
+  queries: Record<string, string>;
+  /** 完整查询列表（provider + query + target），用于多根域时完整回显。 */
+  queryList: AssetSearchQuery[];
+  raw?: Record<string, unknown>;
+}
+
+/** 导入响应（POST /api/tasks/{task_id}/asset-search/import，归一化后）。 */
+export interface AssetSearchImportResult {
+  ok: boolean;
+  imported: number;
+  skipped: number;
+  dropped: number;
+  duplicates: number;
+  asset_ids: (number | string)[];
+  message: string;
+  errors: AssetSearchIssue[];
+  /** 被后端判定为无效（非范围外/非重复）的条数，属于 skipped 的一部分。 */
+  invalid: number;
+  runs_refreshed?: boolean;
+  raw?: Record<string, unknown>;
+}
+
+/** 运行历史条目（GET /api/tasks/{task_id}/asset-search/runs，归一化后）。 */
+export interface AssetSearchRun {
+  id: string;
+  created_at: string;
+  providers: string[];
+  query: string;
+  max_results?: number;
+  total: number;
+  in_scope: number;
+  dropped: number;
+  duplicate: number;
+  imported: number;
+  skipped: number;
+  status: string;
+  error: string;
+  errors: AssetSearchIssue[];
+  [key: string]: unknown;
+}
+
+/** 单引擎连通性/查询测试响应（POST /api/asset-search/test，归一化后）。 */
+export interface AssetSearchTestResult {
+  ok: boolean;
+  kind: string;
+  message: string;
+  error: string;
+  latency_ms?: number;
+  query?: string;
+  result_count?: number;
+  raw?: Record<string, unknown>;
+}
+
+/** 保存单家引擎配置的结果（PUT /api/asset-search/providers/{kind}）。 */
+export interface AssetSearchSaveResult {
+  ok: boolean;
+  provider?: AssetSearchProvider;
+  message?: string;
+  raw?: Record<string, unknown>;
+}
+
+/* ------------------------------------------------------------------ */
+/* 安全围栏与显式授权（GET/POST /api/tasks/{id}/safety*）               */
+/* 响应结构对应 qsight/core/safety_fence.py 的 status / grant_approval  */
+/* ------------------------------------------------------------------ */
+
+/** 一条由操作员显式授予的 scoped 授权（status.active_grants / approve 返回的 grant）。 */
+export interface SafetyGrant {
+  id: string;
+  task_id?: string;
+  tool?: string;
+  action?: string;
+  target?: string;
+  method?: string;
+  object_ids?: string[];
+  allow_mass?: boolean;
+  max_actions?: number;
+  used?: number;
+  created_at?: string;
+  expires_at?: string;
+  granted_by?: string;
+  note?: string;
+  last_used_at?: string;
+  [key: string]: unknown;
+}
+
+/** 拦截事件里自带的审批建议（safety_fence._approval_payload；可一键填入授权表单）。 */
+export interface SafetyApprovalSuggestion {
+  tool?: string;
+  action?: string;
+  target?: string;
+  method?: string;
+  object_ids?: string[];
+  max_actions?: number;
+  ttl_s?: number;
+  allow_mass?: boolean;
+  note?: string;
+  [key: string]: unknown;
+}
+
+/** 一条安全围栏事件（status.events；服务端只返回最近 10 条）。 */
+export interface SafetyEvent {
+  id?: string;
+  ts?: string;
+  effect?: string;
+  impact?: string;
+  kind?: string;
+  tool?: string;
+  method?: string;
+  target?: string;
+  object_ids?: string[];
+  objects?: number;
+  mass?: boolean;
+  summary?: string;
+  message?: string;
+  fingerprint?: string;
+  grant_id?: string;
+  approval?: SafetyApprovalSuggestion;
+  [key: string]: unknown;
+}
+
+/** 写入预算/窗口计数（status.writes）。 */
+export interface SafetyWrites {
+  window_s?: number;
+  recent?: number;
+  burst_limit?: number;
+  same_target_limit?: number;
+  total?: number;
+  [key: string]: unknown;
+}
+
+/** 重复动作指纹计数（status.top_fingerprints）。 */
+export interface SafetyFingerprint {
+  fingerprint?: string;
+  tool?: string;
+  kind?: string;
+  target?: string;
+  executed?: number;
+  denied?: number;
+  canary?: number;
+  [key: string]: unknown;
+}
+
+/** GET /api/tasks/{id}/safety 的只读状态（stats / active grants / recent events / write budget）。 */
+export interface SafetyStatus {
+  schema?: string | number;
+  task_id?: string;
+  generated_at?: string;
+  enabled?: boolean;
+  policy?: {
+    mode?: string;
+    destructive?: string;
+    mass_mutation?: string;
+    credential_changing?: string;
+    minimal_proof_first?: boolean;
+    repeat?: Record<string, number | undefined>;
+    write_budget?: { window_s?: number; write_burst?: number; same_target_writes?: number };
+    [key: string]: unknown;
+  };
+  counts?: Record<string, number>;
+  decisions?: Record<string, number>;
+  blocked_total?: number;
+  approved_total?: number;
+  canary_total?: number;
+  destructive_total?: number;
+  destructive_executed?: number;
+  credential_changing_total?: number;
+  event_count?: number;
+  events?: SafetyEvent[];
+  last_event?: SafetyEvent | null;
+  active_grants?: SafetyGrant[];
+  grants_total?: number;
+  writes?: SafetyWrites;
+  top_fingerprints?: SafetyFingerprint[];
+  has_blocks?: boolean;
+  needs_attention?: boolean;
+  [key: string]: unknown;
+}
+
+/** POST /api/tasks/{id}/safety/approve 请求体（字段名与后端 SafetyGrantRequest 完全一致）。 */
+export interface SafetyGrantRequest {
+  tool: string;
+  action: string;
+  target: string;
+  method: string;
+  object_ids: string[];
+  max_actions: number;
+  ttl_s: number;
+  allow_mass: boolean;
+  granted_by: string;
+  note: string;
+}
+
+/** POST /api/tasks/{id}/safety/approve 响应：新授权 + 刷新后的状态。 */
+export interface SafetyApproveResponse {
+  ok: boolean;
+  grant: SafetyGrant;
+  status: SafetyStatus;
+}
+
+/** POST /api/tasks/{id}/safety/revoke 响应：被撤销的授权 id + 刷新后的状态。 */
+export interface SafetyRevokeResponse {
+  ok: boolean;
+  revoked: string;
+  status: SafetyStatus;
+}
