@@ -269,7 +269,7 @@ def note_call(ctx: Any, tool: str, args: dict[str, Any], text: str, ms: int) -> 
             from qsight.core import recall as _recall
 
             _same += _guards.spill_hint(text)
-            _same += _recall.spill_excerpt(text, ctx.store)
+            _same += _recall.spill_excerpt(text, ctx.store, task_id=ctx.task_id)
         # 身份捕获（docs/137 P0-4）：拿到 cookie/token 立刻登记并告诉模型怎么复用。
         # note_call 是同步的，登记在事件循环里做，这里只排任务 + 给一句同步提示。
         with contextlib.suppress(Exception):

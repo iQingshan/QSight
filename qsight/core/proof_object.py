@@ -1563,10 +1563,19 @@ async def verify_against_store(store: Any, task_id: str, proof: Any, *,
                 return False, "finding not found", []
             if _as_str(row.get("task_id")) != tid:
                 return False, "finding belongs to another task", []
-            if _as_str(row.get("verify_state")) != "verified":
-                warnings.append(
-                    f"finding #{fid} is not independently verified (verify_state="
-                    f"{_as_str(row.get('verify_state')) or 'unverified'!r})")
+            _vs = _as_str(row.get("verify_state"))
+            if _vs != "verified":
+                _msg = (
+                    f"finding #{fid} is not independently verified "
+                    f"(verify_state={_vs or 'unverified'!r})")
+                # A certificate that cites a refuted/not-reproduced finding must
+                # not keep proving goals.  Previously this was only a warning,
+                # so finding #2 could be flipped to not_reproduced while its
+                # ProofObject still validated fingerprint/surface/vuln_chain.
+                if require_verified:
+                    errors.append(_msg)
+                else:
+                    warnings.append(_msg)
             parts = [_as_str(row.get("evidence")), _as_str(row.get("report"))]
             return True, "ok", [p for p in parts if p]
 

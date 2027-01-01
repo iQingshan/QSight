@@ -319,3 +319,12 @@
 - **替代方案**：继续把任何 fact 当进展（t1/t2 每轮都有“假路由不存在”事实，永不刹车）；默认只 converge 不终止；只靠模型自我约束停止；门禁只提示不阻断（造成“必须调用”但同秒 completed/done）；用 `tool_runs` 的任意记录满足 preferred_tool（被 guard 拒绝也算已调用）；继续把 `.php` URL 当源码信号强推 source_audit；报告不随否定失效；merged verified 完全不计。
 - **理由**：实际运行证明 fact 噪声会让停滞刹车失效、默认 converge 不终止、自动派单绕过 planner 的收口意图、门禁文案与实际记账不一致；这些都属于“系统状态/账本与行为不一致”，必须在代码层修正，而不是加 prompt 提示。
 - **风险/边界**：默认 `stop` 会让无预算任务在连续 8 轮无 finding/verified/impact 后以 `budget_exhausted` 收口，长时间只侦察的任务需显式调高阈值或设 `converge`；404 过滤只覆盖已观测路径，软 404 仍可能漏过；preferred_tool 门禁仍是每意图一次（第二次可走 blocked_by 出口），避免角色工具不可用导致死锁；角色边界运行时仍为 enforce，docs/366 的 D4/D26 口径需在下一轮对齐；runtime report 与 final report 两份 knowledge 的展示需区分。
+
+### D44. 两轮观察后的隔离修复：未读输出按任务隔离，失效 finding 的 ProofObject 不得继续证明目标
+
+- **决定**：
+  - `recall.context_block` 的“已经落盘但还没读的输出”只扫描 `data/outputs/<task_id>/`，不再对 `outputs/` 全库 `rglob`；`spill_excerpt` 增加 `task_id` 回退作用域，`hints` 传入当前任务 ID。
+  - `proof_object.verify_against_store(..., require_verified=True)` 把“被引用的 finding 当前不是 `verify_state='verified'`”从 warning 提升为 error。`observed_gate.validated_proof_objects` 因而不再返回该证书；`prove_by_evidence` / `revalidate` 会回退依赖它的目标。证书离线格式、哈希链和既有安全/收口门槛不变。
+- **替代方案**：继续全局扫描 outputs（跨任务泄漏）；只删当前目录文件（不会阻止新任务写回）；把 finding 否定后的证书继续当“有效”只给 warning（本次真实出现）；删除证书链或把 finding 改回 verified（破坏审计/证据）；降低 proof/gate 门槛让指标好看（逆向优化）。
+- **理由**：两轮实测中 t1 的 6 条 worker 请求（`llm_records` #78/#81/#93/#148/#150/#154）在未读输出段出现了 t2 的 `exchange#23/#25/#46` 摘要；虽然未发现 t1 向 t2 目标实际发请求，但提示词已跨任务污染。另 finding #2 被反证审计标记 `not_reproduced` 后，其 ProofObject 仍通过校验，使 t1 目标 #3/#4/#5 继续为 `proven`。这两处都是“状态/上下文与事实不一致”，必须 fail-closed。
+- **风险/边界**：历史证书若引用当前非 verified finding 会变为无效，需要重新复验，这是有意的严格化；`require_verified=False` 仍保留 warning，供审计/恢复工具查看；输出目录作用域依赖当前 `task_id`，老任务的顶层散落输出不再被自动列出（应使用任务目录）；本次两轮任务只修正了暂停任务的目标状态，没有恢复执行，因此修复后的完整运行效果仍需下一轮验证。

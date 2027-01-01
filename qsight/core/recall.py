@@ -60,7 +60,7 @@ def _out_dir(store: Any) -> Path | None:
     return None
 
 
-def spill_excerpt(text: str, store: Any = None) -> str:
+def spill_excerpt(text: str, store: Any = None, *, task_id: str = "") -> str:
     """输出落盘时把文件开头直接附上（回读从"提示"变成"已经给你了"）。"""
     m = _SPILL_PATH.search(str(text or ""))
     if not m:
@@ -69,7 +69,9 @@ def spill_excerpt(text: str, store: Any = None) -> str:
     cands = [Path(raw)]
     base = _out_dir(store)
     if base is not None:
-        cands.append(base / Path(raw).name)
+        # 输出按任务分目录存放在 outputs/<task_id>/。只有明确给了 task_id
+        # 才走任务目录回退；否则可能读到别的任务同名文件（跨任务泄漏）。
+        cands.append((base / str(task_id) if task_id else base) / Path(raw).name)
     for p in cands:
         with contextlib.suppress(Exception):
             if p.is_file() and p.stat().st_size > 0:
@@ -236,8 +238,12 @@ async def context_block(store: Any, task_id: str, *, memo: dict | None = None,
     spills: list[str] = []
     with contextlib.suppress(Exception):
         base = _out_dir(store)
-        if base is not None and base.is_dir():
-            files = sorted(base.rglob("*.txt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        # 输出目录是 outputs/<task_id>/；必须限定到当前任务，否则 worker 的
+        # “已经落盘但还没读的输出”会把另一个并发任务的响应摘要带进提示词。
+        task_base = base / str(task_id) if base is not None else None
+        if task_base is not None and task_base.is_dir():
+            files = sorted(task_base.rglob("*.txt"),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
             for p in files[:TOP_SPILL]:
                 head = ""
                 with contextlib.suppress(Exception):

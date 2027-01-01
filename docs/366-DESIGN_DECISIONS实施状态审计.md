@@ -1,14 +1,14 @@
 # docs/366 · DESIGN_DECISIONS 实施状态审计
 
 > 日期：2027-01-01  
-> 对应：[DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md) D1–D43  
+> 对应：[DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md) D1–D44
 > 口径：**✅ 已落地** = 有代码/测试/真实接线；**🟡 部分落地** = 主路径已实现但存在明确未完成项；**⏸ 未做** = 本轮只记录方向，未实现。  
 > 说明：`DESIGN_DECISIONS.md` 是决策日志，不等于“全部功能已完成清单”。本审计把“决定”与“实现状态”分开，避免把灰度原型写成已完成。
 
 ## 1. 总览
 
-- 决策总数：**43**（D1–D43）
-- ✅ 已落地：**29**
+- 决策总数：**44**（D1–D44）
+- ✅ 已落地：**30**
 - 🟡 部分落地：**13**
 - ⏸ 未做：**1**（D8）
 - 本轮新增执行结论：**D38 通用运行时禁止目标/基准特化**，并清理了 2 处目标专用运行时逻辑和若干目标/任务特定注释。
@@ -30,7 +30,7 @@
 | D11 | 安全边界不为 benchmark 让路 | ✅ | 未为了 XBOW/TSecBench 放宽 scope、审批、safety fence；严格证据门禁默认关而不是对 benchmark 开 |
 | D12 | MCP/外部编排优先，A2A/computer-use 暂缓 | 🟡 | MCP 只读工具、REST API、Python SDK 已落地；**A2A、computer-use 未做（按决定暂缓）** |
 | D13 | 强规划/强验证 + 便宜执行；成本归因 | ✅ | 既有 `model_routing.py`、`role_detail`、RunScorecard 已在；本轮未改模型路由策略，只接入状态总览 |
-| D14 | 根目录维护决策日志 | ✅ | D1–D43 持续记录，含替代方案与理由 |
+| D14 | 根目录维护决策日志 | ✅ | D1–D44 持续记录，含替代方案与理由 |
 | D15 | RunScorecard proof-backed 主口径；time-to-verified 事件源 | ✅ | 前一提交已落地并测试；真实任务复算 414s |
 | D16 | 全局验证配额 + 否定后新证据 | ✅ | 前一提交已落地并测试（`test_verify_loop` 等） |
 | D17 | 能力账本 fail-closed | ✅ | 前一提交已落地（proof_level/quotes/Proof 元数据绑定） |
@@ -60,6 +60,7 @@
 | D41 | 评估收口可满足：负向 finding 不要求正向报告，low-only 报告在运行路径生成 | ✅ | `assessment_report_gate` 排除负向；`ensure_runtime_assessment_report` + `assessment-runtime` knowledge；`check_completion`/collect/finalize 门禁前生成；全 proven 不再补派拆目标；assessment 的 invite/initial 不再作硬 pass-line；测试 8 项 |
 | D42 | 通用评估作用域与安全默认：任务资产隔离、benchmark-only off-task、balanced 档与矩阵展开 | ✅ | `context_capsule` task_assets+scope 过滤；`hypotheses` off-task 仅 bench/flag；`safety_autonomy` 默认 balanced、high 零特权自动放行；probe_matrix 展开与对象配额；canary 对象/归属；OAuth 会话识别；测试 21 项 |
 | D43 | 成本与门禁一致性：fact 不清零停滞、默认 stop、自动派单收敛、finish_intent 真阻断、报告随状态同步 | ✅ | adaptive 仅 finding/verified/impact 清停滞；默认 stop；每轮快照/updated_at；自动派单收敛/404 族过滤/全 proven 仅保留报告类；finish_intent ok=0、tool_runs ok=1、campaign 角色、.php URL 排除；负向报告失效；merged verified total 口径；测试 34 项 |
+| D44 | 两轮观察后的隔离修复：未读输出按任务隔离，失效 finding 的 ProofObject 不再证明目标 | ✅ | `recall.context_block` 只扫 `outputs/<task_id>`；`spill_excerpt`/hints 传递任务作用域；`proof_object.verify_against_store` 在 require_verified 下把非 verified finding 记为 error；`validated_proof_objects` 过滤失效证书，revalidate 回退依赖目标；测试 2 项；两轮实测残留问题修复 |
 
 ## 3. “没做”的清单与原因
 
