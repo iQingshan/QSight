@@ -121,7 +121,7 @@ def note(ctx: Any, text: str, *, source: str = "") -> str:
             _spawn(_bb.publish(
                 ctx.store, ctx.task_id,
                 f"用已确认的原语 `{name}` 取数据：{use[:120]}",
-                priority=88, detail=f"primitive={name}"))
+                priority=88, detail=f"primitive={name}", managed=True))
     name, use = fresh[0]
     return (f"\n\n[原语已确认：{name}] 这不是成果，**用它取到数据才是**。\n"
             f"下一步就做这一件事：{use}\n"

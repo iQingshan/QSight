@@ -44,6 +44,12 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 DEFAULT_TTL_S = 180.0
 DEFAULT_HEARTBEAT_S = 30.0
 
+#: Task states in which a failed renewal is not a live-run lease loss: the
+#: runner is already finishing, paused or awaiting a resume/retry.
+_NO_LOSS_TASK_STATUSES = frozenset({
+    "done", "stopped", "failed", "paused", "timed_out", "interrupted", "cancelled",
+})
+
 
 def default_owner(prefix: str = "worker") -> str:
     """Build a process-unique lease owner: ``prefix:host:pid:random``.
@@ -280,7 +286,38 @@ class TaskLeaseGuard:
             self.renew_count += 1
 
     async def _on_lost(self) -> None:
-        """Renewal failed: fence ourselves and stop the attached runner task."""
+        """Renewal failed: fence ourselves and stop the attached runner task.
+
+        A heartbeat can race with our own release (normal finish/pause) or the
+        task may already be terminal.  Those are not live-lease losses: keep
+        the normal release path (no requeue) and emit no lease-lost log/audit.
+        """
+        # Releasing (or already released) is our own doing, never a loss.
+        if self._releasing or self.released is True or not self.acquired:
+            self.held = False
+            self._run_task = None
+            return
+        # Finished / paused tasks are tearing down on purpose; don't cancel,
+        # log or requeue them just because a late heartbeat saw no lease.
+        status = ""
+        with contextlib.suppress(Exception):
+            if self.store is not None:
+                task = await self.store.get_task(self.task_id)
+                status = str((task or {}).get("status") or "").strip().lower()
+        if status in _NO_LOSS_TASK_STATUSES:
+            self.held = False
+            self._run_task = None
+            return
+        # The lease row may already be released (e.g. another cleanup path).
+        lease: dict | None = None
+        with contextlib.suppress(Exception):
+            lease = await task_leases.get_lease(self.store, self.task_id)
+        if (lease is None
+                or str(lease.get("state") or "") == task_leases.LEASE_RELEASED):
+            self.held = False
+            self._run_task = None
+            return
+        # Only now is this a genuinely lost live lease.
         self.lost = True
         self.held = False
         log.warning("task %s: lease lost (expired or taken over); cancelling run",

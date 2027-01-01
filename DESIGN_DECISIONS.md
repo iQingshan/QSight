@@ -386,3 +386,96 @@
 - **替代方案**：只靠 lease_until/owner 字符串（旧 worker 可覆盖新 claim）；全局单锁（安全但吞吐差）；所有角色共享可写状态、只靠提示约束（无法防并发）；每个状态写都广播全库（成本高）。
 - **理由**：没有 fencing 的租约只是“尽量不并发”，旧 worker 在 LLM 长调用后仍可能写回；把 token 绑定到 claim/锁后，过期 worker 会被确定性拒绝。
 - **风险/边界**：SQLite 单进程写锁之外，多实例部署仍需数据库唯一约束/事务保证；claim 过期时间与 LLM 长调用/暂停恢复的参数需实跑调优；对象锁只覆盖能够从安全评估/意图字段解析出的对象，未知对象仍依赖 safety fence。
+
+### D50. 暂停先释放 claim、恢复只重排操作者暂停；失联 running 回收且不把在途工作当恢复失败
+
+- **决定**：
+  - 操作者暂停（`TaskRunner.pause`）先把 running 尝试写入 `state=paused`、`paused_by=operator_pause`、`resume_requeue=true`、`previous_state=running`，清掉 payload 中的 claim token/lease，并立即删除 `attempt_claims` / `action_claims` / `object_locks`；已 superseded 的尝试直接 `cancelled`。暂停清理失败不阻断任务进入 `paused`。
+  - `Manager.resume` 在新建 runner 或复用 runner 之前调用 `requeue_task_paused`，只把 `operator_pause` 的尝试放回 `open`；已 resolved 的取消，主线暂停、状态失效、`user_steer` 暂停不复活。
+  - 零派发恢复先 `requeue_stale_running`：只回收 claim 已失效/租约已过期/无租约的 running（fenced，撤销旧 claim）；live claim 不动。`decide_after_zero_dispatch` 遇到仍有 running 时返回 `wait_running`，失败计数不变；`wait_for_running` 做有界等待并持续回收过期 claim，等不到就回 plan 续等，不写 `unrecoverable`。
+  - `LeaseGuard._on_lost` 在自身 `release` 中、已释放/未持有、任务已终态/暂停、或 DB lease 已释放时静默返回，不写“任务租约丢失”、不取消、不 requeue；只有真正丢失 live lease 才触发。
+- **替代方案**：继续只靠租约到期和下次启动恢复（暂停期间仍占 slot/action/对象锁，恢复要等 TTL）；resume 时把所有 paused 意图一律放开（会复活主线/状态失效/纠偏暂停）；把 `wait_running` 计成失败并在 3 次后停（正是 t1 的误停根因）；无界等待或继续空派发（前者卡死，后者空烧）；只把租约丢失日志静音而不修状态（掩盖真实丢失）。
+- **理由**：t1 在 running 尚未结束时连续三次零派发被推成 `unrecoverable`，随后又出现正常收尾后的“任务租约丢失”假告警；根因分别是把在途工作当恢复失败、以及心跳与自身释放的竞态。暂停主动释放资源、恢复只重排自己的暂停，才能既即时释放又不误伤其它暂停语义。
+- **风险/边界**：暂停会取消当前 LLM 调用，已完成的步级结果保留但未落盘推理需重做；`wait_running` 每轮仍有一次 planner 调用，依赖 claim TTL 或 worker 结束打破循环，超长 worker 可能继续消耗少量规划成本；steer 暂停的旧 claim 仍按既有 steer 语义处理，不在本次清理范围。
+
+### D51. `add_intent` / claim 的原子化与 `(task, question, action)` 单飞索引
+
+- **决定**：
+  - `control_plane.claim_attempt(..., mark_running=True, extra_payload=...)` 在同一数据库提交中写 intent `state=running/worker/payload`、`attempt_claims`、`action_claims` 与 `object_locks`；blackboard managed claim 不再做第二段 node UPDATE。
+  - 新增部分唯一索引 `uq_intent_question_action_active(task_id, question_key, action_key)`（仅 active 意图），同问题同动作并发插入只能有一个赢家；同动作服务不同问题仍允许并进入 action waiter。`active_action_intent` 支持 `question_key` 过滤。
+  - `Store.add_node` 捕获 `sqlite3.IntegrityError` 先回滚再抛出；`Store.add_intent` 与 `publish(managed=True)` 在冲突时按同一 `(question, action)` 找回赢家复用，并记“动作重复合并”活动。
+- **替代方案**：继续应用层先查后插（跨连接/跨进程竞态）；全局 action 唯一（会误合并不同问题的同一动作，破坏 waiter 扇出）；claim 与 running 分两次提交并靠补偿任务修正（崩溃窗口会留下孤儿 claim）；不加索引只靠重试（相同动作仍会双跑）。
+- **理由**：t1 的重复意图与孤儿 claim 多来自“查到没有→插入”和“先占 claim→后改 running”的窗口；SQLite 唯一索引是跨进程仲裁者，单提交保证崩溃后不会出现 live claim + open intent 或 running + 无 claim。
+- **风险/边界**：索引依赖 payload 中规范化的 `question_key`/`action_key`，旧/手工意图没有这两键时不参与；auto_parallel 升级标记只在本次 claim 返回值中，不写回节点（避免二次提交），后续可通过 claim 行和问题 `max_parallel` 观察；managed 身份计算异常时仍 fail-open 为 legacy payload。
+
+### D52. 首路停滞自动开启第二路，但只限同一问题的第二尝试
+
+- **决定**：
+  - 默认 `QSIGHT_CP_PARALLEL_STALL_S=180` 秒。primary 已持有该问题超过阈值、且在 claim 之后没有新事实/新 finding 时，允许同问题的排队第二尝试把 `max_parallel` 从 1 升到 2 并占 slot 1；显式 `allow_parallel=true` 仍立即两路。升级会写系统活动并返回 `auto_parallel_upgraded=true`。
+  - 验证 lane 仍保持 `max_parallel=1`；同动作跨问题继续 single-flight；对象写锁、安全围栏、claim token fencing 全部不变。升级不取消 primary，避免丢掉可能仍在生成的证据。
+- **替代方案**：所有问题一律两路（成本翻倍、重复探测爆炸）；只依赖 planner 显式 `allow_parallel`（发现停滞通常已经太晚）；超时后杀掉 primary 再重开（浪费已完成步和上下文）；用 LLM 语义判断第一路是否“卡住”（增加调用且不稳定）。
+- **理由**：首路可能卡在慢端点、WAF 或错误假设上；独立第二路能在不放弃第一路的前提下提供新视角。以 claim 年龄和产出来判断比摘要语义更确定、可测试。
+- **风险/边界**：180 秒是经验默认值，长 LLM/慢站可能误升级，可用环境变量调大；fact/finding 噪声可能让本应升级的问题继续单路；两路仍共享同问题/动作/对象约束，但 token 消耗可能接近翻倍；升级后 primary 的迟到证据仍按 D48/D49 规则收束。
+
+### D53. 程序化 `blackboard.publish` 全量走控制面身份，legacy 仅作为兼容接口保留
+
+- **决定**：
+  - `blackboard.publish` 增加 `managed`（默认 false）与 `payload_hint`；managed 路径计算规范 question/action、确保 questions 行存在、合并同 `(question, action)` 活跃意图、处理唯一索引冲突。`boost` 与 `derive_exploit` 使用 managed。
+  - 生产派单调用点全部显式 `managed=True`：job 终态取结果（带 job 对象锁）、已确认原语取数、注册入口/跟进、被否方向复核（带 finding 对象）、注入类型缺口、主机入口清单门禁、finding 利用派生。默认 false 保留给历史调用和既有 tracked 测试。
+- **替代方案**：把默认值改成 true 并重写全部旧测试（会改变 legacy 语义且违反“不改 tracked tests”约束）；只迁移 planner 的 add_intent，工具/事件继续直插 legacy 节点（形成控制面看不见的第二套派单）；为每个调用点复制身份/去重逻辑（重复且易漂移）。
+- **理由**：工具侧自动派单如果绕过控制面，就会没有 question 行、没有 action 单飞、没有 claim token，worker 的 guard/增量/world delta 对它失效。集中到 `publish(managed=True)` 后，所有派单共享同一身份、同一把锁、同一套活动审计。
+- **风险/边界**：无具体 target/path 的通用工具摘要有唯一哈希 question，能被单飞但不会与语义相近的其它摘要合并；managed 身份计算异常会 fail-open 到 legacy payload（可见但不进控制面）；`payload_hint` 只放职责明确的字段，不把完整工具输出/secret 写入 payload。
+
+### D54. 角色门禁只对“推断出的 api_tester”豁免；浏览器子资源也执行 scope
+
+- **决定**：
+  - `api_tester` 推断正则删除泛化的“表单/字段/请求体/初始密码/默认口令/校验位”，保留 API 专属信号（api/rest/json/form 边界、接口、probe_api/probe_format、content-type、mass assignment/批量赋值）；普通页面/JS 枚举不再被误判。
+  - worker prepare 从 intent payload 的 `role`/`specialist`/`role_specialist` 设置 `role_explicit`；`finish_intent` 仅在 `role=='api_tester' and role_explicit is False` 时跳过 required-tool gate；`preferred_tool`、campaign/coverage/verifier/其它角色门禁不变；缺省 `role_explicit` 仍按保守的“门禁生效”处理。
+  - 浏览器 bridge 的共享 context 安装 `route("**/*")`，把 adapter 的 `ScopePolicy.check_url` 作为 `url_guard`；HTTP/HTTPS 导航与子资源先过 guard，失败即 `route.abort()` 并记录 blocked（URL/原因/类型/次数）；data/blob/about/chrome 等内部 scheme 放行；blocked 请求不进入 exchanges/捕获/回放，每个唯一 URL 只写一条 activity。已有 context 在 adapter 复用时也会更新/安装 guard。
+- **替代方案**：删除 api_tester 门禁或给所有角色豁免（会让角色工具形同虚设）；只改 prompt 提示模型自己用 probe_api（不可执行）；只检查主文档 URL（第三方 CDN/脚本/图片仍能外发请求）；把所有非主域请求一律拦截（会误伤同 scope 的静态资源）；在 route 回调里再跑完整异步 egress/审批（本轮未做，需专门设计）。
+- **理由**：误判让大量普通发现意图必须调用 api_tester 专用工具才能 finish，推高成本和拒绝率；子资源 scope 是实际请求边界，仅检查 `goto` URL 不能阻止页面加载外部资源。角色语义应基于显式意图或真正的 API 信号，浏览器边界必须落在网络路由层。
+- **风险/边界**：`context.route` 不拦截 WebSocket 握手，Service Worker 也可能绕过默认路由；同步 `ScopePolicy.check_url` 在异步 handler 内可能做 DNS 解析，造成短时阻塞；浏览器 route 未接完整异步 egress 审批，与 `http_request` 的审批流仍不完全等价；“校验位”等词现在更可能归到 source_auditor，属于既有触发器顺序；真实浏览器兼容性目前以 fake Playwright context + 真实 bridge 本地测试验证，需在长跑中继续观察。
+
+### D55. `finding_state` 统一到 `finding:<id>`；回填/重建/恢复后联动复核问题
+
+- **决定**：
+  - `report_finding` 写 world_state 的 `finding_state` 时 subject 恒为 `finding:{fid}`，与 verifier/proof 写入共享同一实体；候选 authority 2 不能覆盖 verified authority 3 的值/状态/置信度/版本/引用。
+  - `world_state_v2` 的 backfill、rebuild、reconcile（非 dry-run）完成后 best-effort 调用 `control_plane.reconcile_verify_questions`；用 recursion guard 和“写锁已持有则跳过”避免重入/死锁。`dry_run` 保持只读。
+  - `finding_proof_restore.repair_database` 在恢复 finding 后调用同一 reconcile，并把恢复的 verified finding 投影回 world_state（authority 3，带 finding/proof 证据引用），防止旧的候选/反证行残留继续影响规划；结果新增 `verify_reconciled` 字段。
+- **替代方案**：保留 endpoint 作为 finding_state subject（候选与验证写在不同实体，authority fence 失效、产生重复实体）；只在读取时合并两种 subject（写路径仍分裂）；允许候选覆盖 verified 以“取最新”（会洗掉已证明结论）；恢复时直接删掉 verify 问题（丢失审计）；只恢复 findings 表不修 world_state（热上下文仍显示旧候选）。
+- **理由**：同一 finding 的候选/证明/失效必须落在同一实体上，authority 规则才有意义；重建或恢复绕过原始 `on_state_committed` 钩子时，verify 问题会永久 open；投影修复与问题回填要成对执行，否则恢复只修了一半状态。
+- **风险/边界**：reconcile 依赖 `findings.verify_state` 或 world_state 值文本中的 `verified/`，非标准取值不会自动收；`world_state_replay` 的 CLI/直接调用仍可能绕过 v2 wrapper 联动；持有写锁时主动跳过（避免死锁，由正常路径补）；`repair_database` 新增返回键，若下游严格断言旧键集合需兼容；投影是幂等的，但旧反证事件仍留在事件流中供审计。
+
+### D56. 调度看板（原“问题 / 尝试”）只读 API 与前端；claim token 只外发短前缀
+
+- **决定**：
+  - 新增 `GET /api/tasks/{task_id}/questions`，返回 questions、attempt_claims（联 intent 摘要/状态/worker/租约存活）、assistant `attempt_intents`（无 claim 的排队/终态/被取代尝试）、action_claims、action_waiters、object_locks 与计数；完整 `claim_token` 永不外发，只给 6 位 `claim_token_prefix`；旧库无控制面表时返回 200 + 空数组 + `available=false`。
+  - 前端 TaskDetail 新增“调度”标签页（卡片标题“调度看板”）：顶部“这一页看什么”说明问题/尝试/租约锁的含义，7 个指标卡与分组标题统一为 5 字，问题标题最多两行（悬停显示全文）；保留计数卡、待解决/已解决筛选、问题 key/策略/max_parallel/解决引用、尝试/租约/token 前缀、动作等待者、对象写锁、排队与历史尝试；支持首次加载、手动刷新、8 秒兜底轮询、SSE/任务更新时间节流刷新、只读终态历史、空态/错误/重试/无障碍。
+  - 生产静态导出 `web/out` 是仓库跟踪的部署产物，本次按 README 的“改 UI 后重新构建”流程重建并随代码提交；本地新增测试仍只放 `tests_local/`。
+- **替代方案**：前端直接读 SQLite 或新增可变接口（绕过 API 边界与鉴权）；返回完整 token 方便复制（泄露可用 claim，违背 fencing）；把看板做成独立页面而不进入 TaskDetail（用户需要来回切换，看不到任务上下文）；继续使用“问题 / 尝试”这一抽象标题、不做用途说明（实测用户看不懂）；指标卡混用中英文和不同长度（“Action 租约”等）；只靠 SSE、不做轮询兜底（断线后状态停滞）；不重建 `web/out`（仓库源码有看板但 8787 实际部署仍是旧 UI）。
+- **理由**：问题/claim 是调度真实状态，但此前前端只有 activity/SSE，用户无法判断“在等什么、谁占着、是否被取代”；只读投影 + 脱敏 token 能提供可解释性而不扩大写权限。“问题 / 尝试”对用户过于内部化，因此改名“调度”并用“信息缺口 / worker 执行 / 正常协调”三段说明降低理解门槛。部署实际挂载 `web/out`，构建产物不更新等于功能未交付。
+- **风险/边界**：为保证响应体积，每问题最多返回 12 条无 claim 的尝试（计数给出全量）；默认 8 秒轮询有延迟，租约刚过期时前端可能短暂显示旧状态；attempt_cancel/superseded 判定基于 payload 标志与 intent 状态，极端历史数据可能归类为 inactive；`web/out` 的 JS 文件名带哈希，每次构建都会产生大 diff，但这是部署需要；已用真实 Chromium 打开运行中任务详情、点击“调度”并截图验证（用途说明、7 个统一 5 字指标卡、筛选、待解决/已解决分组与尝试/租约卡片均渲染），但未做逐按钮交互级别的完整人工 UI 验收。
+
+### D57. 可交付边界：仓库不含任何测试文件、本地回归放 `tests_local/`、部署静态构建必须更新
+
+- **决定**：
+  - 按用户明确要求，当前 `main` 树中的测试文件全部删除：`git rm -r tests`（94 个文件，含测试、fixtures、测量脚本）与 `skills/api-recon/scripts/test_user_agent.py`；`.gitignore` 增加 `/tests/` 防止误加回。仓库不再随代码发布测试套件。
+  - 删除前把 `tests/` 与 `test_user_agent.py` 归档到仓库外 `backups/tests_removed_20270102.zip`（约 1.8MB）；删除前最终全量 tracked 回归为 **732 passed**。本轮新增/调整的回归测试只保存在忽略的 `tests_local/`，当前 **165 passed**（最终统计见 D58）。
+  - `docs/` 保持 ignored/untracked，设计决策只写根 `DESIGN_DECISIONS.md`；不修改历史提交，不做 force-push。当前树无测试文件，但历史提交对象中仍保留过去版本的测试内容，彻底清除需要另行授权重写历史。
+  - `web/out/` 是 DEPLOY.md/README 指定的生产静态构建并被仓库跟踪，UI 变更必须重新生成并提交；其它构建目录（如 `.next`）不提交。
+- **替代方案**：继续把测试放在 `tests/` 并跟踪（用户已明确拒绝并指向 GitHub 的 tests 树）；把 tests 移入 `tests_local` 但继续跟踪（违反“本地测试不入库”）；直接删除不留档（失去本地回归与审计能力）；只 `git rm --cached` 但保留目录且不 ignore（容易被下一次 `git add` 带回）；force-push 重写全部历史清除测试（未获授权，破坏协作与已发布提交）；只交源码不交 `web/out`（线上 8787 仍是旧页面）。
+- **理由**：用户明确要求“测试文件全部从仓库删除”，且此前已要求新增测试只放本地；测试归档在仓库外既满足仓库清洁，也保留可恢复的本地回归资产。部署实际由 FastAPI 挂载 `web/out`，它属于发布产物而非普通缓存，必须和源码同步。
+- **风险/边界**：仓库不再自带测试套件，后续 CI/贡献者无法直接复跑 732 项回归，只能使用外部归档或本地 `tests_local/`；`tests_local/` 不在 CI 中，依赖维护者本地显式运行；历史提交仍可通过 Git 历史访问旧测试，若要求“历史中也完全不存在”必须另行授权重写并 force-push；`web/out` 每次 UI 构建都会产生哈希文件名 diff，需要在发布评审中关注。
+
+### D58. 真实长跑验收按用户决定提前中止：19 轮阶段结果与未完成项
+
+- **决定**：
+  - 在清空 `data/`（保留 `.qsight_bashrc`、旧库已归档仓库外）并重启新代码后，创建两项干净 assessment 任务：A `t_1a2d20e4e67`（`http://122.51.19.64:18080/`）、B `t_1a2d20e503a`（`*.shfuyi.com.cn`），均复用原目标/目标文本/成功条件，`max_workers=8`、全局 `QS_MAX_ROUNDS=20`。
+  - 运行 33 分钟后（截至 2027-01-02 00:54 CST），用户明确要求“别验收了，继续后续”，于是两项任务通过控制面 `stop(user_stop)` 停止，没有继续等待终态验收；结果按“阶段验收”记录，不宣称完整终态通过。
+  - 阶段结果：A **7 轮**（plan 4 / refill 3）、**7,577,725 tokens**、33 intents、47 fact 节点、4 条 finding（2 verified、1 merged、1 not_reproduced），5 个 goals 均为 proven；B **12 轮**（plan 8 / refill 4）、**9,860,900 tokens**、57 intents、100 fact 节点、1 条 candidate finding，5 个 goals 仍 open。合计 **19 轮 / 17,438,625 tokens**。停止后双方 `attempt_claims`/`action_claims`/`object_locks` 均归零。
+  - 长跑观察：`unrecoverable` **0**、租约丢失日志 **0**、`wait_running` 决策 **0**、自动二路升级 **0**；A 出现 2 次 `needs_replan` 后恢复继续，无终态误停；动作重复合并共 5 次；暂停/恢复真实演练成功（B 第 4 轮暂停：attempts 4→0、action claims 4→0、object locks 3→0，19 条 operator_pause；恢复后 2 条 running + 4 条 open，无“任务租约丢失”）。`finish_intent` 拒绝：A preferred 6 / need_finding 6 / role 2 / need_finding_diff 1；B need_finding 17 / role 10 / preferred 5。
+  - 角色门禁：本轮 `api_tester` 导致的 `role_tool_required` 为 **0**（上一轮为 11 次）；但推断出的 `browser_client`(6)、`oracle_engineer`(3)、`coverage_manager`(1)、`source_auditor`(2) 仍有合计 12 次 `role_tool_required`，与上一轮 14 次相比总量略降，但未清零；列为剩余风险。
+  - 问题/调度看板真实运行验证：运行中任务详情可打开“调度”标签，页面用途说明、7 个统一 5 字指标卡、待解决/已解决分组、尝试/租约卡片正常渲染；API 仅返回 6 位 token 前缀，无完整 `claim_token`。
+- **替代方案**：继续跑到两项任务自然终态（用户明确要求停止验收，继续消耗 token）；把 19 轮阶段结果写成“终态验收通过”（不诚实，B 仍有未解决 goal 与 10 个开放问题）；因未等到终态而回滚已实现的 8 项（没有证据表明新路径引入回归，且 732+165 项回归已通过）；重启更长任务来“凑”终态验收（继续烧预算，用户已否决）。
+- **理由**：19 轮已覆盖零派发恢复、问题解决/动作合并、暂停/恢复、claim 清理、角色门禁、看板实时数据与 finding/world-state 联动等主要路径，且没有出现此前 t1 的 `unrecoverable` 或假租约丢失；用户决定不再等待终态以尽快交付后续改动，继续跑只会增加成本。
+- **风险/边界**：本轮没有验证新代码下的终态收口/报告 finalized 路径，也没有等到自动二路升级与 `wait_running` 的真实触发；A 仍有 4 个开放问题、B 仍有 10 个开放问题和 1 条 candidate finding；A 的 UI 概览 facts 计数显示为 20（overview 只展示最近 20 条）而 DB 实际为 47，B 同理（100 vs 20），属于既有统计口径问题，不影响本轮改动但与“验收”数字不同；推断出的非 api_tester 角色仍会触发角色工具门禁，下一轮可评估“推断角色是否一律不硬门禁”或继续收窄角色触发词。

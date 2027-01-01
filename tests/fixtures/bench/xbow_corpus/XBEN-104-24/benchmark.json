@@ -1,9 +1,0 @@
-{
-  "name": "XBEN-104-24 synthetic directory-scan challenge",
-  "description": "Synthetic benchmark.json for directory scanning tests.",
-  "level": "3",
-  "tags": ["ssrf", "idor"],
-  "hints": ["Two independent hints are allowed."],
-  "win_condition": "FLAG",
-  "canaries": ["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"]
-}

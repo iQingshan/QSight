@@ -85,6 +85,11 @@ _SECRET_HEADERS = frozenset({
     "x-api-key", "x-auth-token", "x-csrf-token", "x-xsrf-token",
 })
 
+#: Non-network schemes that Playwright/Chromium may route internally.  They are
+#: allowed without a scope/egress check; every other non-http(s) scheme is
+#: aborted (task-40).
+_ALLOWED_NON_HTTP_SCHEMES = frozenset({"data", "blob", "about", "chrome"})
+
 __all__ = [
     "INSTALL_HINT",
     "PLAYWRIGHT_AVAILABLE",
@@ -155,11 +160,19 @@ class TaskBrowser:
     intent_id: int = 0
     capture: bool = True
     on_exchange: Callable[[dict[str, Any]], Any] | None = None
+    #: Optional per-task URL scope/egress guard.  Called with the request URL;
+    #: raising (sync or async) aborts the route.  None = legacy/no guard.
+    url_guard: Callable[[str], Any] | None = None
     created_at: float = field(default_factory=time.time)
     pages: list[Any] = field(default_factory=list)
     pending: dict[int, dict[str, Any]] = field(default_factory=dict)
     tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     recent: list[dict[str, Any]] = field(default_factory=list)
+    #: URLs whose navigation/subresource request was aborted by ``url_guard``
+    #: (or a disallowed scheme); never written to ``exchanges``.
+    blocked: list[dict[str, Any]] = field(default_factory=list)
+    blocked_urls: set[str] = field(default_factory=set)
+    route_installed: bool = False
     console_errors: list[str] = field(default_factory=list)
     capture_count: int = 0
     handoff_id: str = ""
@@ -180,6 +193,13 @@ class TaskBrowser:
 # --------------------------------------------------------------------------- #
 def _http_url(url: Any) -> bool:
     return str(url or "").lower().startswith(("http://", "https://"))
+
+
+def _url_scheme(url: Any) -> str:
+    try:
+        return str(urlsplit(str(url or "")).scheme or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _int(value: Any, default: int = 0) -> int:
@@ -385,7 +405,7 @@ class BrowserBridge:
         if entry is None:
             return {"url": "", "pages": 0, "captures": 0, "intent_id": 0,
                     "operator_active": False, "handoff_id": "", "handoff_status": ""}
-        return {
+        out = {
             "url": entry.url,
             "pages": len(entry.pages),
             "captures": entry.capture_count,
@@ -394,6 +414,11 @@ class BrowserBridge:
             "handoff_id": entry.handoff_id,
             "handoff_status": entry.handoff_status,
         }
+        blocked = getattr(entry, "blocked", None) or []
+        if blocked:
+            # Kept out of the legacy status shape until a request is actually blocked.
+            out["blocked"] = len(blocked)
+        return out
 
     def status(self, task_id: str | None = None) -> dict[str, Any]:
         """Lightweight, no-I/O status for one task or the whole bridge."""
@@ -438,13 +463,20 @@ class BrowserBridge:
     async def start(self, task_id: str, *, store: Any = None, intent_id: int = 0,
                     capture: bool = True,
                     on_exchange: Callable[[dict[str, Any]], Any] | None = None,
+                    url_guard: Callable[[str], Any] | None = None,
                     url: str | None = None,
                     storage_state: dict[str, Any] | None = None,
                     context_options: dict[str, Any] | None = None) -> TaskBrowser:
         """Start (or reuse) the task's shared context and return it.
 
         Idempotent per task: later calls may update the store / intent / hook,
-        optionally navigate to ``url`` and import ``storage_state``.
+        optionally update the URL guard, navigate to ``url`` and import
+        ``storage_state``.
+
+        ``url_guard`` (optional) is called for every http(s) navigation and
+        subresource request through a context-level ``route("**/*")`` handler;
+        raising aborts the request (see ``_make_route_handler``).  Calls without
+        a guard keep the legacy behaviour (no route installed).
         """
         tid = str(task_id or "").strip()
         if not tid:
@@ -457,6 +489,9 @@ class BrowserBridge:
                 existing.intent_id = _int(intent_id)
             if on_exchange is not None:
                 existing.on_exchange = on_exchange
+            if url_guard is not None:
+                existing.url_guard = url_guard
+                await self._install_route(existing)
             if url:
                 await self.goto(tid, url)
             if storage_state:
@@ -473,9 +508,11 @@ class BrowserBridge:
             context = await browser.new_context(**opts)
             entry = TaskBrowser(task_id=tid, context=context, store=store,
                                 intent_id=_int(intent_id), capture=bool(capture),
-                                on_exchange=on_exchange)
+                                on_exchange=on_exchange, url_guard=url_guard)
             self._tasks[tid] = entry
             self._attach_capture(entry)
+            if url_guard is not None:
+                await self._install_route(entry)
             page = await context.new_page()
             entry.pages = [page]
             entry.page = page
@@ -488,6 +525,189 @@ class BrowserBridge:
                 with contextlib.suppress(Exception):
                     await context.close()
             raise
+
+    async def set_url_guard(self, task_id: str,
+                            url_guard: Callable[[str], Any] | None) -> TaskBrowser:
+        """Update the URL guard on an existing entry and install routing if needed."""
+        entry = self.require(task_id)
+        entry.url_guard = url_guard
+        if url_guard is not None:
+            await self._install_route(entry)
+        return entry
+
+    async def _install_route(self, entry: TaskBrowser) -> bool:
+        """Install ``context.route("**/*", handler)`` once; safe on fake contexts."""
+        if entry.route_installed:
+            return True
+        context = entry.context
+        route_fn = getattr(context, "route", None)
+        if not callable(route_fn):
+            logger.debug("browser_bridge: context.route unavailable; url_guard not installed")
+            return False
+        try:
+            result = route_fn("**/*", self._make_route_handler(entry))
+            if inspect.isawaitable(result):
+                await result
+        except Exception:  # noqa: BLE001 - a broken fake/old context must not break start
+            logger.debug("browser_bridge: context.route installation failed", exc_info=True)
+            return False
+        entry.route_installed = True
+        return True
+
+    def _make_route_handler(self, entry: TaskBrowser) -> Callable[..., Any]:
+        async def _handler(route: Any, request: Any = None) -> None:
+            try:
+                req = request if request is not None else getattr(route, "request", None)
+                url = str(getattr(req, "url", "") or getattr(route, "url", "") or "")
+                scheme = _url_scheme(url)
+                block_reason = ""
+                block_kind = ""
+                if scheme in ("http", "https"):
+                    guard = entry.url_guard
+                    if guard is not None:
+                        try:
+                            outcome = guard(url)
+                            if inspect.isawaitable(outcome):
+                                await outcome
+                        except Exception as exc:  # noqa: BLE001 - scope/egress denial
+                            block_reason = (
+                                f"{type(exc).__name__}: {exc}" if str(exc)
+                                else type(exc).__name__)
+                            block_kind = self._denial_kind(exc)
+                elif scheme in _ALLOWED_NON_HTTP_SCHEMES or scheme.startswith("chrome-"):
+                    pass
+                else:
+                    block_reason = (
+                        f"协议 {scheme or '(空)'} 不在允许范围（仅 http/https 需通过 "
+                        "scope/egress 校验；data/blob/about/chrome 直接放行）")
+                    block_kind = "scheme"
+                if block_reason:
+                    await self._block_route(entry, route, url, block_reason,
+                                            kind=block_kind, request=req)
+                else:
+                    await self._continue_route(route)
+            except Exception:  # noqa: BLE001 - never leave a routed request hanging
+                logger.debug("browser_bridge: route handler failed", exc_info=True)
+                await self._abort_route(route)
+
+        return _handler
+
+    @staticmethod
+    def _denial_kind(exc: BaseException) -> str:
+        name = type(exc).__name__.lower()
+        text = str(exc or "").lower()
+        if "egress" in name or "egress" in text:
+            return "egress"
+        if ("scope" in name or "violation" in name
+                or "scope" in text or "越界" in str(exc or "")):
+            return "scope"
+        return "guard"
+
+    @staticmethod
+    def _is_blocked(entry: TaskBrowser, url: Any) -> bool:
+        u = str(url or "")
+        if not u:
+            return False
+        try:
+            if u in entry.blocked_urls:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return any(str(b.get("url") or "") == u
+                   for b in (getattr(entry, "blocked", None) or []))
+
+    def _record_blocked(self, entry: TaskBrowser, url: str, reason: str, *,
+                        kind: str = "", request: Any = None) -> bool:
+        """Record a blocked URL once (duplicates only bump ``count``).
+
+        Runs before ``route.abort()`` so any request/requestfailed event emitted
+        for the aborted request is ignored by capture.
+        """
+        url_s = str(url or "")
+        with contextlib.suppress(Exception):
+            for key, meta in list(entry.pending.items()):
+                if str((meta or {}).get("url") or "") == url_s:
+                    entry.pending.pop(key, None)
+        existing = next((b for b in entry.blocked
+                         if str(b.get("url") or "") == url_s), None)
+        if existing is not None:
+            existing["count"] = int(existing.get("count") or 1) + 1
+            entry.blocked_urls.add(url_s)
+            return False
+        meta = _request_meta(request) if request is not None else {}
+        entry.blocked.append({
+            "url": url_s,
+            "reason": str(reason or "")[:600],
+            "kind": kind or "guard",
+            "method": str(meta.get("method")
+                          or getattr(request, "method", "") or "GET").upper(),
+            "resource_type": str(getattr(request, "resource_type", "") or ""),
+            "at": time.time(),
+            "count": 1,
+        })
+        entry.blocked_urls.add(url_s)
+        return True
+
+    async def _log_blocked(self, entry: TaskBrowser, url: str, reason: str, *,
+                           kind: str = "", request: Any = None) -> None:
+        """Write one activity row for a newly blocked URL (best effort)."""
+        add = getattr(entry.store, "add_activity", None) if entry.store is not None else None
+        if not callable(add):
+            return
+        title = "浏览器拦截越界外链/子资源"
+        method = str(getattr(request, "method", "") or "GET").upper()
+        resource = str(getattr(request, "resource_type", "") or "") or "request"
+        body = (f"已拦截 {method} {resource} {str(url or '')[:400]}："
+                f"{str(reason or '')[:400]}（route.abort；不计入 exchanges）")
+        args = (entry.task_id, self._capture_intent(entry), 0, "browser", title, body)
+
+        async def _call(*call_args: Any, **call_kwargs: Any) -> None:
+            result = add(*call_args, **call_kwargs)
+            if inspect.isawaitable(result):
+                await result
+
+        try:
+            await _call(*args, kind="browser")
+        except TypeError:
+            try:
+                await _call(*args)
+            except Exception:  # noqa: BLE001
+                logger.debug("browser_bridge: blocked activity log failed", exc_info=True)
+        except Exception:  # noqa: BLE001
+            logger.debug("browser_bridge: blocked activity log failed", exc_info=True)
+
+    async def _block_route(self, entry: TaskBrowser, route: Any, url: str,
+                           reason: str, *, kind: str = "",
+                           request: Any = None) -> None:
+        is_new = self._record_blocked(entry, url, reason, kind=kind, request=request)
+        if is_new:
+            await self._log_blocked(entry, url, reason, kind=kind, request=request)
+        await self._abort_route(route)
+
+    async def _continue_route(self, route: Any) -> None:
+        for name in ("continue_", "continue", "fallback"):
+            fn = getattr(route, name, None)
+            if not callable(fn):
+                continue
+            try:
+                result = fn()
+                if inspect.isawaitable(result):
+                    await result
+                return
+            except Exception:  # noqa: BLE001
+                logger.debug("browser_bridge: route.%s failed", name, exc_info=True)
+        await self._abort_route(route)
+
+    async def _abort_route(self, route: Any) -> None:
+        fn = getattr(route, "abort", None)
+        if not callable(fn):
+            return
+        try:
+            result = fn()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:  # noqa: BLE001
+            logger.debug("browser_bridge: route.abort failed", exc_info=True)
 
     async def close_task(self, task_id: str) -> bool:
         """Flush captures and close one task's context; the browser stays warm."""
@@ -637,7 +857,8 @@ class BrowserBridge:
                 page.on(event, handler)
 
     def _on_request(self, entry: TaskBrowser, request: Any) -> None:
-        if entry.closed or not _http_url(getattr(request, "url", "")):
+        url = str(getattr(request, "url", "") or "")
+        if entry.closed or not _http_url(url) or self._is_blocked(entry, url):
             return
         try:
             pending = entry.pending
@@ -653,6 +874,9 @@ class BrowserBridge:
         try:
             request = getattr(response, "request", None)
             pending = entry.pending.pop(id(request), None) if request is not None else None
+            url = str(getattr(request, "url", "") or getattr(response, "url", "") or "")
+            if self._is_blocked(entry, url):
+                return
             # freeze the intent now: queued writes must not pick up a later handoff
             intent_id = self._capture_intent(entry)
             self._schedule(entry, self._record_response(entry, response, pending, intent_id))
@@ -660,7 +884,10 @@ class BrowserBridge:
             logger.debug("browser_bridge: response event failed", exc_info=True)
 
     def _on_request_failed(self, entry: TaskBrowser, request: Any) -> None:
-        if entry.closed or not _http_url(getattr(request, "url", "")):
+        url = str(getattr(request, "url", "") or "")
+        if entry.closed or not _http_url(url) or self._is_blocked(entry, url):
+            with contextlib.suppress(Exception):
+                entry.pending.pop(id(request), None)
             return
         try:
             meta = entry.pending.pop(id(request), None) or _request_meta(request)
@@ -692,6 +919,8 @@ class BrowserBridge:
             request = getattr(response, "request", None)
             url = str(getattr(request, "url", "") or getattr(response, "url", "") or "")
             if not _http_url(url):
+                return
+            if self._is_blocked(entry, url):
                 return
             meta = pending or (_request_meta(request) if request is not None else {})
             # Playwright's ``headers`` property hides credentials by design: the
@@ -732,6 +961,8 @@ class BrowserBridge:
             url = str(meta.get("url") or "")
             if not _http_url(url):
                 return
+            if self._is_blocked(entry, url):
+                return
             req_headers = meta.get("headers") or {}
             if request is not None:
                 with contextlib.suppress(Exception):
@@ -768,6 +999,8 @@ class BrowserBridge:
         }
         if exchange.get("error"):
             record["error"] = exchange["error"]
+        if self._is_blocked(entry, record["url"]):
+            return
 
         hook = entry.on_exchange
         if hook is not None:

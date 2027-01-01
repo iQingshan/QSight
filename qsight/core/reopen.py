@@ -190,7 +190,10 @@ async def reconsider(ctx: Any, new_text: str) -> str:
             await _bb.publish(
                 ctx.store, ctx.task_id,
                 f"复核被否方向 #{c['id']}「{str(c['title'])[:60]}」：{complement_for(c['title'])}",
-                priority=RECHECK_PRIORITY, detail=f"recheck={c['id']} kind={kind}")
+                priority=RECHECK_PRIORITY, detail=f"recheck={c['id']} kind={kind}",
+                managed=True,
+                payload_hint={"technique": "recheck",
+                              "object_ids": [f"finding:{c['id']}"]})
         if len(reopened) >= 1 or int(book.get("_total") or 0) >= RECHECK_BUDGET:
             break
     if not reopened:

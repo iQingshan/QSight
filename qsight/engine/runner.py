@@ -1033,6 +1033,14 @@ class TaskRunner:
         with contextlib.suppress(Exception):
             wake_bus.clear(self.task_id)
         await self.store.set_task_status(self.task_id, "paused")
+        # 操作者暂停：running 尝试立即转 paused_by='operator_pause' 并释放
+        # claim/action/object lock；resume 时只把这类尝试重新排队。
+        # claim 回收失败不能影响本地已完成的暂停状态。
+        with contextlib.suppress(Exception):
+            from qsight.core import control_plane as _cp_pause
+
+            await _cp_pause.pause_task_claims(
+                self.store, self.task_id, reason="operator_pause")
 
     async def stop(self, *, preserve_status: bool = False,
                    reason: str = "stopped_by_user") -> None:

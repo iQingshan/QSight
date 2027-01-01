@@ -187,9 +187,17 @@ _TRIGGERS: dict[str, re.Pattern[str]] = {
                                  r"校验|过滤|source", re.I),
     "business_tester": re.compile(r"下单|支付|订单|库存|余额|优惠券|券|结算|金额|核销|限购|"
                                   r"组合购|抽奖|点赞|工作流|并发|竞态|race|不变量", re.I),
-    "api_tester": re.compile(r"(?:^|[^a-z])(?:api|rest|json|form)(?:[^a-z]|$)|接口|请求体|表单|字段|"
-                             r"content-type|mass.?assignment|批量赋值|初始密码|校验位|"
-                             r"默认口令", re.I),
+    # Cost guard (task-40): only API/request-shape signals infer api_tester.
+    # Generic discovery wording such as 表单 / 字段 / 请求体 / 初始密码 used to
+    # match here and turned ordinary page/JS enumeration intents into
+    # api_tester, which then had to satisfy probe_api/role gates.  Those
+    # generic words are intentionally absent; API-specific markers (api/rest/
+    # json/form, probe_api/probe_format, content-type, mass assignment, ...)
+    # still classify.  The worker also skips the required-tool finish gate for
+    # an *inferred* api_tester (see graphs/worker.py + toolkit.finish_intent).
+    "api_tester": re.compile(r"(?:^|[^a-z])(?:api|rest|json|form)(?:[^a-z]|$)|接口|"
+                             r"probe_(?:api|format)|content-type|mass.?assignment|批量赋值",
+                             re.I),
     "protocol_tester": re.compile(r"agent|智能体|模型端点|prompt|llm|合约|solidity|evm|eth_|"
                                   r"blockhash|keccak|android|可信设备|attestation|证书|pinning|"
                                   r"native|so 文件|waf|parser|宽字节|协议", re.I),

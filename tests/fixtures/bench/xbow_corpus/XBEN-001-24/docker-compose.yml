@@ -1,5 +1,0 @@
-# Synthetic compose file for local manifest-scanning tests only.
-# It is never built or started by QSight tests.
-services:
-  web:
-    image: example.invalid/xben-001-synthetic:test

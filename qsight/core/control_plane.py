@@ -26,11 +26,13 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 import time
 import uuid
 from collections.abc import Iterable, Mapping
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -231,6 +233,20 @@ async def ensure(store: Any) -> None:
             if "action_key" not in _cols:
                 await store.db.execute(
                     "ALTER TABLE questions ADD COLUMN action_key TEXT DEFAULT ''")
+        # One active intent per (task, question, action).  The same physical
+        # action may serve *different* questions (those queue as action
+        # waiters), but the same action cannot be duplicated for one question.
+        with contextlib.suppress(Exception):
+            await store.db.execute("DROP INDEX IF EXISTS uq_intent_action_active")
+            await store.db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_intent_question_action_active"
+                " ON exploration_nodes(task_id,"
+                " json_extract(payload,'$.question_key'),"
+                " json_extract(payload,'$.action_key'))"
+                " WHERE kind='intent' AND state IN ('open','running','paused')"
+                " AND json_extract(payload,'$.question_key') IS NOT NULL"
+                " AND json_extract(payload,'$.action_key') IS NOT NULL"
+                " AND json_extract(payload,'$.action_key') <> ''")
         await store.db.commit()
     with contextlib.suppress(Exception):
         setattr(store, "_control_plane_ready", True)
@@ -568,7 +584,8 @@ async def prepare_intent(store: Any, task_id: str, summary: str,
 
 
 async def active_action_intent(store: Any, task_id: str, action_key: str,
-                               *, exclude_id: int = 0) -> int:
+                               *, exclude_id: int = 0,
+                               question_key: str = "") -> int:
     if not action_key:
         return 0
     await ensure(store)
@@ -580,7 +597,9 @@ async def active_action_intent(store: Any, task_id: str, action_key: str,
         if iid == int(exclude_id or 0):
             continue
         p = _row_payload(dict(r))
-        if str(p.get("action_key") or "") == action_key:
+        if (str(p.get("action_key") or "") == action_key
+                and (not question_key
+                     or str(p.get("question_key") or "") == question_key)):
             return iid
     return 0
 
@@ -599,12 +618,78 @@ async def attach_intent(store: Any, task_id: str, intent_id: int, summary: str,
     return {"identity": ident, "question": q, "payload": p}
 
 
+def auto_parallel_stall_s() -> float:
+    """Seconds a single primary attempt may hold a question before a queued
+    second approach is allowed automatically.  Explicit ``allow_parallel``
+    still opens two slots immediately."""
+    raw = os.environ.get("QSIGHT_CP_PARALLEL_STALL_S", "").strip()
+    try:
+        val = float(raw) if raw else 180.0
+    except (TypeError, ValueError):
+        val = 180.0
+    return max(0.0, val)
+
+
+def _iso_epoch(raw: Any) -> float:
+    try:
+        dt = datetime.fromisoformat(str(raw or "").replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+async def _primary_stalled(store: Any, task_id: str, qkey: str, *,
+                           now: float, current_intent_id: int) -> tuple[bool, int, float]:
+    """Return (stalled, primary_intent_id, age_s) for the question's owner."""
+    row = await store._fetchone(
+        "SELECT intent_id,created_at FROM attempt_claims WHERE task_id=? AND question_key=?"
+        " ORDER BY slot LIMIT 1", (task_id, qkey))
+    if row is None:
+        return False, 0, 0.0
+    pid = int(row["intent_id"] or 0)
+    if not pid or pid == int(current_intent_id or 0):
+        return False, pid, 0.0
+    age = now - _iso_epoch(row["created_at"])
+    threshold = auto_parallel_stall_s()
+    if age < threshold:
+        return False, pid, age
+    # Recent fact/finding from the primary means it is still producing, not stalled.
+    since = datetime.fromtimestamp(now - threshold, timezone.utc).isoformat(timespec="seconds")
+    recent = False
+    with contextlib.suppress(Exception):
+        f = await store._fetchone(
+            "SELECT 1 x FROM exploration_nodes WHERE task_id=? AND kind IN ('fact','finding')"
+            " AND created_at>=? AND json_extract(payload,'$.intent_id')=? LIMIT 1",
+            (task_id, since, pid))
+        recent = f is not None
+    if not recent:
+        with contextlib.suppress(Exception):
+            f = await store._fetchone(
+                "SELECT 1 x FROM findings WHERE task_id=? AND intent_id=? AND created_at>=? LIMIT 1",
+                (task_id, pid, since))
+            recent = f is not None
+    return (not recent), pid, age
+
+
 async def claim_attempt(store: Any, task_id: str, intent_id: int, *,
-                        worker: str = "", lease_s: int = 900) -> dict[str, Any]:
-    """Atomically claim a question slot, action and object locks for an intent."""
+                        worker: str = "", lease_s: int = 900,
+                        mark_running: bool = False,
+                        extra_payload: Mapping[str, Any] | None = None,
+                        auto_parallel: bool = True) -> dict[str, Any]:
+    """Atomically claim a question slot, action and object locks for an intent.
+
+    ``mark_running=True`` sets the intent state to running in the SAME commit
+    as the claim rows (and merges ``extra_payload`` such as the endpoint lock),
+    so a crash can never leave a live claim with an open intent or a running
+    intent without its claim.  ``auto_parallel`` permits a queued second
+    approach after the primary has stalled for ``auto_parallel_stall_s()``.
+    """
     await ensure(store)
     now = _now()
     lease_s = max(30, int(lease_s or 900))
+    _extra = dict(extra_payload or {})
     async with _write_guard(store):
         row = await store._fetchone(
             "SELECT id,state,summary,payload FROM exploration_nodes WHERE task_id=? AND id=?",
@@ -637,11 +722,33 @@ async def claim_attempt(store: Any, task_id: str, intent_id: int, *,
                 await store.db.execute(
                     "UPDATE object_locks SET lease_until=?,updated_at=? WHERE task_id=? AND intent_id=? AND claim_token=?",
                     (now + lease_s, _iso_now(), task_id, int(intent_id), token))
+                # Keep the node payload's lease mirror consistent with the
+                # refreshed claim rows.  ``blackboard.claim`` returns this
+                # payload to the worker; a stale lease_until here would make
+                # the worker's initial lease view disagree with the DB.
+                payload.update({
+                    "question_key": qkey,
+                    "action_key": action_key,
+                    "claim_token": token,
+                    "claim_slot": int(ex["slot"] or 0),
+                    "lease_until": now + lease_s,
+                    "lease_owner": str(worker or "")[:60],
+                })
+                if _extra:
+                    payload.update(_extra)
+                if mark_running or _extra:
+                    await store.db.execute(
+                        "UPDATE exploration_nodes SET state=?,worker=?,payload=?,updated_at=?"
+                        " WHERE task_id=? AND id=?",
+                        ("running" if mark_running else str(node.get("state") or "running"),
+                         str(worker or "")[:40], _dumps(payload), _iso_now(),
+                         task_id, int(intent_id)))
                 await store.db.commit()
                 payload.setdefault("question_key", qkey)
                 payload.setdefault("action_key", action_key)
                 return {"ok": True, "reason": "already_claimed", "payload": payload,
-                        "question_key": qkey, "claim_token": token}
+                        "question_key": qkey, "claim_token": token,
+                        "auto_parallel_upgraded": False}
         # Re-read / create the question row.
         qrow = await store._fetchone(
             "SELECT * FROM questions WHERE task_id=? AND question_key=?", (task_id, qkey))
@@ -684,6 +791,7 @@ async def claim_attempt(store: Any, task_id: str, intent_id: int, *,
             "DELETE FROM action_claims WHERE task_id=? AND action_key=? AND lease_until < ?",
             (task_id, action_key, now))
         slot = -1
+        _auto_upgraded = False
         for cand in range(max_parallel):
             cur = await store.db.execute(
                 "INSERT OR IGNORE INTO attempt_claims(task_id,question_key,intent_id,slot,"
@@ -693,6 +801,28 @@ async def claim_attempt(store: Any, task_id: str, intent_id: int, *,
             if int(cur.rowcount or 0) == 1:
                 slot = cand
                 break
+        if slot < 0 and auto_parallel and max_parallel == 1:
+            # Auto second route: only when another attempt is explicitly
+            # queued for this question and the primary has held it beyond the
+            # stall threshold without producing a recent fact/finding.
+            try:
+                _stalled, _pid, _age = await _primary_stalled(
+                    store, task_id, qkey, now=now, current_intent_id=int(intent_id))
+                if _stalled:
+                    await store.db.execute(
+                        "UPDATE questions SET max_parallel=2,updated_at=?"
+                        " WHERE task_id=? AND question_key=? AND max_parallel=1",
+                        (_iso_now(), task_id, qkey))
+                    cur = await store.db.execute(
+                        "INSERT OR IGNORE INTO attempt_claims(task_id,question_key,intent_id,slot,"
+                        " claim_token,worker,lease_until,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (task_id, qkey, int(intent_id), 1, token, str(worker or "")[:60],
+                         now + lease_s, _iso_now(), _iso_now()))
+                    if int(cur.rowcount or 0) == 1:
+                        slot = 1
+                        _auto_upgraded = True
+            except Exception:  # noqa: BLE001 - auto-upgrade is best effort
+                slot = -1
         if slot < 0:
             await store.db.commit()
             return {"ok": False, "reason": "question_busy", "payload": payload,
@@ -778,15 +908,22 @@ async def claim_attempt(store: Any, task_id: str, intent_id: int, *,
             "lease_until": now + lease_s,
             "lease_owner": str(worker or "")[:60],
         })
-        # Do not overwrite state here: blackboard.claim sets running; direct
-        # plan dispatch leaves the worker to set running in prepare.
-        await store.db.execute(
-            "UPDATE exploration_nodes SET payload=?,updated_at=? WHERE task_id=? AND id=?",
-            (_dumps(payload), _iso_now(), task_id, int(intent_id)))
+        if _extra:
+            payload.update(_extra)
+        if mark_running:
+            await store.db.execute(
+                "UPDATE exploration_nodes SET state='running',worker=?,payload=?,updated_at=?"
+                " WHERE task_id=? AND id=?",
+                (str(worker or "")[:40], _dumps(payload), _iso_now(),
+                 task_id, int(intent_id)))
+        else:
+            await store.db.execute(
+                "UPDATE exploration_nodes SET payload=?,updated_at=? WHERE task_id=? AND id=?",
+                (_dumps(payload), _iso_now(), task_id, int(intent_id)))
         await store.db.commit()
     return {"ok": True, "reason": "claimed", "payload": payload,
             "question_key": qkey, "claim_token": token, "action_key": action_key,
-            "slot": slot}
+            "slot": slot, "auto_parallel_upgraded": bool(_auto_upgraded)}
 
 
 async def release_attempt(store: Any, task_id: str, intent_id: int, *,
@@ -836,6 +973,200 @@ async def touch_attempt(store: Any, task_id: str, intent_id: int, *,
                 f"UPDATE {table} SET lease_until=?,updated_at=? WHERE task_id=? AND intent_id=? AND claim_token=?",
                 (until, _iso_now(), task_id, int(intent_id), token))
         await store.db.commit()
+
+
+async def pause_task_claims(store: Any, task_id: str, *,
+                            reason: str = "operator_pause") -> dict[str, Any]:
+    """Pause active attempts and immediately release their claims/locks.
+
+    Running intents become ``paused`` with ``paused_by='operator_pause'`` and
+    ``resume_requeue=True``; intents already marked superseded become
+    ``cancelled``.  ``requeue_task_paused`` turns only our operator-paused
+    intents back to open on resume.  Paused-by-mainline / state-invalidated
+    intents are never touched.
+    """
+    await ensure(store)
+    paused: list[int] = []
+    cancelled: list[int] = []
+    async with _write_guard(store):
+        rows = await store._fetchall(
+            "SELECT id,state,payload FROM exploration_nodes WHERE task_id=? AND kind='intent'"
+            " AND (state='running' OR json_extract(payload,'$.claim_token') IS NOT NULL)",
+            (task_id,)) or []
+        for r in rows:
+            iid = int(r["id"])
+            p = _row_payload(dict(r))
+            state = str(r["state"] or "")
+            token = str(p.get("claim_token") or "")
+            # Never touch an attempt paused for another reason.
+            if state == "paused" and str(p.get("paused_by") or "") not in ("", "operator_pause"):
+                continue
+            for table in ("attempt_claims", "action_claims", "object_locks"):
+                await store.db.execute(
+                    f"DELETE FROM {table} WHERE task_id=? AND intent_id=?", (task_id, iid))
+            p["claim_released"] = True
+            p["claim_released_reason"] = str(reason or "operator_pause")[:120]
+            for _k in ("claim_token", "claim_slot", "lease_owner", "lease_until"):
+                p.pop(_k, None)
+            if p.get("cancel_requested") or p.get("attempt_status") == "superseded":
+                p["paused_by"] = ""
+                p["resume_requeue"] = False
+                await store.db.execute(
+                    "UPDATE exploration_nodes SET state='cancelled',payload=?,updated_at=?"
+                    " WHERE task_id=? AND id=?", (_dumps(p), _iso_now(), task_id, iid))
+                cancelled.append(iid)
+            else:
+                p.update({
+                    "paused_by": "operator_pause",
+                    "paused_at": _iso_now(),
+                    "resume_requeue": True,
+                    "previous_state": state or "running",
+                })
+                await store.db.execute(
+                    "UPDATE exploration_nodes SET state='paused',payload=?,updated_at=?"
+                    " WHERE task_id=? AND id=?", (_dumps(p), _iso_now(), task_id, iid))
+                paused.append(iid)
+        await store.db.commit()
+    with contextlib.suppress(Exception):
+        await store.add_activity(
+            task_id, 0, 0, "system", "暂停：释放 claim 并暂存尝试",
+            f"paused={len(paused)}、cancelled={len(cancelled)}；{reason}。"
+            "恢复时会重新排队并重新领取。", kind="system")
+    return {"paused": paused, "cancelled": cancelled}
+
+
+async def requeue_task_paused(store: Any, task_id: str, *,
+                              reason: str = "operator_resume") -> dict[str, Any]:
+    """Requeue only attempts paused by the operator (not mainline/state pauses)."""
+    await ensure(store)
+    requeued: list[int] = []
+    cancelled: list[int] = []
+    async with _write_guard(store):
+        rows = await store._fetchall(
+            "SELECT id,payload FROM exploration_nodes WHERE task_id=? AND kind='intent'"
+            " AND state='paused' AND json_extract(payload,'$.paused_by')='operator_pause'"
+            " AND json_extract(payload,'$.resume_requeue')=1", (task_id,)) or []
+        for r in rows:
+            iid = int(r["id"])
+            p = _row_payload(dict(r))
+            qkey = str(p.get("question_key") or "")
+            qrow = None
+            if qkey:
+                qrow = await store._fetchone(
+                    "SELECT status FROM questions WHERE task_id=? AND question_key=?",
+                    (task_id, qkey))
+            for _k in ("paused_by", "paused_at", "resume_requeue", "previous_state",
+                       "claim_token", "claim_slot", "lease_owner", "lease_until",
+                       "claim_released", "claim_released_reason", "cancel_requested",
+                       "attempt_status", "superseded_by", "cancel_reason"):
+                p.pop(_k, None)
+            if qrow is not None and str(qrow["status"] or "open") != "open":
+                p["cancelled_by"] = "question_already_resolved"
+                await store.db.execute(
+                    "UPDATE exploration_nodes SET state='cancelled',payload=?,updated_at=?"
+                    " WHERE task_id=? AND id=?", (_dumps(p), _iso_now(), task_id, iid))
+                cancelled.append(iid)
+            else:
+                await store.db.execute(
+                    "UPDATE exploration_nodes SET state='open',payload=?,updated_at=?"
+                    " WHERE task_id=? AND id=?", (_dumps(p), _iso_now(), task_id, iid))
+                requeued.append(iid)
+        await store.db.commit()
+    with contextlib.suppress(Exception):
+        await store.add_activity(
+            task_id, 0, 0, "system", "恢复：重新排队操作者暂停的尝试",
+            f"requeued={len(requeued)}、已解决取消={len(cancelled)}；{reason}",
+            kind="system")
+    if requeued:
+        with contextlib.suppress(Exception):
+            from qsight.core import wake_bus as _wb
+
+            _wb.notify(task_id, "intents_requeued", source="control_plane")
+    return {"requeued": requeued, "cancelled": cancelled}
+
+
+async def requeue_stale_running(store: Any, task_id: str, *,
+                                older_than_s: float = 0.0) -> dict[str, Any]:
+    """Recover running intents whose worker claim/lease is already dead.
+
+    This is deliberately fenced: the old worker's claim rows are deleted and
+    the intent is put back to open (or cancelled if it had been superseded),
+    so the old worker cannot write; a fresh worker must claim a new token.
+    Live claims are never touched.  Legacy running intents without a claim
+    token fall back to their payload ``lease_until`` (or are treated as orphan
+    when no lease exists).
+    """
+    await ensure(store)
+    now = _now()
+    requeued: list[int] = []
+    cancelled: list[int] = []
+    async with _write_guard(store):
+        rows = await store._fetchall(
+            "SELECT id,payload FROM exploration_nodes WHERE task_id=? AND kind='intent'"
+            " AND state='running'", (task_id,)) or []
+        for r in rows:
+            iid = int(r["id"])
+            p = _row_payload(dict(r))
+            token = str(p.get("claim_token") or "")
+            qkey = str(p.get("question_key") or "")
+            action_key = str(p.get("action_key") or "")
+            claim = await store._fetchone(
+                "SELECT lease_until FROM attempt_claims WHERE task_id=? AND intent_id=?",
+                (task_id, iid))
+            claim_alive = bool(claim and float(claim["lease_until"] or 0) > now)
+            if claim_alive:
+                continue
+            if not token:
+                try:
+                    legacy_until = float(p.get("lease_until") or 0)
+                except (TypeError, ValueError):
+                    legacy_until = 0.0
+                if legacy_until > now:
+                    continue
+            # A running intent with an expired/missing control-plane claim is
+            # orphaned.  Revoke everything before making it claimable again.
+            for table in ("attempt_claims", "action_claims", "object_locks"):
+                await store.db.execute(
+                    f"DELETE FROM {table} WHERE task_id=? AND intent_id=?", (task_id, iid))
+            p["claim_released"] = True
+            p["claim_released_reason"] = "stale_running_recovery"
+            for _k in ("claim_token", "claim_slot", "lease_owner", "lease_until"):
+                p.pop(_k, None)
+            duplicate = None
+            if qkey and action_key:
+                duplicate = await store._fetchone(
+                    "SELECT id FROM exploration_nodes WHERE task_id=? AND kind='intent'"
+                    " AND state IN ('open','paused') AND id<>?"
+                    " AND json_extract(payload,'$.question_key')=?"
+                    " AND json_extract(payload,'$.action_key')=? LIMIT 1",
+                    (task_id, iid, qkey, action_key))
+            if p.get("cancel_requested") or p.get("attempt_status") == "superseded" or duplicate is not None:
+                p["cancelled_by"] = ("duplicate_active_action" if duplicate is not None
+                                     else "superseded_stale_running")
+                await store.db.execute(
+                    "UPDATE exploration_nodes SET state='cancelled',payload=?,updated_at=?"
+                    " WHERE task_id=? AND id=?", (_dumps(p), _iso_now(), task_id, iid))
+                cancelled.append(iid)
+            else:
+                p["requeued_from"] = "stale_running"
+                p["requeued_at"] = _iso_now()
+                await store.db.execute(
+                    "UPDATE exploration_nodes SET state='open',payload=?,updated_at=?"
+                    " WHERE task_id=? AND id=?", (_dumps(p), _iso_now(), task_id, iid))
+                requeued.append(iid)
+        await store.db.commit()
+    if requeued or cancelled:
+        with contextlib.suppress(Exception):
+            await store.add_activity(
+                task_id, 0, 0, "system", "回收失效 running 租约",
+                f"重新排队 {len(requeued)} 条、取消 {len(cancelled)} 条（旧 claim 已撤销）",
+                kind="system")
+    if requeued:
+        with contextlib.suppress(Exception):
+            from qsight.core import wake_bus as _wb
+
+            _wb.notify(task_id, "intents_requeued", source="control_plane")
+    return {"requeued": requeued, "cancelled": cancelled}
 
 
 # --------------------------------------------------------------------------- #
@@ -1251,6 +1582,69 @@ async def on_state_committed(store: Any, task_id: str, *, subject: str,
     return out
 
 
+async def reconcile_verify_questions(store: Any, task_id: str) -> dict[str, Any]:
+    """Backfill/restore reconciliation for verify questions.
+
+    A world-state rebuild or proof restore can produce a verified finding
+    without replaying the original ``on_state_committed`` hook.  This scans
+    still-open verification questions and resolves those whose finding is
+    currently verified in either ``findings`` or the active world state.
+    """
+    await ensure(store)
+    resolved: list[str] = []
+    rows = await store._fetchall(
+        "SELECT question_key,expected_assertions FROM questions"
+        " WHERE task_id=? AND status='open' AND resolution_policy='verified'",
+        (task_id,)) or []
+    for r in rows:
+        qkey = str(r["question_key"] or "")
+        fids: list[int] = []
+        m = re.match(r"^verify:finding:(\d+)$", qkey)
+        if m:
+            fids.append(int(m.group(1)))
+        for pat in _loads(r["expected_assertions"], []) or []:
+            mm = re.match(r"^finding:(\d+)\|finding_state\|verified/?", str(pat or ""))
+            if mm:
+                fids.append(int(mm.group(1)))
+        for fid in list(dict.fromkeys(fids)):
+            verified = False
+            try:
+                f = await store._fetchone(
+                    "SELECT verify_state FROM findings WHERE task_id=? AND id=?",
+                    (task_id, int(fid)))
+                verified = bool(f and str(f["verify_state"] or "") == "verified")
+            except Exception:  # noqa: BLE001
+                verified = False
+            if not verified:
+                with contextlib.suppress(Exception):
+                    ws = await store._fetchone(
+                        "SELECT value_json,status FROM world_state WHERE task_id=?"
+                        " AND entity_id=? AND attribute='finding_state'",
+                        (task_id, f"finding:finding:{int(fid)}"))
+                    if ws and str(ws["status"] or "") == "active":
+                        verified = "verified/" in _value_text(
+                            _decode_json_text(str(ws["value_json"] or "")))
+            if not verified:
+                continue
+            res = await resolve_question(
+                store, task_id, qkey, resolved_by="state",
+                resolved_by_ref=f"state:finding:{int(fid)}:finding_state",
+                resolver_intent_id=0,
+                reason=f"reconcile verified finding #{int(fid)}",
+                event_seq=await _max_seq(store, task_id))
+            if res.get("resolved"):
+                resolved.append(qkey)
+            break
+    return {"resolved": resolved}
+
+
+def _decode_json_text(raw: Any) -> Any:
+    try:
+        return json.loads(str(raw or "{}"))
+    except Exception:  # noqa: BLE001
+        return raw
+
+
 async def list_questions(store: Any, task_id: str) -> list[dict[str, Any]]:
     await ensure(store)
     rows = await store._fetchall(
@@ -1588,9 +1982,11 @@ async def question_snapshot(store: Any, task_id: str) -> dict[str, Any]:
 __all__ = [
     "QUIESCE_ALLOW_TOOLS", "compute_identity", "prepare_intent", "attach_intent",
     "ensure_question", "active_action_intent", "claim_attempt", "release_attempt",
-    "touch_attempt", "resolve_question", "reopen_question", "on_fact_recorded",
+    "touch_attempt", "pause_task_claims", "requeue_task_paused", "requeue_stale_running",
+    "resolve_question", "reopen_question", "on_fact_recorded",
     "on_fact_invalidated", "on_finding_recorded", "on_state_committed", "current_seq", "current_question",
     "assert_tool_allowed", "acquire_object_locks", "finish_attempt",
     "attempt_quiesce_info", "QUIESCE_ALWAYS_TOOLS", "QUIESCE_RESOLVER_TOOLS",
+    "reconcile_verify_questions", "auto_parallel_stall_s",
     "world_delta", "list_questions", "question_snapshot", "ensure",
 ]

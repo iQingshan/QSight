@@ -760,6 +760,21 @@ class Manager:
         await self.runner(task_id).pause()
         await self.store.audit("task.pause", {"task_id": task_id})
 
+    async def _requeue_operator_paused(self, task_id: str) -> None:
+        """重新排队操作者暂停的尝试（仅 operator_pause；主线/状态暂停不复活）。
+
+        必须在 runner 恢复启动之前执行，否则恢复的第一轮看不到这些开放意图。
+        恢复本身不因 control-plane 记账失败而中止。
+        """
+        with contextlib.suppress(Exception):
+            task = await self.store.get_task(task_id)
+            if not task or str(task.get("status") or "") in {"done", "failed"}:
+                return
+            from qsight.core import control_plane as _cp_resume
+
+            await _cp_resume.requeue_task_paused(
+                self.store, task_id, reason="operator_resume")
+
     async def resume(self, task_id: str) -> None:
         task = await self.store.get_task(task_id)
         if task["status"] in {"done", "failed"}:
@@ -769,6 +784,8 @@ class Manager:
             # 租约护栏：别的活 worker 还持有该任务时不要抢跑（等它释放/过期后恢复扫描接管）。
             if self._leases_enabled() and await self._lease_held_elsewhere(task_id):
                 raise InvalidRequest("任务正由其他 worker 持有租约运行，请等待其结束或租约过期后再恢复")
+            # 先让操作者暂停的尝试重新可派发，再创建/启动 runner。
+            await self._requeue_operator_paused(task_id)
             # 进程重启/被停过的任务：从 checkpoint 继续，不要重新开始（否则白烧一遍 token）
             rt = await self._build_runner(task)
             self._runners[task_id] = rt
@@ -784,6 +801,8 @@ class Manager:
         # 任务 DB scope 可能已被 arena 迁移；复用旧 runner 时绝不能继续用旧 ScopePolicy。
         with contextlib.suppress(Exception):
             await rt.ensure_scope(list(task.get("scope") or []))
+        # 复用已有 runner 同样先重新排队，再恢复执行。
+        await self._requeue_operator_paused(task_id)
         rt._paused = False
         t = asyncio.create_task(self._guarded(self._resume(rt)))
         rt.attach(t)

@@ -1902,7 +1902,7 @@ async def finish_intent(ctx: Any, done: bool = True, evidence: str = "",
                         await _bb2.publish(
                             ctx.store, ctx.task_id,
                             f"换**注入类型**而不是换编码：还没覆盖 {'/'.join(_missing[:4])}",
-                            priority=70, detail="injection_dimensions")
+                            priority=70, detail="injection_dimensions", managed=True)
                     await ctx.store.add_activity(
                         ctx.task_id, ctx.intent_id, 0, "system", "注入维度缺口",
                         f"已否证的方向理由是注入类；未覆盖类型：{'/'.join(_missing[:5])}。"
@@ -1992,7 +1992,14 @@ async def finish_intent(ctx: Any, done: bool = True, evidence: str = "",
                         f"不写 completed/done）；请先调用 `{_pref0}` 写入 verdict/证据，再 finish_intent。"
                         "若确实做不了，改走阻塞出口 `finish_intent(done=false, blocked_by=\"...\", "
                         "next_hint=\"...\")`。说明：本门禁每个意图只提醒一次，重试时不再重复拦截。")
-    if (ok and _role and not (getattr(ctx, "extra", None) or {}).get("role_gate_asked")
+    # task-40：只有**推断出来**的 api_tester（意图 payload 未显式指定
+    # role/specialist/role_specialist）跳过专用工具门禁。显式 api_tester 与
+    # 其它角色（verifier/coverage/business/source/campaign 等）保持原门禁。
+    # 旧测试/fixture 没有 role_explicit 字段时按「非推断」处理，门禁照常生效。
+    _role_explicit = (getattr(ctx, "extra", None) or {}).get("role_explicit", True)
+    _skip_inferred_api_gate = bool(_role == "api_tester" and _role_explicit is False)
+    if (ok and _role and not _skip_inferred_api_gate
+            and not (getattr(ctx, "extra", None) or {}).get("role_gate_asked")
             and not str(blocked_by or se.get("blocked_by") or "").strip()):
         with __import__("contextlib").suppress(Exception):
             from qsight.core import roles as _roles_gate

@@ -12,13 +12,14 @@ import SubagentPanel from "@/components/SubagentPanel";
 import WorldModelPanel from "@/components/WorldModelPanel";
 import SightOverview from "@/components/SightOverview";
 import ThreeGraphWorkspace from "@/components/ThreeGraphWorkspace";
+import QuestionBoard from "@/components/QuestionBoard";
 
-type Tab = "graphs" | "overview" | "world" | "activity" | "graph" | "findings" | "coverage" | "agents" | "facts" | "assets" | "traffic" | "approvals" | "files" | "traces";
+type Tab = "graphs" | "overview" | "world" | "activity" | "questions" | "graph" | "findings" | "coverage" | "agents" | "facts" | "assets" | "traffic" | "approvals" | "files" | "traces";
 
 const TAB_LABEL: Record<Tab, string> = {
   graphs: "战图",
   overview: "进展",
-  world: "战役 / 世界模型", activity: "探索流", graph: "探索图", findings: "发现", coverage: "覆盖", agents: "子 Agent", facts: "事实", assets: "资产", traffic: "请求画像",
+  world: "战役 / 世界模型", activity: "探索流", questions: "调度", graph: "探索图", findings: "发现", coverage: "覆盖", agents: "子 Agent", facts: "事实", assets: "资产", traffic: "请求画像",
   approvals: "审批", files: "工作区", traces: "轨迹回放",
 };
 
@@ -276,7 +277,9 @@ export default function TaskDetail({ id }: { id: string }) {
       bufRef.current.push(a);
       if (bufRef.current.length > 300) bufRef.current.splice(0, bufRef.current.length - 300);
       lastEventAtRef.current = Date.now();
-      window.dispatchEvent(new CustomEvent("qsight:task-activity", { detail: { id } }));
+      // activity 一并放进 detail：问题 / 尝试面板只在相关事件（问题解决/重开/尝试取消等）
+      // 时节流刷新，其他监听者仍只读 detail.id。
+      window.dispatchEvent(new CustomEvent("qsight:task-activity", { detail: { id, activity: a } }));
       const k = String(a?.kind || "");
       if (k === "intent" || k === "finding" || k === "approval" || k === "safety" || k === "system") refresh();
     };
@@ -546,7 +549,7 @@ export default function TaskDetail({ id }: { id: string }) {
 
       <div className="row" style={{ margin: "20px 0 12px", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
         <div className="tabs">
-          {(["overview", "activity", "findings", "coverage", "graphs", "files"] as Tab[]).map((t) => (
+          {(["overview", "activity", "questions", "findings", "coverage", "graphs", "files"] as Tab[]).map((t) => (
             <div key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
               {t === "files" ? "工作区" : TAB_LABEL[t]}
             </div>
@@ -577,6 +580,10 @@ export default function TaskDetail({ id }: { id: string }) {
             </div>
           )}
         </Card>
+      )}
+
+      {tab === "questions" && (
+        <QuestionBoard taskId={id} taskUpdatedAt={task.updated_at || ""} />
       )}
 
       {tab === "graph" && (

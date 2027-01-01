@@ -53,7 +53,7 @@ async def _seed(ctx, links: list[dict[str, str]]) -> None:
             ctx.store, ctx.task_id,
             f"打开注册入口 {links[0]['url'][:160]}：提取注册表单字段/action/验证码/CA 要求，"
             "匿名提交一次并验证是否可创建账号，随后用新账号登录",
-            priority=86, detail="registration_surface")
+            priority=86, detail="registration_surface", managed=True)
 
 
 def note(ctx, url: str, text: str) -> str:
@@ -116,7 +116,7 @@ async def seed_followup(store, task_id: str, text: str, *, source: str = "fact")
         if cid:
             summary += f"（credential_id={cid}）"
         await _bb.publish(store, task_id, summary, priority=96,
-                          detail="registration_followup")
+                          detail="registration_followup", managed=True)
     return cid
 
 

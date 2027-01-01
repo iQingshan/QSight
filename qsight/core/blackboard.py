@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import re
 import json
+import sqlite3
 import time
 from collections.abc import Mapping
 from typing import Any, Iterable
@@ -77,7 +78,9 @@ def fingerprint(summary: str) -> str:
 
 async def publish(store: Any, task_id: str, summary: str, *, priority: int = DEFAULT_PRIORITY,
                   requires: list[str] | None = None, asset_ids: list[int] | None = None,
-                  detail: str = "", worker: str = "", blocked_ok: bool = True) -> int:
+                  detail: str = "", worker: str = "", blocked_ok: bool = True,
+                  managed: bool = False,
+                  payload_hint: dict | None = None) -> int:
     """投递一条候选任务（= 一个 open 意图，带优先级与依赖）。
 
     **去重是必须的**（docs/135 S3）：16 题在 10 小时里投了 3882 条完全相同的
@@ -85,6 +88,11 @@ async def publish(store: Any, task_id: str, summary: str, *, priority: int = DEF
     然后被再投一次 —— 黑板变成原地打转的跑步机。
     规则：同 summary 已有节点就复用它；同一 summary 反复投到 `REPEAT_MAX`
     仍无产出 → 不再新建，只记一条"这条路已经走空"的客观事实。
+
+    ``managed=True``（task-42）：把 planner 的 ``payload_hint`` 并入 payload，
+    按控制面身份挂上 question_key/action_key 等字段，确保 questions 行存在，
+    并合并同一 ``(question_key, action_key)`` 的活跃意图（含并发插入时唯一索引
+    报 IntegrityError 的回退）。默认 ``managed=False`` 保持旧的纯文本黑板行为。
     """
     # 发现未使用 → 压低"开新面"的意图（docs/148 P5）：实测 6 条 high/critical
     # 落在 4 道题上、0 个目标物，模型却继续开新面。这里的处理是**降权**而不是拦截。
@@ -145,13 +153,76 @@ async def publish(store: Any, task_id: str, summary: str, *, priority: int = DEF
                         f"「{key[:70]}」与 #{r['id']} 是同一个动作且已判死 → 换手段或换目标",
                         kind="system")
                     return int(r["id"])
-    payload = {"priority": min(int(priority), 35) if _demote else int(priority),
-               "requires": list(requires or []),
-               "asset_ids": list(asset_ids or []), "published_at": time.time()}
+    # ------------------------------------------------------------------ #
+    # Control-plane managed publish (task-42).  Legacy publish() keeps the
+    # old payload/node shape; managed publish computes the canonical
+    # question/action identity from payload_hint, ensures the question row,
+    # attaches the CP fields and merges an active same-(question, action)
+    # intent (also across a concurrent insert via the partial unique index).
+    # ------------------------------------------------------------------ #
+    _hint: dict[str, Any] = {}
+    _cp_fields: dict[str, Any] = {}
+    _cp_question_key = ""
+    _cp_action_key = ""
+    if managed:
+        with contextlib.suppress(Exception):
+            from qsight.core import control_plane as _cp
+
+            _hint = dict(payload_hint) if isinstance(payload_hint, Mapping) else {}
+            _ident = _cp.compute_identity(
+                key, _hint, technique=str(_hint.get("technique") or ""))
+            _cp_question_key = str(
+                _hint.get("question_key") or _ident.get("question_key") or "")
+            _cp_action_key = str(
+                _hint.get("action_key") or _ident.get("action_key") or "")
+            await _cp.ensure_question(store, task_id, _ident, key)
+            if _cp_action_key:
+                _dup = int(await _cp.active_action_intent(
+                    store, task_id, _cp_action_key,
+                    question_key=_cp_question_key) or 0)
+                if _dup:
+                    with contextlib.suppress(Exception):
+                        await store.add_activity(
+                            task_id, _dup, 0, "system", "动作重复合并",
+                            f"「{key[:120]}」与意图 #{_dup} 是同一动作"
+                            f"（{_cp_action_key[:160]}）→ 复用已有意图，不新建",
+                            kind="system")
+                    return _dup
+            # Explicit planner values win; canonical ones fill the gaps.
+            for _k in ("question_key", "action_key", "resolution_policy",
+                       "expected_assertions", "lane", "max_parallel",
+                       "side_effect", "object_ids"):
+                if _hint.get(_k) in (None, "", []):
+                    _cp_fields[_k] = _ident.get(_k)
+            _cp_fields["question_key"] = _cp_question_key
+            _cp_fields["action_key"] = _cp_action_key
+    _req = list(requires) if requires is not None else list(_hint.get("requires") or [])
+    _aids = list(asset_ids) if asset_ids is not None else list(_hint.get("asset_ids") or [])
+    payload = {**_hint,
+               "priority": min(int(priority), 35) if _demote else int(priority),
+               "requires": _req,
+               "asset_ids": _aids, "published_at": time.time(), **_cp_fields}
     if _demote:
         payload["demoted"] = "unused_findings"
-    iid = await store.add_node(task_id, "intent", key, detail=detail,
-                               state="open", payload=payload, worker=worker)
+    try:
+        iid = await store.add_node(task_id, "intent", key, detail=detail,
+                                   state="open", payload=payload, worker=worker)
+    except sqlite3.IntegrityError:
+        # Another writer won the (task, question, action) race.  The partial
+        # unique index is the cross-process arbiter; return the winner.
+        if not _cp_action_key:
+            raise
+        _existing = int(await _cp.active_action_intent(
+            store, task_id, _cp_action_key, question_key=_cp_question_key) or 0)
+        if not _existing:
+            raise
+        with contextlib.suppress(Exception):
+            await store.add_activity(
+                task_id, _existing, 0, "system", "动作重复合并",
+                f"「{key[:120]}」与意图 #{_existing} 是同一动作"
+                f"（{_cp_action_key[:160]}）→ 复用已有意图，不新建",
+                kind="system")
+        return _existing
     # 写回唤醒（docs/365）：新意图落库后非阻塞通知同进程等待者；DB 仍是事实源。
     # 这里不 await/不做 IO；总线关闭或没有等待者时只是一次内存递增。
     if iid:
@@ -195,6 +266,7 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
     now = time.time()
     claimed: list[dict] = []
     _cp_cancelled: list[int] = []
+    _cp_upgraded: list[tuple[int, str]] = []
     excluded: set[int] = set()
     for _x in (exclude_ids or ()):
         with contextlib.suppress(Exception):
@@ -295,6 +367,8 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
                 # is held; control_plane._write_guard detects the held lock
                 # and does not re-acquire it.  Only CP-managed intents are
                 # routed here; legacy publish/raw intents keep the old path.
+                # task-42: claim_attempt(mark_running=True) commits state=running,
+                # worker, payload and the claim rows atomically in one commit.
                 _cp_res: dict[str, Any] = {}
                 if _cp_managed(p):
                     try:
@@ -302,7 +376,8 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
 
                         _cp_res = await _cp.claim_attempt(
                             store, task_id, int(r["id"]), worker=worker,
-                            lease_s=lease_s) or {}
+                            lease_s=lease_s, mark_running=True,
+                            extra_payload={"_endpoint_lock": _lock} if _lock else None) or {}
                     except Exception:  # noqa: BLE001 - fail closed, keep legacy intents claimable
                         _cp_res = {"ok": False, "reason": "claim_error"}
                     if not _cp_res.get("ok"):
@@ -342,36 +417,41 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
                             _cp_cancelled.append(int(r["id"]))
                         continue
                     # Use the payload returned by the control plane (claim_token,
-                    # claim_slot, question_key/action_key, ...), not our stale read.
+                    # claim_slot, lease_owner/lease_until, question_key/action_key,
+                    # _endpoint_lock, ...), not our stale read.  claim_attempt
+                    # already marked the node running (including the
+                    # already_claimed path) and committed claims + payload, so
+                    # there is no second node UPDATE/commit here.
                     p = dict(_cp_res.get("payload") or p)
+                    if _cp_res.get("auto_parallel_upgraded"):
+                        # Include in the returned claim payload; the activity is
+                        # appended after the claim write lock is released.
+                        p["auto_parallel_upgraded"] = True
+                        _cp_upgraded.append((
+                            int(r["id"]),
+                            str(_cp_res.get("question_key")
+                                or p.get("question_key") or "")))
+                else:
+                    # Legacy (non-CP managed) intents keep the old separate
+                    # node UPDATE/commit path verbatim.
                     if _lock:
                         p["_endpoint_lock"] = _lock
-                elif _lock:
-                    p["_endpoint_lock"] = _lock
-                p.update({"lease_owner": str(worker)[:40], "lease_until": now + lease_s})
-                try:
-                    await store.db.execute(
-                        "UPDATE exploration_nodes SET state='running', payload=?, worker=?,"
-                        " updated_at=? WHERE id=?",
-                        (json.dumps(p, ensure_ascii=False), str(worker)[:40],
-                         time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
-                         int(r["id"])))
-                    await store.db.commit()
-                except Exception:
-                    # claim_attempt commits its own rows; never leave a committed
-                    # claim behind if we could not mark the node running.
-                    if _cp_res.get("ok"):
-                        with contextlib.suppress(Exception):
-                            from qsight.core import control_plane as _cp_rb
+                    p.update({"lease_owner": str(worker)[:40], "lease_until": now + lease_s})
+                    try:
+                        await store.db.execute(
+                            "UPDATE exploration_nodes SET state='running', payload=?, worker=?,"
+                            " updated_at=? WHERE id=?",
+                            (json.dumps(p, ensure_ascii=False), str(worker)[:40],
+                             time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+                             int(r["id"])))
+                        await store.db.commit()
+                    except Exception:
+                        if _lock:
+                            with contextlib.suppress(Exception):
+                                from qsight.core.wave_scheduler import release as _release_ep2
 
-                            await _cp_rb.release_attempt(
-                                store, task_id, int(r["id"]), reason="claim_not_applied")
-                    if _lock:
-                        with contextlib.suppress(Exception):
-                            from qsight.core.wave_scheduler import release as _release_ep2
-
-                            await _release_ep2(store, task_id, int(r["id"]), _lock)
-                    continue
+                                await _release_ep2(store, task_id, int(r["id"]), _lock)
+                        continue
                 claimed.append({"id": int(r["id"]), "summary": str(r["summary"] or ""),
                                 "detail": str(r["detail"] or ""), "payload": p})
                 if _lane:
@@ -383,6 +463,13 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
             await store.add_activity(
                 task_id, _cid, 0, "system", "问题已解决，排队意图取消",
                 "question_resolved：该问题已有事实/验证结果，取消排队尝试（不执行）",
+                kind="system")
+    for _uid, _qkey in _cp_upgraded:
+        with contextlib.suppress(Exception):
+            await store.add_activity(
+                task_id, _uid, 0, "system", "问题自动升级为两路并发",
+                f"同一问题 {_qkey or '-'} 的主尝试停滞超时，"
+                "控制面自动放开第二个并发槽（两路并发）",
                 kind="system")
     return claimed
 
@@ -465,7 +552,8 @@ async def release(store: Any, node_id: int, *, state: str = "open", reason: str 
 async def boost(store: Any, task_id: str, summary: str, *, priority: int = 95,
                 requires: list[str] | None = None, preempt: bool = True) -> dict:
     """抢占：投一条高优任务，并把低优、久无进展的 open 意图 pause 掉。"""
-    iid = await publish(store, task_id, summary, priority=priority, requires=requires)
+    iid = await publish(store, task_id, summary, priority=priority, requires=requires,
+                        managed=True)
     paused = 0
     if preempt:
         with contextlib.suppress(Exception):
@@ -508,7 +596,10 @@ async def derive_exploit(store: Any, task_id: str, finding_id: int, title: str,
                             f"利用 #{finding_id}「{str(title)[:48]}」把数据/权限/后果落到实处"
                             "（取证并提取结果）",
                             priority=85, detail=f"derived_from_finding={finding_id}",
-                            worker="finding")
+                            worker="finding", managed=True,
+                            payload_hint={"technique": "exploit",
+                                          "object_ids": [f"finding:{finding_id}"],
+                                          "derived_from_finding": int(finding_id)})
         node = await store.get_node(int(iid))
         pl = _p(node)
         pl["derived_from_finding"] = int(finding_id)

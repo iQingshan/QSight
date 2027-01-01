@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -824,6 +825,57 @@ async def get_hot(store: Any, task_id: str) -> dict[str, Any]:
         return {}
 
 
+#: (id(store), task_id) currently inside a verify-question reconciliation, per
+#: context.  Guards against re-entrant/recursive reconciliation if a future
+#: caller wires this helper into a path that itself triggers a rebuild.
+_RECONCILING_VERIFY: contextvars.ContextVar[frozenset[tuple[int, str]]] = (
+    contextvars.ContextVar("qsight_ws_reconciling_verify", default=frozenset()))
+
+
+async def _reconcile_verify_questions_best_effort(store: Any,
+                                                 task_id: str) -> dict[str, Any]:
+    """Resolve still-open verify questions after a backfill/rebuild/reconcile.
+
+    ``control_plane.reconcile_verify_questions`` is the repair path for open
+    ``verify:finding:N`` questions whose verified finding state exists in
+    ``findings``/``world_state`` but never fired ``on_state_committed`` (a
+    replay/backfill, a proof restore, or a process that crashed between the
+    state write and the hook).  It writes questions + exploration nodes +
+    evidence events, so it must run **outside** ``store._write_lock``: that
+    lock is not re-entrant and a nested acquisition would deadlock.  The state
+    lock is already released by the replay helpers before this is called.
+
+    Reconciliation is best effort: failures are logged and swallowed so the
+    triggering state operation can never fail because the control plane is
+    unavailable.  Re-entrant calls are skipped (see ``_RECONCILING_VERIFY``).
+    """
+    tid = str(task_id or "")
+    if not tid:
+        return {"resolved": []}
+    lock = getattr(store, "_write_lock", None)
+    if lock is not None and getattr(lock, "inside", False):
+        # Caller still holds the write lock; resolving would deadlock.  The
+        # normal on_state_committed hook or the next repair pass resolves it.
+        logger.debug(
+            "world_state: skipping verify reconcile for %s (write lock held)", tid)
+        return {"resolved": [], "skipped": "write_lock_held"}
+    key = (id(store), tid)
+    active = _RECONCILING_VERIFY.get()
+    if key in active:
+        return {"resolved": [], "skipped": "reentrant"}
+    token = _RECONCILING_VERIFY.set(active | {key})
+    try:
+        from qsight.core import control_plane as _cp
+        out = await _cp.reconcile_verify_questions(store, tid)
+        return out if isinstance(out, dict) else {"resolved": []}
+    except Exception:                                              # noqa: BLE001
+        logger.debug(
+            "world_state: reconcile_verify_questions failed for %s", tid, exc_info=True)
+        return {"resolved": [], "error": True}
+    finally:
+        _RECONCILING_VERIFY.reset(token)
+
+
 async def backfill_from_fact_state(store: Any, task_id: str) -> int:
     """Project legacy tables into world_state **once**, emitting events.
 
@@ -865,6 +917,9 @@ async def backfill_from_fact_state(store: Any, task_id: str) -> int:
             with contextlib.suppress(Exception):
                 await reconcile_sessions(store, tid, refresh_hot=True)
             _AUTO_RECONCILED.add(auto_key)
+            # The event replay bypasses on_state_committed; repair any open
+            # verify questions whose verified finding state is now projected.
+            await _reconcile_verify_questions_best_effort(store, tid)
             return int(res.get("world_state") or 0)
         # First canonical read after a process restart: repair legacy drift
         # (rows written by the old value-only dedupe / emit_event=False) once.
@@ -883,6 +938,7 @@ async def backfill_from_fact_state(store: Any, task_id: str) -> int:
         # first canonical read (and every later one) re-projects any drift.
         with contextlib.suppress(Exception):
             await reconcile_sessions(store, tid, refresh_hot=True)
+        await _reconcile_verify_questions_best_effort(store, tid)
         return 0
     if existing > 0:
         from qsight.core import world_state_replay as _rp
@@ -890,6 +946,7 @@ async def backfill_from_fact_state(store: Any, task_id: str) -> int:
             await _rp.reconcile_world_state_events(store, tid)
         with contextlib.suppress(Exception):
             await reconcile_sessions(store, tid, refresh_hot=True)
+        await _reconcile_verify_questions_best_effort(store, tid)
         return 0
     n = 0
     rows = await store._fetchall("SELECT * FROM fact_state WHERE task_id=?", (tid,)) or []
@@ -958,6 +1015,7 @@ async def backfill_from_fact_state(store: Any, task_id: str) -> int:
                 emit_event=True, refresh_hot=False)
             n += 1
     await rebuild_hot(store, tid)
+    await _reconcile_verify_questions_best_effort(store, tid)
     return n
 
 
@@ -976,9 +1034,13 @@ async def rebuild_world_state_from_events(store: Any, task_id: str, *, clear: bo
     no projection baseline, the result records ``diff.comparable = False``.
     """
     from qsight.core import world_state_replay as _replay
-    return await _replay.rebuild_world_state_from_events(
+    result = await _replay.rebuild_world_state_from_events(
         store, task_id, clear=clear, verify=verify, expected=expected,
         history_mode=history_mode)
+    # Replay bypasses on_state_committed (it writes projections directly), so
+    # resolve any open verify questions that the restored state now proves.
+    await _reconcile_verify_questions_best_effort(store, task_id)
+    return result
 
 
 #: Short alias used by callers/tests.
@@ -993,7 +1055,12 @@ async def reconcile_world_state_events(store: Any, task_id: str, *,
     rows written while event emission was disabled).  Safe to run repeatedly.
     """
     from qsight.core import world_state_replay as _replay
-    return await _replay.reconcile_world_state_events(store, task_id, dry_run=dry_run)
+    result = await _replay.reconcile_world_state_events(store, task_id, dry_run=dry_run)
+    if not dry_run:
+        # A dry run is read-only and must stay side-effect free; a real
+        # reconciliation may have repaired verified state the hook missed.
+        await _reconcile_verify_questions_best_effort(store, task_id)
+    return result
 
 
 async def snapshot_world_state(store: Any, task_id: str) -> dict[str, Any]:

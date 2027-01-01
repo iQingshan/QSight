@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import re
 import time
@@ -249,10 +250,34 @@ class BrowserAdapter:
                 self.bridge.set_intent(self.task_id, self.intent_id)
             if getattr(entry, "store", None) is None and self.store is not None:
                 entry.store = self.store
+            # task-40：已有上下文也要更新/安装 scope guard。优先走 bridge 的
+            # set_url_guard（会装 route），fake bridge 没有该 API 时退回直接
+            # 更新 entry.url_guard 并由 bridge 安装路由。
+            _guard = self._check_scope
+            _updated = False
+            _setter = getattr(self.bridge, "set_url_guard", None)
+            if callable(_setter):
+                try:
+                    _res = _setter(self.task_id, _guard)
+                    if inspect.isawaitable(_res):
+                        await _res
+                    _updated = True
+                except Exception:  # noqa: BLE001
+                    _updated = False
+            if not _updated:
+                with contextlib.suppress(Exception):
+                    entry.url_guard = _guard
+                _installer = getattr(self.bridge, "_install_route", None)
+                if callable(_installer):
+                    with contextlib.suppress(Exception):
+                        _res = _installer(entry)
+                        if inspect.isawaitable(_res):
+                            await _res
             return entry
         try:
             entry = await self.bridge.start(
-                self.task_id, store=self.store, intent_id=self.intent_id)
+                self.task_id, store=self.store, intent_id=self.intent_id,
+                url_guard=self._check_scope)
         except bb.BrowserBridgeError:
             raise
         except Exception as exc:  # noqa: BLE001 - missing chromium/broken launch
@@ -394,6 +419,12 @@ class BrowserAdapter:
         lines.append(
             f"网络捕获: {captures} 条（`action=\"capture\"` 查看，`action=\"replay\"` 重放；"
             "Cookie 值不打印，用 session_export 交接到 worker 会话）")
+        blocked = list(getattr(entry, "blocked", None) or [])
+        if blocked:
+            sample = ", ".join(str(b.get("url") or "")[:90] for b in blocked[:3])
+            lines.append(
+                f"越界拦截: {len(blocked)} 个 URL（scope/egress 未通过，已 route.abort，"
+                f"未计入 exchanges；例如 {sample}）")
         if shot_path:
             lines.append(f"截图: {shot_path}")
         return "\n".join(lines)
@@ -998,6 +1029,10 @@ class BrowserAdapter:
             "handoff_status": str(st.get("handoff_status") or ""),
             "cookie_names": names, "recent_captures": items,
         }
+        blocked = list(getattr(entry, "blocked", None) or [])
+        if blocked:
+            payload["blocked"] = [dict(b) for b in blocked[-20:]]
+            payload["blocked_count"] = len(blocked)
         if st.get("status_error"):
             payload["status_error"] = st["status_error"]
         return payload
@@ -1015,6 +1050,8 @@ class BrowserAdapter:
             f"操作员接管: {payload['handoff_status'] or 'none'}"
             + (f" ({payload['handoff_id']})" if payload["handoff_id"] else ""),
         ]
+        if payload.get("blocked_count"):
+            lines.append(f"越界拦截: {payload['blocked_count']} 个 URL")
         if payload["recent_captures"]:
             lines.append(self._capture_report(payload["recent_captures"], limit=min(limit, 20)))
         return "\n".join(lines)

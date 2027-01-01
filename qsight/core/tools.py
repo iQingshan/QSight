@@ -2858,7 +2858,13 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                 ctx.store, ctx.task_id, f"{title}\n{evidence}\n{detail}",
                 source_kind="finding", source_id=int(fid),
                 evidence_refs=[f"finding:{fid}", f"intent:{ctx.intent_id}"],
-                subject=(str(locals().get("endpoint") or f"finding:{fid}")),
+                # task-44: finding_state 实体必须始终是 finding:{fid}（而不是
+                # endpoint）。候选上报（authority 2）与证明/复核写回
+                # （verifiers.py 的 source_kind="proof"，authority 3）因此共享
+                # 同一个 entity_id=finding:finding:{fid}；否则候选写在
+                # finding:<endpoint> 上，authority 围栏和 verify:finding:N
+                # 对账都匹配不到 verified 行。
+                subject=f"finding:{fid}",
                 predicate="finding_state",
                 value=f"{severity}/{vulnclass or 'finding'}"[:180],
                 status="active")

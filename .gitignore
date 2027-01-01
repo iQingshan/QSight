@@ -23,5 +23,6 @@ web/.next/
 *.bak[0-9]*
 *.broken
 
-# 本地回归测试（不入库）
+# 仓库不包含任何测试文件；回归测试仅保存在本地 tests_local/（不入库）
+/tests/
 tests_local/

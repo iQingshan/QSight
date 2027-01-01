@@ -1,4 +1,6 @@
-import type { Activity, Approval, Asset, Finding, Graph, Stats, Task } from "./types";
+import type {
+  Activity, Approval, Asset, Finding, Graph, Stats, Task, TaskQuestionsResponse,
+} from "./types";
 import type { SessionsResponse, TimelineResponse, TrafficResponse, ToolHealthResponse } from "./api-types";
 
 const TOKEN_KEY = "qsight.token";
@@ -38,6 +40,9 @@ export const api = {
   },
   task: (id: string) =>
     request<Task & { counts?: Record<string, number>; coverage?: any }>(`/api/tasks/${id}`),
+  /** 问题 / 尝试控制面只读快照（问题、尝试租约、排队/历史尝试、动作租约、对象锁、等待者）。 */
+  questions: (id: string) =>
+    request<TaskQuestionsResponse>(`/api/tasks/${encodeURIComponent(id)}/questions`),
   createTask: (body: { goal: string; scope: string[]; title?: string;
                        mode?: string; success_criteria?: string }) =>
     request<Task>("/api/tasks", { method: "POST", body: JSON.stringify(body) }),

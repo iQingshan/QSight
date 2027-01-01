@@ -350,9 +350,42 @@ async def repair_database(db_path: Path | str, *, task_id: str,
         for fid in reset_candidates:
             candidates.append(await reset_candidate(st, task_id, int(fid)))
         reopened = await reopen_intents(st, task_id, {int(x) for x in restore})
+        # task-44: the repair writes verified findings directly (it never
+        # replays on_state_committed), so an independent verify:finding:N
+        # question can stay open even though its finding is verified again.
+        # Reconcile it best-effort; repair_database holds no write/state lock
+        # here, and control-plane failures must not undo or fail the repair.
+        verify_reconciled: dict[str, Any] = {"resolved": []}
+        with contextlib.suppress(Exception):
+            from qsight.core import control_plane as _cp_restore
+            _recon = await _cp_restore.reconcile_verify_questions(st, task_id)
+            if isinstance(_recon, dict):
+                verify_reconciled = _recon
+        # Keep the canonical finding_state projection in sync with the repaired
+        # findings.  Without this a stale candidate/refuted world_state row
+        # could survive the repair (the planner reads world_state), and a later
+        # authority-2 candidate write would no longer be fenced by the verified
+        # state.  Runs after the reconcile above so that reconciliation still
+        # reports what it resolved from the restored findings row; best effort.
+        for _item in restored:
+            with contextlib.suppress(Exception):
+                from qsight.core import world_state_v2 as _ws_restore
+                _fid_r = int(_item.get("finding_id") or 0)
+                _pid_r = str(_item.get("proof_id") or "")
+                if not _fid_r:
+                    continue
+                await _ws_restore.record_state(
+                    st, task_id, subject=f"finding:{_fid_r}",
+                    predicate="finding_state",
+                    value=f"verified/{_pid_r or 'proof'}"[:180], status="active",
+                    evidence_refs=([f"finding:{_fid_r}"]
+                                   + ([f"proof:{_pid_r}"] if _pid_r else [])),
+                    source=f"proof:{_pid_r or 'restore'}", confidence=0.9,
+                    authority=_ws_restore.AUTHORITY_PROOF, entity_kind="finding")
         return {"task_id": task_id, "chain_length": len(chain),
                 "restored": restored, "candidates": candidates,
-                "reopened_intents": reopened}
+                "reopened_intents": reopened,
+                "verify_reconciled": verify_reconciled}
     finally:
         await st.close()
 

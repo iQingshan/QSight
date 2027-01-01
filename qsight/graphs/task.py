@@ -5085,8 +5085,61 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             with contextlib.suppress(Exception):
                 from qsight.core import replan_recovery as _rr
 
-                _rec = await _rr.recover_from_zero_dispatch(
-                    store, settings, task_id, goal=goal, reason=_why_zero)
+            async def _recover_zero_dispatch() -> dict[str, Any]:
+                # 先回收失联的 running（fenced）：stale → open/cancelled，live 不动。
+                with contextlib.suppress(Exception):
+                    from qsight.core import control_plane as _cp_rec
+
+                    await _cp_rec.requeue_stale_running(store, task_id)
+                if _rr is None:
+                    return {}
+                with contextlib.suppress(Exception):
+                    out = await _rr.recover_from_zero_dispatch(
+                        store, settings, task_id, goal=goal, reason=_why_zero)
+                    if isinstance(out, dict):
+                        return out
+                return {}
+
+            _rec = await _recover_zero_dispatch()
+            # wait_running：running 意图仍存活 = 在途工作，不是恢复失败。
+            # 有界等待其完成/变 stale（期间继续回收失效 claim）；仍存活就回 plan
+            # 续等（计数不增、绝不写 unrecoverable），全部回收则继续正常恢复。
+            _wait_live = 0
+            _wait_rounds = 0
+            while str(_rec.get("action") or "") == "wait_running" and _wait_rounds < 2:
+                _wait_rounds += 1
+                _wait: dict[str, Any] = {}
+                if _rr is not None:
+                    with contextlib.suppress(Exception):
+                        _wait = await _rr.wait_for_running(
+                            store, task_id,
+                            max_wait_s=getattr(settings, "wait_running_max_s", 3.0),
+                            poll_s=getattr(settings, "wait_running_poll_s", 0.5))
+                if "running" in _wait:
+                    _live = int(_wait.get("running") or 0)
+                else:
+                    # 等待器不可用/失败：保守按恢复结果判断是否仍有在途意图。
+                    _live = int(_rec.get("running") or 0)
+                if _live > 0:
+                    _wait_live = _live
+                    break
+                # running 已全部回收 → 继续正常恢复（此时通常能派单或做有界重试）。
+                _rec = await _recover_zero_dispatch()
+            if _wait_live > 0:
+                note = (note + f"；running 意图仍在执行（{_wait_live} 条），"
+                        "有界等待后回 plan 续等（不计失败）").strip("；")
+                with contextlib.suppress(Exception):
+                    await store.add_activity(
+                        task_id, 0, 0, "system", "wait_running：等待在途意图回收",
+                        f"{_why_zero} → {_wait_live} 条 running 仍存活；"
+                        "有界等待后回 plan 继续等待，不计入 needs_replan 失败次数、不写终态。",
+                        kind="system")
+                return {"plan": [], "done": False, "terminal": "",
+                        "needs_replan": True, "replan_streak": _replan_streak,
+                        "plan_note": note, "round": rnd, "intents": [],
+                        "recovery_action": "wait_running",
+                        "wait_running": _wait_live,
+                        "mainline_reset": False}
             _rec_items = [dict(i) for i in (_rec.get("items") or [])
                           if isinstance(i, dict) and int(i.get("id") or 0) > 0]
             if _rec_items:
@@ -5121,6 +5174,21 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 _replan_streak = int(_dec.get("replan_streak") or 0)
                 _mainline_reset = bool(_dec.get("reset"))
                 if _dec.get("action") != "unrecoverable":
+                    if _dec.get("action") == "wait_running":
+                        note = (note + "；running 意图仍在执行，回 plan 续等"
+                                "（不计失败、不写终态）").strip("；")
+                        with contextlib.suppress(Exception):
+                            await store.add_activity(
+                                task_id, 0, 0, "system",
+                                "wait_running：等待在途意图回收",
+                                f"{_why_zero} → 恢复动作=wait_running；仍无可用意图但 running "
+                                "尚未回收，回 plan 续等，不计入 needs_replan 失败次数。",
+                                kind="system")
+                        return {"plan": [], "done": False, "terminal": "",
+                                "needs_replan": True, "replan_streak": _replan_streak,
+                                "plan_note": note, "round": rnd, "intents": [],
+                                "recovery_action": "wait_running",
+                                "mainline_reset": False}
                     if _mainline_reset:
                         note = (note + "；主线已耗尽 → 自动换线并重置 needs_replan 计数，"
                                 "回 plan 继续（不计入 unrecoverable 重试）").strip("；")
@@ -5256,7 +5324,9 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
             if _ep and int(_ep["a"] or 0) > 0 and int(_ep["f"] or 0) == 0:
                 await _bb.publish(store, task_id,
                                   "先把这台主机的入口清单取回来（discover_endpoints + 首页/JS 指纹），"
-                                  "再谈打参数", priority=72, detail="discovery_gate")
+                                  "再谈打参数", priority=72, detail="discovery_gate",
+                                  managed=True,
+                                  payload_hint={"technique": "discover_endpoints"})
                 await store.add_activity(task_id, 0, 0, "planner", "补位前先补清单",
                                          "还没有端点事实 → 先取清单再领活", kind="planner")
 
@@ -6043,7 +6113,8 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 from qsight.core import control_plane as _cp_work
 
                 _cp_res = await _cp_work.claim_attempt(
-                    store, task_id, iid, worker=f"w{iid}", lease_s=900)
+                    store, task_id, iid, worker=f"w{iid}", lease_s=900,
+                    mark_running=True)
                 if not _cp_res.get("ok"):
                     with contextlib.suppress(Exception):
                         await store.add_activity(

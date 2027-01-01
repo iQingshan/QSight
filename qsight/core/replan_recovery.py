@@ -17,9 +17,14 @@ planner 本轮没有可派发意图时，不把它当终态，而是按"主线 �
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import time
 from typing import Any
+
+#: Default bounded wait when zero-dispatch meets still-live running intents.
+WAIT_RUNNING_MAX_S = 3.0
+WAIT_RUNNING_POLL_S = 0.5
 
 
 def _candidate_first(cands: Any) -> dict[str, Any]:
@@ -73,6 +78,57 @@ async def _running_intents(store: Any, task_id: str) -> int:
             " AND kind='intent' AND state='running'", (task_id,))
         return int((row or {"c": 0})["c"] or 0)
     return 0
+
+
+async def wait_for_running(
+    store: Any,
+    task_id: Any,
+    *,
+    max_wait_s: Any = WAIT_RUNNING_MAX_S,
+    poll_s: Any = WAIT_RUNNING_POLL_S,
+) -> dict[str, Any]:
+    """Bounded wait for live running intents to finish or turn stale.
+
+    A zero-dispatch round with still-running intents is in-flight work, not a
+    recovery failure.  Poll for a bounded time; on each tick reclaim claims
+    whose lease already expired (``requeue_stale_running``) so an orphaned
+    running intent becomes ``open``/``cancelled`` instead of blocking forever.
+    Returns ``{"running", "waited_s", "requeued", "cancelled"}``; ``running``
+    is the count still live when the wait ended (0 means recovery may proceed).
+    """
+    tid = str(task_id or "")
+    try:
+        budget = max(0.0, float(max_wait_s))
+    except (TypeError, ValueError):
+        budget = float(WAIT_RUNNING_MAX_S)
+    try:
+        poll = max(0.01, float(poll_s))
+    except (TypeError, ValueError):
+        poll = float(WAIT_RUNNING_POLL_S)
+    started = time.monotonic()
+    requeued: list[int] = []
+    cancelled: list[int] = []
+    running = await _running_intents(store, tid)
+    while running > 0:
+        elapsed = time.monotonic() - started
+        remaining = budget - elapsed
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(poll, remaining))
+        with contextlib.suppress(Exception):
+            from qsight.core import control_plane as _cp
+
+            rec = await _cp.requeue_stale_running(store, tid)
+            if isinstance(rec, dict):
+                requeued.extend(int(x) for x in (rec.get("requeued") or []))
+                cancelled.extend(int(x) for x in (rec.get("cancelled") or []))
+        running = await _running_intents(store, tid)
+    return {
+        "running": running,
+        "waited_s": round(time.monotonic() - started, 3),
+        "requeued": requeued,
+        "cancelled": cancelled,
+    }
 
 
 async def recover_from_zero_dispatch(
@@ -352,9 +408,11 @@ def decide_after_zero_dispatch(
     recovered_items: Any = 0,
     possible: Any = True,
 ) -> dict[str, Any]:
-    """根据恢复结果决定本轮 0 派发的去向：dispatch / retry / unrecoverable。
+    """根据恢复结果决定本轮 0 派发的去向：dispatch / wait / retry / unrecoverable。
 
     * 恢复出了可派发意图 → ``dispatch``，计数清零；
+    * 仍有 running 意图存活 → ``wait_running``：这是有在途工作，不是恢复失败，
+      失败计数保持不变（不累加、不返回 unrecoverable）；
     * 本轮做过**结构性恢复**（耗尽主线换线 / 新建主线）→ 本轮不计失败，计数清零后
       ``retry``：主线耗尽不是「恢复失败」，不能靠累加 needs_replan 把它推进
       unrecoverable；
@@ -382,6 +440,9 @@ def decide_after_zero_dispatch(
     if n_items > 0:
         return {"action": "dispatch", "replan_streak": 0, "reset": reset,
                 "recovered": True, "reason": "recovered_dispatch"}
+    if str(rec.get("action") or "") == "wait_running":
+        return {"action": "wait_running", "replan_streak": streak, "reset": False,
+                "recovered": True, "reason": "wait_running"}
     if reset:
         return {"action": "retry", "replan_streak": 0, "reset": True,
                 "recovered": False, "reason": "mainline_reset"}

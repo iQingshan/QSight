@@ -105,7 +105,9 @@ def track(ctx: Any, url: str, text: str) -> str:
                 _spawn(_bb.publish(
                     ctx.store, ctx.task_id,
                     f"读取 job {jid} 的终态结果（status={status}）并提取 flag",
-                    priority=90, detail=f"job={jid}"))
+                    priority=90, detail=f"job={jid}", managed=True,
+                    payload_hint={"technique": "job_result",
+                                  "object_ids": [f"job:{jid}"]}))
             book.pop(jid, None)
             return (f"\n\n[job 结束] `{jid}` 已是终态 `{status}` —— 结果就在返回里，"
                     "现在就该把 flag/数据取出来并 `submit_flag`，不要再上传同一份载荷。")

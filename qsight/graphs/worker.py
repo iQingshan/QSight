@@ -646,6 +646,17 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
                 if isinstance(_np, dict):
                     _payload.update({k: v for k, v in _np.items()
                                      if v not in (None, "", [], {})})
+        # task-40：意图 payload 是否显式给出角色选择（role/specialist/
+        # role_specialist）。toolkit.finish_intent 只对**推断**出来的 api_tester
+        # 跳过 required-tool 门禁；显式 api_tester 以及缺省该字段的旧 fixture
+        # 仍走原门禁。每次 prepare 都重算，避免复用 ctx 时残留上一意图的值。
+        _explicit_role = ""
+        for _rk in ("role", "specialist", "role_specialist"):
+            _rv = _payload.get(_rk)
+            if isinstance(_rv, str) and _rv.strip():
+                _explicit_role = _rv.strip()
+                break
+        ctx.extra["role_explicit"] = bool(_explicit_role)
         _done_when = str(_payload.get("done_when") or "").strip()
         _criterion = (f"\n\n## 本意图的判据（写清楚了才算完成）\n{_done_when}"
                       "\n达不到就如实写 blocked_by，不要用 done=true 表达\"我试过了\"。"
@@ -1144,7 +1155,12 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
         # task-6：角色门禁要求结束前至少调用一次本角色专用工具（否则 finish_intent 会被
         # 退回）。这里把同一份 required_tools 提前写进 system prompt（每意图最多一次），
         # 减少第一次收口被整轮退回；门禁本身仍是每意图最多提醒一次。
-        if _role and _role != "worker":
+        # 推断出的 api_tester 已跳过 finish 门禁，不再用「必须调用」提示倒逼
+        # probe_api；显式 api_tester 与其它角色仍保留该提前提示。
+        _role_gate_applies = not (
+            _role == "api_tester"
+            and not bool((getattr(ctx, "extra", None) or {}).get("role_explicit", True)))
+        if _role and _role != "worker" and _role_gate_applies:
             with contextlib.suppress(Exception):
                 from qsight.core import roles as _roles_need
 

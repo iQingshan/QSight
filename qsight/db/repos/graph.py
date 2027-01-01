@@ -116,13 +116,20 @@ class GraphRepo(StoreBase):
                        state: str = "open", payload: dict | None = None, worker: str = "") -> int:
         ts = now()
         async with self._write_lock:
-            cur = await self.db.execute(
-                "INSERT INTO exploration_nodes(task_id,kind,state,summary,detail,payload,worker,"
-                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                (task_id, kind, state, summary, detail, _dumps(payload or {}), worker, ts, ts),
-            )
-            await self.db.commit()
-            return int(cur.lastrowid or 0)
+            try:
+                cur = await self.db.execute(
+                    "INSERT INTO exploration_nodes(task_id,kind,state,summary,detail,payload,worker,"
+                    "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (task_id, kind, state, summary, detail, _dumps(payload or {}), worker, ts, ts),
+                )
+                await self.db.commit()
+                return int(cur.lastrowid or 0)
+            except sqlite3.IntegrityError:
+                # Leave the shared write connection clean for the caller's
+                # race fallback (unique (task,question,action) index).
+                with contextlib.suppress(Exception):
+                    await self.db.rollback()
+                raise
     async def get_node(self, node_id: int) -> dict:
         row = await self._fetchone("SELECT * FROM exploration_nodes WHERE id=?", (node_id,))
         if not row:
@@ -566,6 +573,7 @@ class GraphRepo(StoreBase):
         # existing intent instead of creating a second node.
         # ------------------------------------------------------------------ #
         _cp_fields: dict[str, Any] = {}
+        _cp_question_key = ""
         _cp_action_key = ""
         _cp_dup_id = 0
         if _state != "blocked":
@@ -573,6 +581,8 @@ class GraphRepo(StoreBase):
                 from qsight.core import control_plane as _cp
 
                 _ident = _cp.compute_identity(summary, _hint, technique=technique)
+                _cp_question_key = str(
+                    _hint.get("question_key") or _ident.get("question_key") or "")
                 _cp_action_key = str(_hint.get("action_key") or _ident.get("action_key") or "")
                 # Generic "think about it" intents (no target/path/parameter/body/
                 # object) all share the degenerate action_key `act|global|GET|-|-|
@@ -593,7 +603,8 @@ class GraphRepo(StoreBase):
                     ))
                 if _cp_action_key and _action_specific:
                     _cp_dup_id = int(await _cp.active_action_intent(
-                        self, task_id, _cp_action_key) or 0)
+                        self, task_id, _cp_action_key,
+                        question_key=_cp_question_key) or 0)
                 if not _cp_dup_id:
                     await _cp.ensure_question(self, task_id, _ident, summary)
                     # Explicit planner values win; otherwise attach canonical ones.
@@ -610,23 +621,41 @@ class GraphRepo(StoreBase):
                     f"（{_cp_action_key[:160]}）→ 复用已有意图，不新建",
                     kind="system")
             return int(_cp_dup_id)
-        nid = await self.add_node(
-            task_id, "intent", summary, state=_state, detail=_why_txt,
-            payload={**_hint,
-                     "asset_ids": asset_ids, "parents": parents or [],
-                     "parent_intent": int(parent_intent or 0),
-                     "depends_on": list(depends_on or []),
-                     "goal_id": int(goal_id or 0),
-                     "technique": str(technique or "")[:60],
-                     **_churn_payload,
-                     **_cp_fields,
-                     # 拦截原因结构化落库（docs/193 P0-2）：旧实现只写 detail 自然语言，
-                     # payload 里没有任何可归因字段 → 450 条 blocked 无法统计、无法复活、
-                     # 也无法在下一轮 plan 时把"被写法拦掉"的意图自动放回来。
-                     **({"blocked_reason": _why_txt[:400],
-                         "blocked_kind": _blocked_kind}
-                        if _state == "blocked" else {})},
-        )
+        _node_payload = {**_hint,
+                         "asset_ids": asset_ids, "parents": parents or [],
+                         "parent_intent": int(parent_intent or 0),
+                         "depends_on": list(depends_on or []),
+                         "goal_id": int(goal_id or 0),
+                         "technique": str(technique or "")[:60],
+                         **_churn_payload,
+                         **_cp_fields,
+                         # 拦截原因结构化落库（docs/193 P0-2）：旧实现只写 detail 自然语言，
+                         # payload 里没有任何可归因字段 → 450 条 blocked 无法统计、无法复活、
+                         # 也无法在下一轮 plan 时把"被写法拦掉"的意图自动放回来。
+                         **({"blocked_reason": _why_txt[:400],
+                             "blocked_kind": _blocked_kind}
+                            if _state == "blocked" else {})}
+        try:
+            nid = await self.add_node(
+                task_id, "intent", summary, state=_state, detail=_why_txt,
+                payload=_node_payload,
+            )
+        except sqlite3.IntegrityError:
+            # Another process won the (task, question, action) race.  The
+            # partial unique index is the cross-process arbiter.
+            if _cp_action_key:
+                _existing = int(await _cp.active_action_intent(
+                    self, task_id, _cp_action_key,
+                    question_key=_cp_question_key) or 0)
+                if _existing:
+                    with contextlib.suppress(Exception):
+                        await self.add_activity(
+                            task_id, _existing, 0, "system", "动作重复合并",
+                            f"「{str(summary)[:120]}」与意图 #{_existing} 是同一动作"
+                            f"（{_cp_action_key[:160]}）→ 复用已有意图，不新建",
+                            kind="system")
+                    return _existing
+            raise
         for pid in parents or []:
             await self.add_edge(task_id, pid, nid, "derived_from")
         for aid in asset_ids:

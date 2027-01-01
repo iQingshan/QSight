@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -60,6 +61,207 @@ def _apply_live_token_used(items: list[dict], totals: dict[str, int]) -> None:
         tid = str(item.get("id") or "")
         if tid in (totals or {}):
             item["token_used"] = int(totals[tid])
+
+
+# --------------------------------------------------------------------------- #
+# 问题 / 尝试 control-plane read model
+# --------------------------------------------------------------------------- #
+
+_CLAIM_TOKEN_PREFIX_LEN = 6
+_QUESTION_SUMMARY_LIMIT = 280
+_QUESTION_TEXT_LIMIT = 240
+_QUESTION_REASON_LIMIT = 200
+_ATTEMPT_INTENTS_PER_QUESTION = 12
+
+
+def _question_clip(raw: Any, limit: int) -> str:
+    text = " ".join(str(raw or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _question_token_prefix(raw: Any) -> str:
+    """只外发 claim token 的短前缀；完整 token 永不进入任何响应。"""
+    return str(raw or "")[:_CLAIM_TOKEN_PREFIX_LEN]
+
+
+def _question_iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(ts or 0)))
+
+
+def _question_payload(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        got = json.loads(raw or "{}")
+    except Exception:  # noqa: BLE001
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _question_flag(raw: Any) -> bool:
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(raw)
+
+
+def _question_lease(raw: Any, now: float) -> dict[str, Any]:
+    try:
+        until = float(raw or 0)
+    except (TypeError, ValueError):
+        until = 0.0
+    return {
+        "lease_until": until,
+        "lease_remaining_s": max(0, int(round(until - now))) if until > now else 0,
+        "lease_alive": bool(until > now),
+    }
+
+
+def _question_attempt_cancel(attempt_status: Any, cancel_requested: Any,
+                             resolved_self: Any, intent_state: Any,
+                             question_status: Any) -> tuple[bool, bool, bool]:
+    """Return (resolved_self, cancel_requested, superseded) for one attempt.
+
+    A normal attempt that finished (done/failed) *before* the question was later
+    resolved is history, not a superseded attempt.  A queued/running attempt that
+    was still open when the question resolved is superseded.
+    """
+    resolved = _question_flag(resolved_self)
+    cancel = bool(
+        _question_flag(cancel_requested) or str(attempt_status or "") == "superseded")
+    finished_ok = str(intent_state or "") in ("done", "completed", "failed") and not cancel
+    superseded = bool(
+        cancel
+        or (str(question_status or "") == "resolved" and not resolved and not finished_ok))
+    return resolved, cancel, superseded
+
+
+async def _question_rows(store: Any, sql: str,
+                         args: tuple[Any, ...]) -> tuple[list[dict[str, Any]], bool]:
+    """Read one control-plane table; missing table / read error -> empty + False."""
+    try:
+        rows = await store._fetchall(sql, args)
+        return [dict(r) for r in (rows or [])], True
+    except Exception:  # noqa: BLE001 - legacy DB without control-plane tables
+        return [], False
+
+
+async def _question_intents(store: Any, task_id: str,
+                            intent_ids: set[int]) -> dict[int, dict[str, Any]]:
+    """Summary/state/worker + selected payload flags for intents holding claims."""
+    out: dict[int, dict[str, Any]] = {}
+    ids = sorted(i for i in intent_ids if i)
+    for start in range(0, len(ids), 400):
+        chunk = ids[start:start + 400]
+        marks = ",".join("?" for _ in chunk)
+        with contextlib.suppress(Exception):
+            rows = await store._fetchall(
+                "SELECT id,state,summary,worker,payload FROM exploration_nodes"
+                f" WHERE task_id=? AND id IN ({marks})", (task_id, *chunk)) or []
+            for r in rows:
+                d = dict(r)
+                out[int(d.get("id") or 0)] = {
+                    "summary": _question_clip(d.get("summary"), _QUESTION_SUMMARY_LIMIT),
+                    "state": str(d.get("state") or ""),
+                    "worker": str(d.get("worker") or ""),
+                    "payload": _question_payload(d.get("payload")),
+                }
+    return out
+
+
+async def _question_attempt_intents(
+        store: Any, task_id: str, questions: list[dict[str, Any]],
+        claimed_ids: set[int]) -> tuple[list[dict[str, Any]], int, int]:
+    """Intents attached to these questions that do NOT currently hold an attempt claim.
+
+    ``attempt_claims`` only has rows while a lease is held.  Queued (open) attempts,
+    finished/failed attempts and attempts cancelled/superseded when another attempt
+    resolved the question would otherwise vanish from the board.  SQL selects only
+    the few payload flags needed (never the full payload / claim token).
+    """
+    by_key = {str(q.get("question_key") or ""): q for q in questions}
+    keys = sorted(k for k in by_key if k)
+    if not keys:
+        return [], 0, 0
+    raw: list[dict[str, Any]] = []
+    for start in range(0, len(keys), 200):
+        chunk = keys[start:start + 200]
+        marks = ",".join("?" for _ in chunk)
+        with contextlib.suppress(Exception):
+            rows = await store._fetchall(
+                "SELECT id,state,summary,worker,created_at,updated_at,"
+                " json_extract(payload,'$.question_key') AS qkey,"
+                " json_extract(payload,'$.cancel_requested') AS cancel_requested,"
+                " json_extract(payload,'$.attempt_status') AS attempt_status,"
+                " json_extract(payload,'$.cancel_reason') AS cancel_reason,"
+                " json_extract(payload,'$.superseded_by') AS superseded_by,"
+                " json_extract(payload,'$.question_resolved_by_self') AS resolved_self,"
+                " json_extract(payload,'$.claim_released') AS claim_released"
+                " FROM exploration_nodes WHERE task_id=? AND kind='intent'"
+                f" AND json_extract(payload,'$.question_key') IN ({marks})"
+                " ORDER BY id DESC", (task_id, *chunk)) or []
+            raw.extend(dict(r) for r in rows)
+    items: list[dict[str, Any]] = []
+    for r in raw:
+        iid = int(r.get("id") or 0)
+        if not iid or iid in claimed_ids:
+            continue
+        qkey = str(r.get("qkey") or "")
+        q = by_key.get(qkey)
+        if q is None:
+            continue
+        qstatus = str(q.get("status") or "open")
+        state = str(r.get("state") or "")
+        resolved_self, cancel_requested, superseded = _question_attempt_cancel(
+            r.get("attempt_status"), r.get("cancel_requested"),
+            r.get("resolved_self"), state, qstatus)
+        if superseded:
+            attempt_state = "superseded"
+        elif qstatus == "resolved" and resolved_self:
+            attempt_state = "finished"
+        elif state in ("done", "completed"):
+            attempt_state = "finished"
+        elif state == "failed":
+            attempt_state = "failed"
+        elif state == "cancelled":
+            attempt_state = "cancelled"
+        elif state == "open":
+            attempt_state = "queued"
+        elif state in ("running", "active", "paused"):
+            attempt_state = "no_lease"
+        else:
+            attempt_state = "inactive"
+        items.append({
+            "task_id": task_id,
+            "question_key": qkey,
+            "intent_id": iid,
+            "intent_summary": _question_clip(r.get("summary"), _QUESTION_SUMMARY_LIMIT),
+            "intent_state": state,
+            "intent_worker": str(r.get("worker") or ""),
+            "attempt_state": attempt_state,
+            "cancel_requested": bool(cancel_requested),
+            "superseded": bool(superseded),
+            "attempt_status": str(r.get("attempt_status") or ""),
+            "cancel_reason": _question_clip(r.get("cancel_reason"), _QUESTION_REASON_LIMIT),
+            "superseded_by": _question_clip(r.get("superseded_by"), _QUESTION_REASON_LIMIT),
+            "resolved_self": bool(resolved_self),
+            "claim_released": _question_flag(r.get("claim_released")),
+            "created_at": str(r.get("created_at") or ""),
+            "updated_at": str(r.get("updated_at") or ""),
+        })
+    items.sort(key=lambda it: (-int(it["intent_id"]), str(it["question_key"])))
+    total = len(items)
+    queued = sum(1 for it in items if it["attempt_state"] == "queued")
+    kept: list[dict[str, Any]] = []
+    per_key: dict[str, int] = {}
+    for it in items:
+        key = str(it["question_key"])
+        if per_key.get(key, 0) >= _ATTEMPT_INTENTS_PER_QUESTION:
+            continue
+        per_key[key] = per_key.get(key, 0) + 1
+        kept.append(it)
+    return kept, total, queued
 
 
 @router.post("")
@@ -257,6 +459,207 @@ async def activity(task_id: str, request: Request, after_seq: int = 0, limit: in
     else:
         items = await store.list_activity(task_id, after_seq=after_seq, limit=limit)
     return {"items": items, "last_seq": items[-1]["seq"] if items else after_seq}
+
+
+@router.get("/{task_id}/questions")
+async def task_questions(task_id: str, request: Request) -> dict[str, Any]:
+    """问题 / 尝试只读面板：问题、尝试租约、排队/历史尝试、动作租约、等待者、对象锁与计数。
+
+    - 只读；任务已结束（done / failed / stopped）时同样可读；
+    - 旧库没有 control-plane 表时返回空数组 + ``available=false``，不抛 500；
+    - 完整 ``claim_token`` 永不外发，只给 6 位前缀（租约以 owner/lease 为准）。
+    """
+    store = request.app.state.store
+    task = await store.get_task(task_id)
+    now = time.time()
+    from qsight.core import control_plane as _cp
+
+    available = True
+    try:
+        raw_questions = await _cp.list_questions(store, task_id)
+        questions = [dict(q) for q in (raw_questions or []) if q is not None]
+    except Exception:  # noqa: BLE001 - control-plane tables may be absent in old DBs
+        questions = []
+        available = False
+    for q in questions:
+        q["status"] = str(q.get("status") or "open")
+        if not isinstance(q.get("expected_assertions"), list):
+            q["expected_assertions"] = []
+    q_by_key = {str(q.get("question_key") or ""): q for q in questions}
+
+    raw_attempts, ok_attempts = await _question_rows(
+        store,
+        "SELECT * FROM attempt_claims WHERE task_id=?"
+        " ORDER BY question_key, slot, intent_id", (task_id,))
+    raw_actions, ok_actions = await _question_rows(
+        store, "SELECT * FROM action_claims WHERE task_id=? ORDER BY action_key", (task_id,))
+    raw_locks, ok_locks = await _question_rows(
+        store, "SELECT * FROM object_locks WHERE task_id=? ORDER BY object_key", (task_id,))
+    raw_waiters, ok_waiters = await _question_rows(
+        store,
+        "SELECT * FROM action_waiters WHERE task_id=? ORDER BY action_key, question_key",
+        (task_id,))
+    if not (ok_attempts and ok_actions and ok_locks and ok_waiters):
+        available = False
+
+    intent_ids = {
+        int(r.get("intent_id") or 0)
+        for r in raw_attempts + raw_actions + raw_locks + raw_waiters
+    }
+    intent_ids.discard(0)
+    intent_meta = await _question_intents(store, task_id, intent_ids)
+
+    def _meta(iid: Any) -> dict[str, Any]:
+        return intent_meta.get(int(iid or 0)) or {}
+
+    claimed_ids: set[int] = set()
+    attempts: list[dict[str, Any]] = []
+    for r in raw_attempts:
+        iid = int(r.get("intent_id") or 0)
+        claimed_ids.add(iid)
+        m = _meta(iid)
+        p = m.get("payload") or {}
+        qkey = str(r.get("question_key") or "")
+        qstatus = str((q_by_key.get(qkey) or {}).get("status") or "open")
+        lease = _question_lease(r.get("lease_until"), now)
+        resolved_self, cancel_requested, superseded = _question_attempt_cancel(
+            p.get("attempt_status"), p.get("cancel_requested"),
+            p.get("question_resolved_by_self"), m.get("state"), qstatus)
+        if superseded:
+            attempt_state = "superseded"
+        elif not lease["lease_alive"]:
+            attempt_state = "lease_expired"
+        elif qstatus == "resolved":
+            attempt_state = "resolving"
+        else:
+            attempt_state = "active"
+        attempts.append({
+            **lease,
+            "task_id": task_id,
+            "question_key": qkey,
+            "question_status": qstatus,
+            "intent_id": iid,
+            "slot": int(r.get("slot") or 0),
+            "worker": str(r.get("worker") or ""),
+            "claim_token_prefix": _question_token_prefix(r.get("claim_token")),
+            "created_at": str(r.get("created_at") or ""),
+            "updated_at": str(r.get("updated_at") or ""),
+            "intent_summary": m.get("summary") or "",
+            "intent_state": m.get("state") or "",
+            "intent_worker": m.get("worker") or "",
+            "attempt_state": attempt_state,
+            "cancel_requested": bool(cancel_requested),
+            "superseded": bool(superseded),
+            "attempt_status": str(p.get("attempt_status") or ""),
+            "cancel_reason": _question_clip(p.get("cancel_reason"), _QUESTION_REASON_LIMIT),
+            "superseded_by": _question_clip(p.get("superseded_by"), _QUESTION_REASON_LIMIT),
+            "resolved_self": bool(resolved_self),
+        })
+
+    action_claims: list[dict[str, Any]] = []
+    for r in raw_actions:
+        iid = int(r.get("intent_id") or 0)
+        m = _meta(iid)
+        p = m.get("payload") or {}
+        qkey = str(p.get("question_key") or "")
+        qstatus = str((q_by_key.get(qkey) or {}).get("status") or "")
+        lease = _question_lease(r.get("lease_until"), now)
+        resolved_self, cancel_requested, superseded = _question_attempt_cancel(
+            p.get("attempt_status"), p.get("cancel_requested"),
+            p.get("question_resolved_by_self"), m.get("state"), qstatus)
+        action_claims.append({
+            **lease,
+            "task_id": task_id,
+            "action_key": str(r.get("action_key") or ""),
+            "intent_id": iid,
+            "worker": m.get("worker") or "",
+            "claim_token_prefix": _question_token_prefix(r.get("claim_token")),
+            "created_at": str(r.get("created_at") or ""),
+            "updated_at": str(r.get("updated_at") or ""),
+            "intent_summary": m.get("summary") or "",
+            "intent_state": m.get("state") or "",
+            "intent_worker": m.get("worker") or "",
+            "question_key": qkey,
+            "question_status": qstatus,
+            "cancel_requested": bool(cancel_requested),
+            "superseded": bool(superseded),
+        })
+
+    object_locks: list[dict[str, Any]] = []
+    for r in raw_locks:
+        iid = int(r.get("intent_id") or 0)
+        m = _meta(iid)
+        p = m.get("payload") or {}
+        lease = _question_lease(r.get("lease_until"), now)
+        object_locks.append({
+            **lease,
+            "task_id": task_id,
+            "object_key": str(r.get("object_key") or ""),
+            "intent_id": iid,
+            "worker": m.get("worker") or "",
+            "claim_token_prefix": _question_token_prefix(r.get("claim_token")),
+            "created_at": str(r.get("created_at") or ""),
+            "updated_at": str(r.get("updated_at") or ""),
+            "intent_summary": m.get("summary") or "",
+            "intent_state": m.get("state") or "",
+            "intent_worker": m.get("worker") or "",
+            "action_key": str(p.get("action_key") or ""),
+            "question_key": str(p.get("question_key") or ""),
+        })
+
+    action_waiters: list[dict[str, Any]] = []
+    for r in raw_waiters:
+        iid = int(r.get("intent_id") or 0)
+        m = _meta(iid)
+        qkey = str(r.get("question_key") or "")
+        q = q_by_key.get(qkey) or {}
+        action_waiters.append({
+            "task_id": task_id,
+            "action_key": str(r.get("action_key") or ""),
+            "question_key": qkey,
+            "intent_id": iid,
+            "created_at": str(r.get("created_at") or ""),
+            "intent_summary": m.get("summary") or "",
+            "intent_state": m.get("state") or "",
+            "intent_worker": m.get("worker") or "",
+            "question_status": str(q.get("status") or ""),
+            "question_text": _question_clip(q.get("question_text"), _QUESTION_TEXT_LIMIT),
+        })
+
+    attempt_intents, intents_total, queued = await _question_attempt_intents(
+        store, task_id, questions, claimed_ids)
+
+    open_n = sum(1 for q in questions if str(q.get("status") or "open") == "open")
+    resolved_n = sum(1 for q in questions if str(q.get("status") or "") == "resolved")
+    counts = {
+        "questions": len(questions),
+        "open": open_n,
+        "resolved": resolved_n,
+        "other": max(0, len(questions) - open_n - resolved_n),
+        "attempts": len(attempts),
+        "active_attempts": sum(
+            1 for a in attempts if a.get("attempt_state") in ("active", "resolving")),
+        "queued_attempts": int(queued),
+        "attempt_intents": len(attempt_intents),
+        "attempt_intents_total": int(intents_total),
+        "action_claims": len(action_claims),
+        "action_waiters": len(action_waiters),
+        "object_locks": len(object_locks),
+    }
+    return {
+        "task_id": task_id,
+        "task_status": str(task.get("status") or ""),
+        "available": bool(available),
+        "generated_at": _question_iso(now),
+        "server_time": now,
+        "questions": questions,
+        "attempt_claims": attempts,
+        "attempt_intents": attempt_intents,
+        "action_claims": action_claims,
+        "action_waiters": action_waiters,
+        "object_locks": object_locks,
+        "counts": counts,
+    }
 
 
 @router.get("/{task_id}/events")
