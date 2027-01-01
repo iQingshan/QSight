@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "1f83d70bb9ec063a6be913d9ccbc1f51032098ba39cf01314c79f91d905b9ea6",
+      "size": 4796
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "tech-stack-playbooks",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "a0a6658e5bc65d1384a69eb0ecfdb5ce6e893a40ab86388a1b300d6b5a77bc55",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

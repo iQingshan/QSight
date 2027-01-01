@@ -1,0 +1,63 @@
+{
+  "file_count": 10,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "301fd0cacc93ef7e6df86f8502514f38674cb2c58113ff9ba9455ac0e8d7d1bd",
+      "size": 13007
+    },
+    {
+      "path": "references/element-attributes.md",
+      "sha256": "f9ccaf85f43b7fa522a48ece60e3f18f10d43cb509ebd48a010eefbd0cd4f47a",
+      "size": 688
+    },
+    {
+      "path": "references/playwright-tests.md",
+      "sha256": "8da5c537cf6335c1e7590d5418b9a68c9007fd5851aa58331530e09f6ec06b78",
+      "size": 1729
+    },
+    {
+      "path": "references/request-mocking.md",
+      "sha256": "f1f6e6360309394bd457e1a9f78a66b1abd016a29d463a1e1215f168458a6fcd",
+      "size": 2269
+    },
+    {
+      "path": "references/running-code.md",
+      "sha256": "511fab7eab47171768d9f73048febe99fcbf6c7d9311984f9abeb2759ae47c07",
+      "size": 5883
+    },
+    {
+      "path": "references/session-management.md",
+      "sha256": "32727436c51ca8a105eeabf8db958e4483acb23dd7f6ac4ceade16f26e940b5b",
+      "size": 5896
+    },
+    {
+      "path": "references/storage-state.md",
+      "sha256": "463a013d7f895773235f324c3adeaa261426269e5c55b194e64fa81ccb12bd79",
+      "size": 5473
+    },
+    {
+      "path": "references/test-generation.md",
+      "sha256": "15f1185a3ffd28a004fdcc41cd89442a1ce942dca06d878e3c6485f9d76ce937",
+      "size": 16547
+    },
+    {
+      "path": "references/tracing.md",
+      "sha256": "678d3e9ad0d03349315cb0a097905e3708530d8e03d66f33a2040a7b6b8b44a8",
+      "size": 3579
+    },
+    {
+      "path": "references/video-recording.md",
+      "sha256": "3eeb4634a62101ea5659f084439f48e8131748524d71d0eaf95bc0b2fa758096",
+      "size": 5530
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "playwright-cli",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "1177f684a0a5dc7b9ebb6f7b254c519fac9b2e98697f6d776533c2fd1253d423",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

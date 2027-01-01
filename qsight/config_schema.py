@@ -510,6 +510,23 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         effect_note="每次 bash 读取；但进程环境变量 QS_TASK_SANDBOX 非空时环境变量优先，PUT 无法覆盖。",
     ),
     _spec(
+        "approval_wait_operator", group="security", label="旧审批通道等待操作员", type="bool",
+        description="开启后 tools_approval._ask 不再无人值守自动放行，而是等待操作员在审批中心决定；超时按拒绝处理。",
+        effect="new_task", confirm=True,
+        effect_note="Runner 创建 ToolContext 时快照；已有任务不回溯。默认关以保持旧语义。",
+    ),
+    _spec(
+        "approval_wait_timeout_s", group="security", label="旧审批通道等待超时", type="int",
+        description="approval_wait_operator 开启时，单次等待操作员决定的上限（秒）；超时自动拒绝。",
+        effect="new_task", min=1, max=600, step=1, unit="秒", advanced=True,
+    ),
+    _spec(
+        "safety_canary_mode", group="security", label="Canary 归属模式", type="enum",
+        description="prefer=显式登记优先、旧命名/来源启发式兜底；strict=只认显式登记表，未登记账号一律走审批。",
+        effect="hot",
+        options=_opts(("prefer", "prefer（登记优先）"), ("strict", "strict（只认登记）")),
+    ),
+    _spec(
         "operator_takeover_enabled", group="security", label="允许操作员接管", type="bool",
         description="关闭后 captcha/SMS/2FA/浏览器人工接管 API 均拒绝；egress 审批不受影响。",
         effect="hot",
@@ -739,6 +756,11 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         min=0, max=12, step=1, unit="条",
     ),
     _spec(
+        "pull_drain_barrier_free", group="frontier", label="Pull-drain 无屏障实验模式", type="bool",
+        description="开启后每轮 fanout 只发一条 work 分支，由 work 内部 pull-drain 续领；work→collect 不再等待并行兄弟分支，但每轮只有一个 work 分支（并发退化）。默认关。",
+        effect="hot", confirm=True,
+    ),
+    _spec(
         "tool_guard_mode", group="frontier", label="统一工具 guard", type="enum",
         description="off=关闭；shadow=记录/审计但不改行为；enforce=按 guard 策略阻断。", effect="hot",
         options=_opts(("off", "off（关闭）"), ("shadow", "shadow（只记录）"), ("enforce", "enforce（阻断）")),
@@ -779,6 +801,11 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         confirm=True,
     ),
     _spec(
+        "proof_gate_shadow", group="frontier", label="证据强门禁灰度观察", type="bool",
+        description="开启后 require_proof_cert / evidence_snapshot_required / strict_goal_evidence 仍执行检查并记录 activity，但失败时不阻断收口；用于切 enforce 前观察误伤。",
+        effect="hot",
+    ),
+    _spec(
         "run_artifact_auto", group="frontier", label="自动导出 Run Artifact", type="bool",
         description="任务结束后自动写可复现 manifest（默认关；手动导出始终可用）。", effect="hot",
     ),
@@ -794,7 +821,7 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
 )
 
 #: 设置页默认只展示这些“关键项”；其余统一归入高级配置，可由“显示全部配置”展开。
-#: 后端校验/API 仍支持全部 100 项，不删减能力，只收敛默认界面。
+#: 后端校验/API 仍支持全部 121 项，不删减能力，只收敛默认界面。
 _BASIC_KEYS = frozenset({
     # 预算（用户最常调整）
     "task_token_budget", "task_max_llm_calls", "task_budget_hard", "task_timeout_s",

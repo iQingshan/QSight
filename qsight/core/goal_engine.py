@@ -803,7 +803,60 @@ async def render(store: Any, task_id: str, *, limit: int = 6) -> str:
     return render_goals(await open_goals(store, task_id), limit=limit)
 
 
+async def task_goals(store: Any, task_id: str) -> list[dict[str, Any]]:
+    """Planner-decomposed ``exploration_nodes(kind='goal')`` as a read model.
+
+    These are the task's strategy goals (proven by ``evidence_for``), distinct
+    from the persistent goal events owned by :mod:`goal_engine`.  The API now
+    exposes both through one unified list so the UI no longer has to guess
+    which "goal" source a page is reading.
+    """
+    out: list[dict[str, Any]] = []
+    try:
+        rows = await store._fetchall(
+            "SELECT id, summary, detail, state, updated_at FROM exploration_nodes"
+            " WHERE task_id=? AND kind='goal' ORDER BY id", (str(task_id or ""),)) or []
+    except Exception:  # noqa: BLE001
+        return out
+    for r in rows:
+        state = "done" if str(r["state"] or "") == "proven" else "open"
+        out.append({
+            "id": f"task:{int(r['id'])}", "task_goal_id": int(r["id"]),
+            "title": str(r["summary"] or "")[:300], "objective": str(r["summary"] or "")[:600],
+            "state": state, "raw_state": str(r["state"] or "open"),
+            "detail": str(r["detail"] or "")[:600], "source": "task_goal",
+            "source_id": f"task:{int(r['id'])}",
+            "owner": "planner", "todos": [], "priority": 0,
+            "updated_at": str(r["updated_at"] or ""),
+        })
+    return out
+
+
+async def unified_summary(store: Any, task_id: str) -> dict[str, Any]:
+    """Single read model over persistent goals + planner strategy goals.
+
+    The two sources remain separately writable (no second scheduler is
+    introduced); only the read/API projection is unified and each row carries
+    ``source`` / ``source_id`` so consumers can tell them apart.
+    """
+    persistent = await goals(store, task_id)
+    for g in persistent:
+        g.setdefault("source", "persistent")
+        g.setdefault("source_id", str(g.get("id") or ""))
+    strategy = await task_goals(store, task_id)
+    unified = list(persistent) + list(strategy)
+    return {
+        "total": len(unified),
+        "open": sum(1 for g in unified
+                    if str(g.get("state") or "open") not in ("done", "closed", "blocked")),
+        "goals": unified,
+        "unified": unified,
+        "persistent": persistent,
+        "task_goals": strategy,
+        "sources": {"persistent": len(persistent), "task_goal": len(strategy)},
+        "source_of_truth": "persistent_goal_events+exploration_goal_nodes",
+    }
+
+
 async def summary(store: Any, task_id: str) -> dict[str, Any]:
-    gs = await goals(store, task_id)
-    return {"total": len(gs), "open": sum(1 for g in gs if str(g.get("state") or "open") not in ("done", "closed", "blocked")),
-            "goals": gs}
+    return await unified_summary(store, task_id)

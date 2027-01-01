@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "60f9d6fb29f230d1c4a89a0ed94ba2bdabe766f2a04d41662dbdec0dc214a877",
+      "size": 1156
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "contract-evm",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "08fe02596f3005d084180c84d3658c392c242e2f653ea93436d30effb93a0d5e",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

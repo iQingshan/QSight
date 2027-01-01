@@ -219,6 +219,30 @@ def _drain_plan_ids(payload: Any) -> set[int]:
     return out
 
 
+def _barrier_free_plan(items: Sequence[dict[str, Any]], settings: Any) -> list[dict[str, Any]]:
+    """Opt-in pull-drain barrier-free fanout.
+
+    Sending N ``work`` branches to LangGraph means ``collect`` is a fan-in
+    barrier and must wait for the slowest branch.  When
+    ``pull_drain_barrier_free`` is enabled (and pull-drain itself is on), only
+    the first planned intent is sent; the remaining open intents are claimed
+    by that branch's internal pull-drain loop.  This structurally removes the
+    in-round barrier for those intents, at the cost of one work branch per
+    round (the remaining planned intents stay ``open`` and are drained in the
+    same round up to ``pull_drain_max``).
+
+    Default off: normal fanout keeps parallel worker slots.
+    """
+    seq = list(items or [])
+    if not seq:
+        return []
+    if not bool(getattr(settings, "pull_drain_enabled", False)):
+        return seq
+    if not bool(getattr(settings, "pull_drain_barrier_free", False)):
+        return seq
+    return seq[:1]
+
+
 def _drain_wake_wait_s(settings: Any) -> float:
     """drain 在无活时等待新写回的最长时间（最多 250ms，避免拖慢 collect）。"""
     if not bool(getattr(settings, "wake_bus_enabled", True)):
@@ -5382,7 +5406,9 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         return {"plan": [], "refilled": False}
 
     def fanout(state: TaskState) -> Any:
-        items = state.get("plan") or []
+        # Pull-drain barrier-free opt-in: one work branch drains the pending
+        # intents internally instead of N Send branches fanning in at collect.
+        items = _barrier_free_plan(state.get("plan") or [], settings)
         if items:
             # **payload 必须随意图一起下发**（docs/199 P0-1）：worker 靠它拿 chain_id。
             # 同时带 plan_ids：pull-drain 用它排除本轮尚未 start 的兄弟分支。

@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "33d987a496ee3e5fcf798f8c3ab4c7e8f041df803230f3e97d79620fcc2720af",
+      "size": 3890
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "state-machine-auth",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "d1dfc552cd30ae9c2043e56c694cbb66911423f336acb412fbff2a44f3a3a37f",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

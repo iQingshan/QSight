@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "b64beb661eec605e5dd03ab37339244123935724730fc39fd90a1882c4df6528",
+      "size": 3362
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "race-pow",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "9d3377f79c4262d1b64b23309b705c4e2cc599440723699c69d38c017e3f8f8d",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

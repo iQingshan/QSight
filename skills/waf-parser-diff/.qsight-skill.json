@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "321c904524a80276457f523ccb9d0927aaced450794e80ccac437eece338ec1f",
+      "size": 1192
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "waf-parser-diff",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "5846a23c2c8e61a1175775d443680a2a930873ecf96e5b1ff3c423517b977546",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

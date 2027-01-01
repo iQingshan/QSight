@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import re
@@ -499,6 +500,76 @@ def reverification_priority(rows: Iterable[dict[str, Any]], *,
     return out[:max(1, int(limit))]
 
 
+def semantic_reverification(
+    rows: Iterable[dict[str, Any]],
+    proofs_by_task: dict[str, dict[int, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Verified findings that need semantic re-verification (read-only queue).
+
+    Unlike :func:`reverification_priority` (candidate/unverified), this covers
+    rows already marked ``verified`` whose *verification semantics* are weak:
+
+    * ``verified`` without ``proof_level>=3`` + quotes (the base proof gate);
+    * ``proof_basis`` is empty or explicitly non-executed
+      (``static-analysis-unexecuted``), or says mechanical/retester replay;
+    * a chain-impact claim (e.g. takeover/横向) has no non-empty ProofObject
+      ``chain_steps``.
+
+    This is an audit queue, never an automatic downgrade: a human/worker must
+    re-run the independent check before changing the finding's state.
+    """
+    out: list[dict[str, Any]] = []
+    proofs_by_task = proofs_by_task or {}
+    for raw in rows or []:
+        row = dict(raw)
+        if _norm(row.get("status")) == "merged":
+            continue
+        if _norm(row.get("verify_state")) != "verified":
+            continue
+        fid = int(row.get("id") or 0)
+        tid = str(row.get("task_id") or "")
+        proof = (proofs_by_task.get(tid) or {}).get(fid)
+        basis = _norm(row.get("proof_basis"))
+        note = " ".join(str(row.get(k) or "") for k in
+                        ("verify_note", "evidence_quotes", "evidence")).lower()
+        reasons: list[str] = []
+        if not proof_sufficient(row.get("proof_level"), row.get("evidence_quotes")):
+            reasons.append("proof_level/quotes 不满足 verified 强门禁")
+        if not basis:
+            reasons.append("proof_basis 为空（无法判断复现方式）")
+        elif basis in ("static-analysis-unexecuted", "static", "unexecuted"):
+            reasons.append(f"proof_basis={basis} 属静态分析，非执行复验")
+        if any(tok in basis for tok in ("mechanical", "retester", "replay")) or \
+                any(tok in note for tok in ("机械复测", "mechanical retest", "chain_steps=0")):
+            reasons.append("机械复测/无链式步骤证据强度不足")
+        with contextlib.suppress(Exception):
+            from qsight.core import impact_evidence as _ie
+
+            if _ie.is_chain_claim(row):
+                steps = _ie.proof_chain_steps([proof] if proof is not None else [])
+                if not steps:
+                    reasons.append("链式影响声明缺非空 chain_steps ProofObject")
+        if not reasons:
+            continue
+        sev = _norm(row.get("severity")) or "medium"
+        out.append({
+            "id": fid, "task_id": tid,
+            "title": str(row.get("title") or "")[:160],
+            "severity": sev,
+            "verify_state": "verified",
+            "proof_basis": basis,
+            "proof_level": int(row.get("proof_level") or 0),
+            "reasons": list(dict.fromkeys(reasons)),
+            "why": "；".join(list(dict.fromkeys(reasons))),
+            "action": "独立复验并保存可复核请求/响应；合格后重写 verify_finding，"
+                      "否则降级/合并，不能仅凭旧 verified 进入终稿。",
+            "priority": 70 + _REVERIFY_SEV.get(sev, 50) // 4,
+        })
+    out.sort(key=lambda q: (-int(q["priority"]), _REVERIFY_SEV.get(q["severity"], 0),
+                            int(q["id"])))
+    return out
+
+
 def render_reverification(queue: Sequence[dict[str, Any]]) -> str:
     """复测优先级的可读文本（CLI/审计用）。"""
     if not queue:
@@ -583,6 +654,25 @@ async def reconcile_store(store: Any, task_id: str = "", *,
             errors.append({"canonical_id": canonical_id, "duplicate_ids": dup_ids,
                            "error": entry["error"]})
         merges.append(entry)
+    # Semantic re-verification audit (docs/369 §6): verified rows whose
+    # verification basis is static/mechanical/chain-empty still need a fresh
+    # independent check before they can be trusted as final results.
+    semantic_queue: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        from qsight.core import proof_object as _po
+
+        task_ids_for_proofs = sorted({
+            str(r.get("task_id") or "") for r in rows if r.get("task_id")})
+        proofs_by_task: dict[str, dict[int, Any]] = {}
+        for _tid in task_ids_for_proofs:
+            chain = await _po.get_proof_chain(store, _tid) or []
+            latest: dict[int, Any] = {}
+            for _p in chain:
+                _fid = int(getattr(_p, "finding_id", 0) or 0)
+                if _fid:
+                    latest[_fid] = _p
+            proofs_by_task[_tid] = latest
+        semantic_queue = semantic_reverification(rows, proofs_by_task)
     normalization_changed = 0
     if apply:
         # 归一必须覆盖本次范围内的**所有任务**，不只是有合并组的任务；否则
@@ -601,6 +691,7 @@ async def reconcile_store(store: Any, task_id: str = "", *,
         "canonical_ids": sorted(canonical_ids),
         "normalization_planned": normalization_planned,
         "normalization_changed": normalization_changed,
+        "semantic_reverification": semantic_queue,
         "changed": bool(
             any(m.get("applied") for m in merges)
             or normalization_changed
@@ -649,6 +740,7 @@ async def _run_on_path(db_path: Path, *, task_id: str = "") -> dict[str, Any]:
         "merged_row_ids": sorted(merged_row_ids),
         "reverification_priority": reverify,
         "reverification_text": render_reverification(reverify),
+        "semantic_reverification": result.get("semantic_reverification") or [],
         "changed": bool(result["changed"] or normalization_changes),
     }
 

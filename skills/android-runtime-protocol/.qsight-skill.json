@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "be5948e79e917bfc7733bbb7c3a022887dc11b86b6969a1289c042f5ab6bd7d9",
+      "size": 3394
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "android-runtime-protocol",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "d2084795a8c4da4efa969a7f10d4a72f2967c63cfba8587312353c03e01d4dd7",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

@@ -12,6 +12,7 @@ reconciliation pass all use it instead of re-implementing their own checks.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -1306,11 +1307,53 @@ async def filter_proof_backed_findings(store: Any, task_id: str,
     gate = await proof_cert_gate(store, task_id, settings=settings)
     if not gate.active:
         return list(findings or [])
+    shadow = await proof_gate_shadow_enabled(store, task_id, settings=settings)
     out: list[Any] = []
     for row in findings or []:
-        if await gate.ok(row, settings=settings):
+        ok, why = await gate.check(row, settings=settings)
+        if ok:
+            out.append(row)
+        elif shadow:
+            # 灰度：保留为 proof，但记录本应被拦下的原因，供观察误伤后再切 enforce。
+            await note_proof_gate_shadow(store, task_id, gate="proof_cert/snapshot",
+                                         why=why)
             out.append(row)
     return out
+
+
+async def proof_gate_shadow_enabled(store: Any, task_id: str, *,
+                                    settings: Any = None) -> bool:
+    """Whether the strong evidence gates should only observe (not block) failures."""
+    return _flag_enabled(store, "proof_gate_shadow", False, settings=settings)
+
+
+async def note_proof_gate_shadow(store: Any, task_id: str, *, gate: str,
+                                 why: str) -> bool:
+    """Record one distinct shadow-gate failure as activity (deduped per task)."""
+    tid = str(task_id or "").strip()
+    if not tid or store is None:
+        return False
+    try:
+        key = f"proof_gate_shadow:{tid}"
+        seen = await store.get_setting(key, {}) or {}
+        if not isinstance(seen, dict):
+            seen = {}
+        digest = hashlib.sha1(f"{gate}:{why}".encode("utf-8", "replace")).hexdigest()[:12]
+        if digest in seen:
+            return False
+        seen[digest] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if len(seen) > 60:
+            for old in list(seen)[: len(seen) - 60]:
+                seen.pop(old, None)
+        await store.set_setting(key, seen)
+        await store.add_activity(
+            tid, 0, 0, "system", "证据强门禁 shadow（未阻断）",
+            f"{gate} 本应拦截但当前为灰度观察：{str(why)[:500]}；"
+            "切 enforce 前请先核对是否误伤真实证据。",
+            kind="system")
+        return True
+    except Exception:  # noqa: BLE001 - shadow logging must never break a gate
+        return False
 
 
 # Generic goal/evidence words that carry no target-specific meaning.  Kept small:
@@ -1455,6 +1498,8 @@ __all__ = [
     "proof_cert_gate",
     "verified_with_proof_checked",
     "filter_proof_backed_findings",
+    "proof_gate_shadow_enabled",
+    "note_proof_gate_shadow",
     "goal_evidence_terms",
     "goal_evidence_relevant",
     "goal_evidence_ok",

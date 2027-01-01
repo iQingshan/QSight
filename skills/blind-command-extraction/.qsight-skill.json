@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "ce7449fa2a24c9aba0ab6a73617ac5514cd769824426d48e1ad66ff0dbf87f8f",
+      "size": 3883
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "blind-command-extraction",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "f51ba49593724b04fc348b93add6a20b38c255d4391839c9d59ab5766b3b9fbe",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

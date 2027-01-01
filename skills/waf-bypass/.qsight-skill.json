@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "640285f39bd49627dc1abec5b5822fc46db338ac1e3179c8bba2afb12560198e",
+      "size": 9097
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "waf-bypass",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "62e8032c8088bd3a006845caebe1e73f8afdef676f235f5525a2a663ee52ef3b",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

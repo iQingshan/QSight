@@ -72,6 +72,8 @@ TASK_KEYS = {
     # 破坏性高影响动作安全围栏（safety_fence.py 写；活动流/诊断/API 读）
     "safety_state": "task.safety.state.{task_id}",
     "safety_grants": "task.safety.grants.{task_id}",
+    "safety_canaries": "task.safety.canaries.{task_id}",
+    "safety_grant_requests": "task.safety.grant_requests.{task_id}",
     # docs/357 P2：append-only 证据事件流（evidence_events.py 写；投影见下两键）
     "evidence_events": "task.evidence_events.{task_id}",
     "evidence_events_planner_view": "task.evidence_events.{task_id}.planner_view",

@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "6ff2a906042cbcfb4918784e4bb418102600bcd72b5690bf2edfeb0789cec174",
+      "size": 1466
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "api-component-probing",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "e907fc65266b47239f121ffab56f4f9fa4587fb6796ced0380c7951934915d9d",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

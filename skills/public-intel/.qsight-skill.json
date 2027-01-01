@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "2a9016ec7cb22097f70d1dcac5a37098f0288124b4b327d1cb1fcf0ef2e3b8df",
+      "size": 810
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "public-intel",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "8711721529e811ec38389953677a7f4877c4c51b3011f52001ca926da8796d25",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

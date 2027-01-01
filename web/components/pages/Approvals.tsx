@@ -226,6 +226,14 @@ export default function Approvals() {
   const [revokeBusy, setRevokeBusy] = useState("");
   const [revokeErr, setRevokeErr] = useState("");
 
+  /* ---- agent 授权申请 / 显式 canary 登记 ---- */
+  const [requestBusy, setRequestBusy] = useState("");
+  const [requestErr, setRequestErr] = useState("");
+  const [canaryName, setCanaryName] = useState("");
+  const [canaryNote, setCanaryNote] = useState("");
+  const [canaryBusy, setCanaryBusy] = useState(false);
+  const [canaryErr, setCanaryErr] = useState("");
+
   const taskIdRef = useRef(taskId);
   taskIdRef.current = taskId;
   const tabRef = useRef(tab);
@@ -297,6 +305,11 @@ export default function Approvals() {
     setRevokeTarget("");
     setRevokeErr("");
     setRevokeBusy("");
+    setRequestBusy("");
+    setRequestErr("");
+    setCanaryName("");
+    setCanaryNote("");
+    setCanaryErr("");
     setSafety(null);
     setSafetyErr("");
     setSafetyLoading(false);
@@ -448,10 +461,79 @@ export default function Approvals() {
     }
   };
 
+  /* ---- agent 提交的待审批授权申请：只有操作员点击才会批准 ---- */
+  const decideRequest = async (requestId: string, approve: boolean) => {
+    if (!taskId || requestBusy) return;
+    const tid = taskId;
+    setRequestBusy(requestId);
+    setRequestErr("");
+    try {
+      const res = approve
+        ? await api.approveSafetyRequest(tid, requestId)
+        : await api.denySafetyRequest(tid, requestId, "operator denied");
+      push("ok", approve ? `已批准授权申请 ${requestId}` : `已拒绝授权申请 ${requestId}`);
+      if (taskIdRef.current !== tid) return;
+      if (res.status) setSafety(res.status);
+      void loadSafety(tid, true);
+    } catch (e) {
+      const msg = errorText(e);
+      setRequestErr(`${approve ? "批准" : "拒绝"} ${requestId} 失败：${msg}`);
+      push("err", msg);
+    } finally {
+      setRequestBusy((cur) => (cur === requestId ? "" : cur));
+    }
+  };
+
+  /* ---- 自建 canary 显式登记 ---- */
+  const addCanary = async () => {
+    const name = canaryName.trim();
+    if (!taskId || !name || canaryBusy) return;
+    const tid = taskId;
+    setCanaryBusy(true);
+    setCanaryErr("");
+    try {
+      const res = await api.addSafetyCanary(tid, { name, note: canaryNote.trim() });
+      push("ok", `已登记自建 canary：${name}`);
+      if (taskIdRef.current !== tid) return;
+      if (res.status) setSafety(res.status);
+      setCanaryName("");
+      setCanaryNote("");
+      void loadSafety(tid, true);
+    } catch (e) {
+      const msg = errorText(e);
+      setCanaryErr(msg);
+      push("err", `canary 登记失败：${msg}`);
+    } finally {
+      setCanaryBusy(false);
+    }
+  };
+
+  const removeCanary = async (name: string) => {
+    if (!taskId || canaryBusy) return;
+    const tid = taskId;
+    setCanaryBusy(true);
+    setCanaryErr("");
+    try {
+      const res = await api.removeSafetyCanary(tid, name);
+      push("ok", `已移除 canary 登记：${name}`);
+      if (taskIdRef.current !== tid) return;
+      if (res.status) setSafety(res.status);
+      void loadSafety(tid, true);
+    } catch (e) {
+      const msg = errorText(e);
+      setCanaryErr(msg);
+      push("err", `移除 canary 失败：${msg}`);
+    } finally {
+      setCanaryBusy(false);
+    }
+  };
+
   /* ---- 派生展示数据 ---- */
   const pendingCount = pending.length;
   const selectedTask = tasks.find((t) => t.id === taskId) || null;
   const activeGrants = currentSafety?.active_grants ?? [];
+  const grantRequests = currentSafety?.grant_requests ?? [];
+  const canaries = currentSafety?.canaries ?? [];
   const safetyEvents = currentSafety?.events ?? [];
   const decisions = currentSafety?.decisions ?? {};
   const blockedTotal = toNum(currentSafety?.blocked_total);
@@ -690,6 +772,113 @@ export default function Approvals() {
                       <div className="d">已放行 {currentSafety.approved_total ?? 0} · canary {currentSafety.canary_total ?? 0}{safetyEvents.length ? ` · 最近 ${relTime(safetyEvents[safetyEvents.length - 1]?.ts)}` : ""}</div>
                     </Card>
                   </div>
+
+                  {/* ---- agent 提交的授权申请（待操作员决定） ---- */}
+                  <Card
+                    title={<span className="row" style={{ gap: 8 }}><Icon name="shield" size={15} /> 待审批授权申请（{grantRequests.length}）</span>}
+                    extra={<span className="muted" style={{ fontSize: 11.5 }}>worker 通过 request_safety_grant 提交 · 绝不自动授予</span>}
+                  >
+                    {requestErr && (
+                      <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+                        <Icon name="x" size={15} /> <span>{requestErr}</span>
+                      </div>
+                    )}
+                    {grantRequests.length === 0 ? (
+                      <Empty
+                        icon="shield"
+                        title="当前没有待审批的授权申请"
+                        hint="worker 被安全围栏拦截后可调用 request_safety_grant 提交精确范围；申请只会出现在这里，仍需你核对后批准。"
+                      />
+                    ) : (
+                      <div className="stack" style={{ gap: 10 }}>
+                        {grantRequests.map((r) => (
+                          <div key={r.id} style={{ border: "1px solid var(--line)", borderRadius: 12, padding: "11px 12px", background: "var(--surface)" }}>
+                            <div className="row wrap" style={{ justifyContent: "space-between", gap: 8 }}>
+                              <div className="row wrap" style={{ gap: 6 }}>
+                                <span className="chip bad mono"><Icon name="clock" size={12} /> {r.id}</span>
+                                <span className="chip mono">{r.tool || "*"} / {r.action || "*"}</span>
+                                {r.allow_mass ? <span className="chip bad">批量 allow_mass</span> : <span className="chip">单对象</span>}
+                                <span className="chip">额度 {toNum(r.max_actions, 1)}</span>
+                                <span className="chip">有效期 {toNum(r.ttl_s, 600)}s</span>
+                              </div>
+                              <div className="row wrap" style={{ gap: 6 }}>
+                                <button type="button" className="primary" onClick={() => void decideRequest(r.id, true)} disabled={requestBusy !== ""}>
+                                  <Icon name="check" size={14} /> {requestBusy === r.id ? "处理中…" : "批准"}
+                                </button>
+                                <button type="button" className="danger" onClick={() => void decideRequest(r.id, false)} disabled={requestBusy !== ""}>
+                                  <Icon name="x" size={14} /> 拒绝
+                                </button>
+                              </div>
+                            </div>
+                            <div className="mono" style={{ marginTop: 8, fontSize: 12, wordBreak: "break-word" }}>
+                              <span className="muted">目标 </span>{r.target || "*"}
+                              {r.method ? <span className="muted"> · 方法 {r.method}</span> : null}
+                            </div>
+                            {(r.object_ids || []).length > 0 && (
+                              <div className="row wrap" style={{ gap: 6, marginTop: 6 }}>
+                                <span className="muted" style={{ fontSize: 11.5 }}>对象 ID</span>
+                                {(r.object_ids || []).map((oid) => <span key={oid} className="chip mono" style={{ fontSize: 10.5 }}>{oid}</span>)}
+                              </div>
+                            )}
+                            <div className="muted" style={{ marginTop: 7, fontSize: 11.5, lineHeight: 1.55 }}>
+                              {r.reason ? <>理由：{r.reason} · </> : null}
+                              {r.note ? <>备注：{r.note} · </> : null}
+                              提交人 <span className="mono">{r.requested_by || "worker"}</span>
+                              {r.created_at ? <> · {relTime(r.created_at)}</> : null}
+                            </div>
+                            <div className="muted" style={{ marginTop: 5, fontSize: 11 }}>
+                              批准会按以上范围创建一条有额度/有效期的 scoped 授权；拒绝则申请关闭，worker 需改用只读或最小证明路径。
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </Card>
+
+                  {/* ---- 自建 canary 显式登记 ---- */}
+                  <Card
+                    title={<span className="row" style={{ gap: 8 }}><Icon name="target" size={15} /> 自建 canary 显式登记（{canaries.length}）</span>}
+                    extra={<span className="muted" style={{ fontSize: 11.5 }}>当前模式：<span className="mono">{currentSafety.canary_registry_mode || "prefer"}</span></span>}
+                  >
+                    {canaryErr && (
+                      <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+                        <Icon name="x" size={15} /> <span>{canaryErr}</span>
+                      </div>
+                    )}
+                    <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.6, marginBottom: 9 }}>
+                      只有明确登记的自建账号才会被认作 canary（<span className="mono">prefer</span> 仍兼容旧命名/注册来源启发式；<span className="mono">strict</span> 只认此表）。
+                      真实/未知账号不会因名字含 canary 被自动放行；移除登记后该账号的凭据变更需显式授权。
+                    </div>
+                    <div className="row wrap" style={{ gap: 8, alignItems: "flex-end" }}>
+                      <label style={{ flex: "1 1 220px", fontSize: 12 }}>
+                        <span className="muted">canary 用户名</span>
+                        <input value={canaryName} onChange={(e) => setCanaryName(e.target.value)} placeholder="例如 qa-canary-01" aria-label="canary 用户名" style={{ width: "100%", marginTop: 4 }} />
+                      </label>
+                      <label style={{ flex: "1 1 260px", fontSize: 12 }}>
+                        <span className="muted">备注（为何确认是自建对象）</span>
+                        <input value={canaryNote} onChange={(e) => setCanaryNote(e.target.value)} placeholder="例如 由注册接口自行创建并持有" aria-label="canary 备注" style={{ width: "100%", marginTop: 4 }} />
+                      </label>
+                      <button type="button" className="primary" onClick={() => void addCanary()} disabled={canaryBusy || !canaryName.trim()}>
+                        <Icon name="check" size={14} /> {canaryBusy ? "保存中…" : "登记 canary"}
+                      </button>
+                    </div>
+                    {canaries.length > 0 && (
+                      <div className="stack" style={{ gap: 8, marginTop: 11 }}>
+                        {canaries.map((c) => (
+                          <div key={c.name} className="row wrap" style={{ gap: 8, justifyContent: "space-between", border: "1px solid var(--line)", borderRadius: 10, padding: "8px 10px", background: "var(--surface)" }}>
+                            <div className="row wrap" style={{ gap: 6 }}>
+                              <span className="chip ok mono"><Icon name="shield" size={12} /> {c.name}</span>
+                              {c.note ? <span className="muted" style={{ fontSize: 11.5 }}>{c.note}</span> : null}
+                              {c.added_at ? <span className="muted" style={{ fontSize: 11 }}>{relTime(c.added_at)} 登记</span> : null}
+                            </div>
+                            <button type="button" className="ghost" onClick={() => void removeCanary(c.name)} disabled={canaryBusy} title="移除后该账号的凭据变更需显式授权">
+                              <Icon name="x" size={13} /> 移除登记
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </Card>
 
                   {/* ---- 有效授权 + 撤销 ---- */}
                   <Card

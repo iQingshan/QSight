@@ -26,7 +26,40 @@ class KnowledgeRepo(StoreBase):
 
     async def add_knowledge(self, *, title: str, body: str, kind: str = "experience",
                             tags: list[str] | None = None, task_id: str = "",
-                            embedding: bytes | None = None) -> int:
+                            embedding: bytes | None = None,
+                            source: str = "store.add_knowledge",
+                            governed: bool = False,
+                            verified_only: bool | None = None) -> int:
+        """Insert a knowledge row.
+
+        Since the docs/369 audit the memory-governance gate is enforced at this
+        *single write point* rather than only in ``rag.ingest``: callers that
+        bypassed the RAG entry (API, tools, reports, playbook writers) could
+        otherwise write reusable memory while ``rag_verified_only`` was on.
+        ``governed=True`` is for ``rag.ingest`` which already ran its own gate
+        and records provenance itself.
+        """
+        decision: dict | None = None
+        if not governed:
+            from qsight.core import memory_governance as _mg
+
+            try:
+                decision = await _mg.authorize_write(
+                    self, task_id=task_id, kind=kind, source=source,
+                    verified_only=verified_only)
+            except Exception as exc:  # noqa: BLE001
+                fail_closed = False
+                with contextlib.suppress(Exception):
+                    fail_closed = _mg.resolve_verified_only(
+                        explicit=verified_only, store=self)
+                if fail_closed:
+                    return 0
+                decision = {"allowed": True, "gated": False, "verified_only": False,
+                            "task_id": task_id, "kind": kind, "source": source,
+                            "evidence": None, "evidence_state": "unverified",
+                            "evidence_refs": [], "reason": "governance_unavailable"}
+            if not decision.get("allowed"):
+                return 0
         async with self._write_lock:
             cur = await self.db.execute(
                 "INSERT INTO knowledge(kind,title,body,tags,task_id,embedding,created_at)"
@@ -34,7 +67,13 @@ class KnowledgeRepo(StoreBase):
                 (kind, title[:300], body, _dumps(tags or []), task_id, embedding, now()),
             )
             await self.db.commit()
-            return int(cur.lastrowid or 0)
+            kid = int(cur.lastrowid or 0)
+        if not governed and kid:
+            with contextlib.suppress(Exception):
+                await _mg.record_knowledge_provenance(
+                    self, kid, task_id=task_id, kind=kind, title=title,
+                    decision=decision, source=source)
+        return kid
     async def search_knowledge(self, query: str, limit: int = 5) -> list[dict]:
         q = " OR ".join(w for w in query.replace('"', " ").split() if len(w) > 1) or query
         rows: list[Any] = []

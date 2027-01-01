@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "8a0b7e0c3cbb77c70628483aee539e487f7df98b137e69d3b7518d5cd2d439b6",
+      "size": 3107
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "strategist",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "062d6dbecc13007d28f61f6eeaf4611c798affdf3753fa73418bb77a1b725472",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

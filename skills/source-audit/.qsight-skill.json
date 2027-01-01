@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "432487c1a62fc3efb23f0d6c2a31da60f834fc1c42200317f2153bac5a69c85c",
+      "size": 1317
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "source-audit",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "a001c7d05bdc1725ab18a86cd5af818f564833b1235a6cd081d18f2ec3cd915e",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

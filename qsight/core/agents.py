@@ -24,6 +24,7 @@ T_WORKER = ["http_request", "probe_many", "http_scan", "tcp_probe", "sqlmap_scan
             "report_finding", "list_assets", "search_all_worker_traces",
             "get_trace_handle",
             "search_experience", "record_experience", "request_tool_approval", "read_file",
+            "safety_status", "request_safety_grant",
             "write_file", "list_findings", "node_detail", "get_worker_trace",
             "record_intelligence", "list_skills", "load_skill",
             "web_search", "web_fetch",
@@ -61,7 +62,8 @@ T_WORKER = ["http_request", "probe_many", "http_scan", "tcp_probe", "sqlmap_scan
 # 由 profile_for / TOOL_HINTS / roles / skill 按需放行（不是删除）。
 T_WORKER_CORE = ["http_request", "bash", "read_file", "write_file",
                  "record_fact", "report_finding", "finish_intent", "probe_matrix",
-                 "traffic_get", "load_skill", "web_search", "web_fetch"]
+                 "traffic_get", "load_skill", "web_search", "web_fetch",
+                 "safety_status", "request_safety_grant"]
 # 注：verify_finding / invalidate_fact / discard_finding / search_experience / load_skill /
 # list_skills / request_tool_approval / record_hypothesis / probe_variants / html_extract /
 # decode_blob / progress_check 曾经是"常驻"。实测一整轮里这 12 个工具**合计 0 次调用**，
@@ -139,6 +141,8 @@ TOOL_HINTS: dict[str, tuple[str, ...]] = {
     "invalidate_fact": ("推翻", "失效", "纠正", "更正"),
     "discard_finding": ("误报", "丢弃", "撤销"),
     "request_tool_approval": ("审批", "高危", "授权", "危险操作"),
+    "safety_status": ("安全", "围栏", "授权", "审批", "拦截", "canary"),
+    "request_safety_grant": ("授权", "审批", "拦截", "危险", "安全", "放行", "canary", "申请"),
     "record_hypothesis": ("假设", "预判", "猜想", "验证思路"),
     "service": ("后台", "服务", "监听", "常驻", "端口", "起服务", "长跑", "回调", "服务器"),
     "probe_variants": ("变体", "编码", "绕过", "变形", "大小写"),

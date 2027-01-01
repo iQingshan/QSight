@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "eb10c2ade6dc634f53b260b11d3f9371fda3a8f04316fc69d19ce2b80f0f9779",
+      "size": 3558
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "oracle-engineer",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "ee2a85f3726e8d6400ae40aab5b6d571df31c16a81a90e435adfef02691eca45",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

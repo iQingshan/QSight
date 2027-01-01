@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "d1507eed155ef19f6c8aac5279e96cbe1e49c2044588f443901bcfa0e74e52c4",
+      "size": 1164
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "verifier-oracle",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "687420e4412a23f8b4338672550f11da2d6b7565d6c94cc037140845ab3b73f0",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

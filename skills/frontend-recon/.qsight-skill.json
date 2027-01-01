@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "117c0d3dbb81f3a0f87bd2e3216c490a3c96371fffcfc94dc8987a2bb37c0014",
+      "size": 5220
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "frontend-recon",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "4f6b3c1482b0f9f065ff3e75780808bf585bbff5219788405400aa8bef503026",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

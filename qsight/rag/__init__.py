@@ -190,7 +190,8 @@ async def ingest(store: Any, *, title: str, body: str, kind: str = "experience",
     if not decision.get("allowed"):
         return 0
     kid = await store.add_knowledge(title=title, body=body, kind=kind, tags=tags or [],
-                                    task_id=task_id, embedding=embed(f"{title}\n{body}"))
+                                    task_id=task_id, embedding=embed(f"{title}\n{body}"),
+                                    source=source or "rag.ingest", governed=True)
     with contextlib.suppress(Exception):
         await _mg.record_knowledge_provenance(
             store, int(kid or 0), task_id=task_id, kind=kind, title=title,

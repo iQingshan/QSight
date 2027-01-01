@@ -73,6 +73,14 @@ __all__ = [
     "grant_approval",
     "revoke_grant",
     "list_grants",
+    "canary_key",
+    "list_canaries",
+    "register_canary",
+    "unregister_canary",
+    "requests_key",
+    "list_grant_requests",
+    "create_grant_request",
+    "resolve_grant_request",
     "state_key",
     "grants_key",
 ]
@@ -85,6 +93,14 @@ def state_key(task_id: Any) -> str:
 
 def grants_key(task_id: Any) -> str:
     return _sk.task_key("safety_grants", str(task_id or "").strip())
+
+
+def canary_key(task_id: Any) -> str:
+    return _sk.task_key("safety_canaries", str(task_id or "").strip())
+
+
+def requests_key(task_id: Any) -> str:
+    return _sk.task_key("safety_grant_requests", str(task_id or "").strip())
 
 
 # --------------------------------------------------------------------------- #
@@ -218,6 +234,8 @@ class SafetyLimits:
     max_destructive_repeat: int = 4
     max_destructive_total: int = 12
     max_canary_repeat: int = 3
+    #: canary 归属模式：prefer=显式登记优先 + 旧启发式兜底；strict=只认显式登记。
+    canary_registry_mode: str = "prefer"
     grant_ttl_s: int = 600
     max_grant_ttl_s: int = 86400
     max_events: int = 80
@@ -236,6 +254,12 @@ class SafetyLimits:
                            os.environ.get("QS_SAFETY_AUTONOMY", "balanced")) or "balanced").strip().lower()
         if autonomy not in {"high", "balanced", "strict"}:
             autonomy = "balanced"
+        canary_mode = str(get(
+            "safety_canary_mode",
+            os.environ.get("QS_SAFETY_CANARY_MODE", "prefer"),
+        ) or "prefer").strip().lower()
+        if canary_mode not in {"prefer", "strict"}:
+            canary_mode = "prefer"
         return cls(
             enabled=bool(enabled),
             autonomy=autonomy,
@@ -246,6 +270,7 @@ class SafetyLimits:
             max_destructive_repeat=max(1, _int(get("safety_max_destructive_repeat", 4), 4)),
             max_destructive_total=max(1, _int(get("safety_max_destructive_total", 12), 12)),
             max_canary_repeat=max(1, _int(get("safety_max_canary_repeat", 3), 3)),
+            canary_registry_mode=canary_mode,
             grant_ttl_s=max(1, _int(get("safety_grant_ttl_s", 600), 600)),
         )
 
@@ -2345,6 +2370,7 @@ _LOCAL_READ_ONLY_TOOLS = frozenset({
     "perm_tree", "port_scan", "progress_check", "prove_goal", "read_file",
     "record_credential", "record_experience", "record_fact", "record_hypothesis",
     "record_intelligence", "report_finding", "request_tool_approval", "rev_template",
+    "safety_status", "request_safety_grant",
     "search_all_worker_traces", "search_experience", "set_constraints", "set_goals",
     "smb_enum", "source_audit", "steer_work", "submit_flag", "tls_inspect",
     "traffic_get", "traffic_search", "verify_evm", "verify_finding", "verify_ssrf",
@@ -2994,13 +3020,114 @@ def _canary_name_ok(name: str) -> bool:
     return bool(name and _CANARY_NAME_RE.search(name))
 
 
-async def _canary_owned(store: Any, task_id: str, name: str) -> bool:
+def _canary_entries(raw: Any) -> list[dict[str, Any]]:
+    """Normalize the explicit canary registry stored in a task setting."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in (raw if isinstance(raw, list) else []):
+        if isinstance(item, str):
+            item = {"name": item}
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip()[:180]
+        key = name.lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "name": name,
+            "credential_id": int(item.get("credential_id") or 0),
+            "note": str(item.get("note") or "")[:300],
+            "added_by": str(item.get("added_by") or "")[:60],
+            "added_at": str(item.get("added_at") or ""),
+        })
+    return out
+
+
+async def list_canaries(store: Any, task_id: str) -> list[dict[str, Any]]:
+    """Return explicitly registered canary identities for ``task_id``."""
+    if store is None or not task_id:
+        return []
+    return _canary_entries(await _safe_get(store, canary_key(task_id), []))
+
+
+async def register_canary(store: Any, task_id: str, name: str, *,
+                          credential_id: int = 0, note: str = "",
+                          added_by: str = "operator") -> dict[str, Any]:
+    """Register one self-created canary account explicitly (operator action).
+
+    Registration is additive and idempotent by case-insensitive username.  It
+    never mutates target state; the safety fence only consults it to decide
+    whether a *single-object* credential change may auto-proceed.
+    """
+    tid = str(task_id or "").strip()
+    cname = str(name or "").strip()[:180]
+    if not tid:
+        raise ValueError("task_id 不能为空")
+    if not cname:
+        raise ValueError("canary 名称不能为空")
+    async with _task_lock(tid):
+        rows = await list_canaries(store, tid)
+        entry = {
+            "name": cname, "credential_id": int(credential_id or 0),
+            "note": str(note or "")[:300], "added_by": str(added_by or "operator")[:60],
+            "added_at": _now_iso(),
+        }
+        replaced = False
+        for i, row in enumerate(rows):
+            if str(row.get("name") or "").lower() == cname.lower():
+                entry["added_at"] = str(row.get("added_at") or entry["added_at"])
+                rows[i] = entry
+                replaced = True
+                break
+        if not replaced:
+            rows.append(entry)
+        await store.set_setting(canary_key(tid), rows)
+        with contextlib.suppress(Exception):
+            await store.add_activity(
+                tid, 0, 0, "system", "登记 canary 对象",
+                f"显式登记自建 canary：{cname}"
+                + (f"（credential #{int(credential_id)}）" if credential_id else "")
+                + (f"；{note[:160]}" if note else ""),
+                kind="system")
+        return entry
+
+
+async def unregister_canary(store: Any, task_id: str, name: str) -> bool:
+    tid = str(task_id or "").strip()
+    cname = str(name or "").strip()
+    if not tid or not cname:
+        return False
+    async with _task_lock(tid):
+        rows = await list_canaries(store, tid)
+        kept = [r for r in rows if str(r.get("name") or "").lower() != cname.lower()]
+        if len(kept) == len(rows):
+            return False
+        await store.set_setting(canary_key(tid), kept)
+        with contextlib.suppress(Exception):
+            await store.add_activity(
+                tid, 0, 0, "system", "移除 canary 登记",
+                f"移除显式 canary 登记：{cname}；此后该账号的凭据变更需显式授权。",
+                kind="system")
+        return True
+
+
+async def _canary_owned(store: Any, task_id: str, name: str, *,
+                        mode: str = "prefer") -> bool:
     """判断目标账号是否是自建 canary。
 
-    只有显式 canary 命名（用户名含 canary）或注册来源（label/source/meta 含
-    register/canary）才按 canary 自动放行；真实/未知账号必须走审批。
-    这是启发式而非强身份证明，后续应改为显式 canary 登记表。
+    优先读取任务级**显式登记表**（``register_canary``；操作员/API 写入）。
+    ``mode=prefer``（默认）仍兼容旧的命名/注册来源启发式；``mode=strict``
+    只认显式登记，未登记账号一律走审批。真实/未知账号永远不得凭命名猜测放行。
     """
+    cname = str(name or "").strip()
+    if store is not None and task_id and cname:
+        with contextlib.suppress(Exception):
+            for row in await list_canaries(store, task_id):
+                if str(row.get("name") or "").lower() == cname.lower():
+                    return True
+    if str(mode or "prefer").strip().lower() == "strict":
+        return False
     if _canary_name_ok(name):
         return True
     if not name or store is None or not task_id:
@@ -3229,7 +3356,9 @@ async def preflight(
                 # 单对象 canary 仅限自建 canary：用户名显式含 canary，或凭据来源
                 # 证明是注册创建（register/canary 标记）。真实既有账号（例如通过
                 # SQLi 提取出的 users 表账号）与未知账号不得按 canary 自动放行。
-                if not await _canary_owned(store, tid, _canary_key):
+                if not await _canary_owned(
+                        store, tid, _canary_key,
+                        mode=str(getattr(lim, "canary_registry_mode", "prefer") or "prefer")):
                     return await _block(
                         "approval_required", "non_canary_credential_change",
                         note=("单对象 canary 仅限自建 canary（用户名含 canary，或由注册流程创建）；"
@@ -3427,6 +3556,114 @@ async def list_grants(store: Any, task_id: str, *, now: float | None = None) -> 
 
 
 # --------------------------------------------------------------------------- #
+# Agent-side grant requests (non-blocking; operator still decides)
+# --------------------------------------------------------------------------- #
+def _load_requests(raw: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in (raw if isinstance(raw, list) else []):
+        if isinstance(item, Mapping) and item.get("id"):
+            out.append(dict(item))
+    return out[-100:]
+
+
+async def list_grant_requests(store: Any, task_id: str, *,
+                              status: str = "") -> list[dict[str, Any]]:
+    """List agent-created safety grant requests (never auto-approved)."""
+    tid = str(task_id or "").strip()
+    rows = _load_requests(await _safe_get(store, requests_key(tid), [])) if tid else []
+    want = str(status or "").strip().lower()
+    if want:
+        rows = [r for r in rows if str(r.get("status") or "pending").lower() == want]
+    return rows
+
+
+async def create_grant_request(
+    store: Any, task_id: str, *,
+    tool: str = "*", action: str = "*", target: str = "*", method: str = "",
+    object_ids: Iterable[Any] = (), max_actions: int = 1, ttl_s: int = 600,
+    allow_mass: bool = False, note: str = "", reason: str = "",
+    requested_by: str = "worker", limits: SafetyLimits | None = None,
+) -> dict[str, Any]:
+    """Record a pending scoped-grant request for an operator to approve/deny.
+
+    This is intentionally **not** a grant: the returned request stays
+    ``pending`` and the safety fence will keep blocking until an operator
+    explicitly approves it.  Identical pending requests are de-duplicated so a
+    blocked worker cannot spam the approval queue.
+    """
+    tid = str(task_id or "").strip()
+    if not tid:
+        raise ValueError("task_id 不能为空")
+    lim = limits or SafetyLimits()
+    ttl = max(1, min(lim.max_grant_ttl_s, int(ttl_s or lim.grant_ttl_s)))
+    actions = max(1, min(200, int(max_actions or 1)))
+    ids = [str(x).strip() for x in (object_ids or ()) if str(x).strip()][:60]
+    req_tool = str(tool or "*").strip() or "*"
+    req_action = str(action or "*").strip() or "*"
+    req_target = str(target or "*").strip() or "*"
+    req_method = str(method or "").strip().upper()
+    signature = "|".join([req_tool, req_action, req_target, req_method,
+                          ",".join(ids), str(bool(allow_mass)), str(actions)])
+    async with _task_lock(tid):
+        rows = _load_requests(await _safe_get(store, requests_key(tid), []))
+        for row in rows:
+            if str(row.get("status") or "pending") != "pending":
+                continue
+            if str(row.get("signature") or "") == signature:
+                return row
+        request: dict[str, Any] = {
+            "id": "sr_" + uuid.uuid4().hex[:10],
+            "task_id": tid, "status": "pending", "signature": signature,
+            "tool": req_tool, "action": req_action, "target": req_target,
+            "method": req_method, "object_ids": ids, "allow_mass": bool(allow_mass),
+            "max_actions": actions, "ttl_s": ttl,
+            "note": str(note or "")[:300], "reason": str(reason or "")[:500],
+            "requested_by": str(requested_by or "worker")[:60],
+            "created_at": _now_iso(), "resolved_at": "", "resolved_by": "",
+            "grant_id": "", "resolution_note": "",
+        }
+        rows.append(request)
+        await store.set_setting(requests_key(tid), rows[-100:])
+        state = _load_state(await _safe_get(store, state_key(tid), {}))
+        await _emit_admin_event(store, tid, state, "grant_request", request,
+                                title="[安全围栏] agent 申请授权（待操作员决定）", lim=lim)
+    return request
+
+
+async def resolve_grant_request(store: Any, task_id: str, request_id: str, *,
+                                status: str, grant_id: str = "",
+                                resolved_by: str = "operator",
+                                note: str = "") -> dict[str, Any] | None:
+    """Mark one request approved/denied (called only by an operator action)."""
+    tid = str(task_id or "").strip()
+    rid = str(request_id or "").strip()
+    new_status = str(status or "").strip().lower()
+    if new_status not in {"approved", "denied"}:
+        raise ValueError("status 必须是 approved 或 denied")
+    if not tid or not rid:
+        return None
+    async with _task_lock(tid):
+        rows = _load_requests(await _safe_get(store, requests_key(tid), []))
+        found = None
+        for row in rows:
+            if str(row.get("id") or "") != rid:
+                continue
+            found = row
+            if str(row.get("status") or "pending") != "pending":
+                return row
+            row["status"] = new_status
+            row["resolved_at"] = _now_iso()
+            row["resolved_by"] = str(resolved_by or "operator")[:60]
+            row["grant_id"] = str(grant_id or "")
+            row["resolution_note"] = str(note or "")[:300]
+            break
+        if found is None:
+            return None
+        await store.set_setting(requests_key(tid), rows[-100:])
+        return dict(found)
+
+
+# --------------------------------------------------------------------------- #
 # 状态 / 诊断
 # --------------------------------------------------------------------------- #
 async def status(store: Any, task_id: str, *, settings: Any = None, now: float | None = None) -> dict[str, Any]:
@@ -3446,6 +3683,9 @@ async def status(store: Any, task_id: str, *, settings: Any = None, now: float |
     decisions = {str(k): int(v or 0) for k, v in (state.get("decisions") or {}).items()}
     counts = {i.value: int((state.get("counts") or {}).get(i.value) or 0) for i in Impact}
     blocked_total = sum(decisions.get(k, 0) for k in _BLOCK_EFFECTS)
+    canaries = await list_canaries(store, tid) if store is not None else []
+    grant_requests = (await list_grant_requests(store, tid, status="pending")
+                      if store is not None else [])
     top_fps = sorted(
         (state.get("fingerprints") or {}).items(),
         key=lambda kv: (int((kv[1] or {}).get("denied") or 0) + int((kv[1] or {}).get("executed") or 0)),
@@ -3488,6 +3728,10 @@ async def status(store: Any, task_id: str, *, settings: Any = None, now: float |
         "last_event": events[-1] if events else None,
         "active_grants": [_public_grant(g) for g in active],
         "grants_total": len(grants),
+        "canaries": canaries,
+        "canary_registry_mode": str(getattr(lim, "canary_registry_mode", "prefer") or "prefer"),
+        "grant_requests": grant_requests,
+        "grant_requests_pending": len(grant_requests),
         "writes": {
             "window_s": lim.write_window_s,
             "recent": sum(max(1, int(w.get("n") or 1)) for w in recent),

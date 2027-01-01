@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "92d27dbbe1fea8b040b810866caa13b8731e38bd35e886d44a0189f5e1ce6fe5",
+      "size": 1522
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "credential-rule-inference",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "20881b75d3deeb1e5e625bd50e46443c886773d008e0e8b0902b4e610858b5f6",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

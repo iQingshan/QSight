@@ -3,7 +3,7 @@ import type {
 } from "./types";
 import type { SessionsResponse, TimelineResponse, TrafficResponse, ToolHealthResponse } from "./api-types";
 import type {
-  SafetyApproveResponse, SafetyGrantRequest, SafetyRevokeResponse, SafetyStatus,
+  SafetyApproveResponse, SafetyCanary, SafetyGrantRequest, SafetyRevokeResponse, SafetyStatus,
 } from "./types";
 
 const TOKEN_KEY = "qsight.token";
@@ -121,6 +121,30 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ grant_id: grantId }),
     }),
+  /** 操作员批准 agent 提交的 scoped 授权申请。 */
+  approveSafetyRequest: (taskId: string, requestId: string, body: { ttl_s?: number; max_actions?: number; allow_mass?: boolean; note?: string } = {}) =>
+    request<{ ok: boolean; status: SafetyStatus }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/safety/requests/${encodeURIComponent(requestId)}/approve`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  /** 操作员拒绝 agent 提交的 scoped 授权申请。 */
+  denySafetyRequest: (taskId: string, requestId: string, note = "") =>
+    request<{ ok: boolean; status: SafetyStatus }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/safety/requests/${encodeURIComponent(requestId)}/deny`,
+      { method: "POST", body: JSON.stringify({ note }) },
+    ),
+  /** 显式登记自建 canary（任务级）。 */
+  addSafetyCanary: (taskId: string, body: { name: string; credential_id?: number; note?: string }) =>
+    request<{ ok: boolean; canary: SafetyCanary; status: SafetyStatus }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/safety/canaries`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  /** 移除显式 canary 登记。 */
+  removeSafetyCanary: (taskId: string, name: string) =>
+    request<{ ok: boolean; status: SafetyStatus }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/safety/canaries/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ),
   // ---- Operator handoff（验证码 / 短信 / 2FA / 浏览器人工接管）----
   handoffs: (p: { task_id?: string; intent_id?: string | number; status?: HandoffStatus; limit?: number } = {}) => {
     const q = new URLSearchParams();

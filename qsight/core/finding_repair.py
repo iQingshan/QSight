@@ -517,6 +517,26 @@ async def _review_if_gate_failed(store: Any, task_id: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # 顶层入口
 # --------------------------------------------------------------------------- #
+def _parse_merge_spec(value: str) -> tuple[str, int, int]:
+    """Parse one ``TASK:DUP:CANON`` merge selector.
+
+    The old script baked incident task/finding ids into ``DEFAULT_MERGES``.
+    Operators now pass the same tuple explicitly, e.g.
+    ``--merge t_abc:236:238`` (``#`` prefixes are tolerated).
+    """
+
+    parts = [p.strip().lstrip("#") for p in str(value or "").split(":")]
+    if len(parts) != 3 or not parts[0]:
+        raise ValueError(f"invalid --merge value: {value!r} (expected TASK:DUP:CANON)")
+    try:
+        duplicate_id, canonical_id = int(parts[1]), int(parts[2])
+    except ValueError as exc:
+        raise ValueError(f"invalid --merge ids: {value!r}") from exc
+    if duplicate_id <= 0 or canonical_id <= 0 or duplicate_id == canonical_id:
+        raise ValueError(f"invalid --merge ids: {value!r}")
+    return parts[0], duplicate_id, canonical_id
+
+
 async def remediate_store(
     store: Any,
     *,
@@ -574,11 +594,65 @@ async def remediate_database(db_path: Path | str, **kwargs: Any) -> dict[str, An
         await store.close()
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="docs/327 存量 finding 合并与评估门禁整改")
     parser.add_argument("--db", default="data/qsight.db", help="SQLite 库路径")
     parser.add_argument("--apply", action="store_true", help="写入 --db；不加则只在临时副本上 dry-run")
     parser.add_argument("--summary-out", default="", help="把 JSON 摘要另存到该文件")
+    parser.add_argument(
+        "--merge", action="append", default=None, metavar="TASK:DUP:CANON",
+        help="显式重复 finding 合并项，可重复。给出任一显式选择参数后不再自动使用默认清单。")
+    parser.add_argument(
+        "--low-only-task", action="append", default=None, metavar="TASK",
+        help="按评估门禁复核的 low-only 任务，可重复")
+    parser.add_argument(
+        "--gate-review-task", action="append", default=None, metavar="TASK",
+        help="仅按完成门禁复核（不补报告）的任务，可重复")
+    parser.add_argument(
+        "--defaults", action="store_true",
+        help="显式使用内置历史默认清单（与 --merge/--low-only-task/--gate-review-task 同时给出时追加）")
+    return parser
+
+
+def _selection_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """Resolve CLI selectors without mutating the module defaults.
+
+    With no selector flags the legacy incident list is used (backward
+    compatible).  Any explicit selector replaces the defaults for all three
+    categories unless ``--defaults`` is also passed.
+    """
+
+    explicit = (
+        args.merge is not None
+        or args.low_only_task is not None
+        or args.gate_review_task is not None
+    )
+    use_defaults = bool(args.defaults) or not explicit
+    merges: list[tuple[str, int, int]] = []
+    low_only: list[str] = []
+    gate_review: list[str] = []
+    if use_defaults:
+        merges.extend(DEFAULT_MERGES)
+        low_only.extend(DEFAULT_LOW_ONLY_TASK_IDS)
+        gate_review.extend(DEFAULT_GATE_REVIEW_TASK_IDS)
+    for raw in args.merge or []:
+        merges.append(_parse_merge_spec(raw))
+    for raw in args.low_only_task or []:
+        task_id = str(raw or "").strip()
+        if not task_id:
+            raise ValueError("--low-only-task requires a task id")
+        low_only.append(task_id)
+    for raw in args.gate_review_task or []:
+        task_id = str(raw or "").strip()
+        if not task_id:
+            raise ValueError("--gate-review-task requires a task id")
+        gate_review.append(task_id)
+    return {"merges": tuple(merges), "low_only_task_ids": tuple(low_only),
+            "gate_review_task_ids": tuple(gate_review)}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
     args = parser.parse_args(argv)
     db_path = Path(args.db).resolve()
     if not db_path.is_file():
@@ -586,15 +660,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     summary: dict[str, Any] = {"ok": True, "db": str(db_path), "mode": "apply" if args.apply else "dry-run"}
     try:
+        selection = _selection_from_args(args)
+        summary["selection"] = {
+            "merges": [list(x) for x in selection["merges"]],
+            "low_only_task_ids": list(selection["low_only_task_ids"]),
+            "gate_review_task_ids": list(selection["gate_review_task_ids"]),
+        }
         if args.apply:
             summary["backup"] = backup_sqlite(db_path)
             summary["result"] = asyncio.run(remediate_database(
-                db_path, workspace_root=db_path.parent.parent))
+                db_path, workspace_root=db_path.parent.parent, **selection))
         else:
             with tempfile.TemporaryDirectory(prefix="qsight_repair_dry_") as tmp:
                 copy_info = backup_sqlite(db_path, backup_root=tmp)
                 summary["copy"] = {"path": copy_info["path"]}
-                summary["result"] = asyncio.run(remediate_database(copy_info["path"]))
+                summary["result"] = asyncio.run(remediate_database(
+                    copy_info["path"], **selection))
     except Exception as exc:  # noqa: BLE001
         summary["ok"] = False
         summary["error"] = f"{type(exc).__name__}: {exc}"

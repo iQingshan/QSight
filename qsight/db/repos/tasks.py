@@ -256,6 +256,7 @@ class TasksRepo(StoreBase):
         rows = await self._fetchall(
             f"SELECT task_id, kind, COUNT(*) AS n FROM exploration_nodes"
             f" WHERE task_id IN ({marks}) AND kind IN ('fact','finding')"
+            f" AND NOT (kind='fact' AND state='archived')"
             f" GROUP BY task_id, kind", tuple(task_ids))
         for r in rows:
             key = "facts" if r["kind"] == "fact" else "findings"

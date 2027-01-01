@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "4612425e51d71ea8424e7d7aca03b315e1f6f86ea988b9095a9029959f0b5eb2",
+      "size": 4029
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "graph-idor",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "39311ae2d771c6bc5929134290cc09a650d150576e98dbc1050742379ddad736",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

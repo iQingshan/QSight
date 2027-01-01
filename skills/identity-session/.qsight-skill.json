@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "ea7ab914cd57b35fc7a789596e665f666ca676b972b996771890ba7471ef1185",
+      "size": 1749
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "identity-session",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "c90721792c5da5c2f548e0cf28702cbf64b85e5cc889bf39de763a5a9910ebe3",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

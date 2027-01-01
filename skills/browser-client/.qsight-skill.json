@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "e56ca9685ce57ab46338a6c0e51a37b808880c44bb5f342ac20acd4fcc41af2a",
+      "size": 3752
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "browser-client",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "53babe9ef8f56890dd2af58eefd9e0ce11e5f32a2f2946ceacef3f0e2f508ab2",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

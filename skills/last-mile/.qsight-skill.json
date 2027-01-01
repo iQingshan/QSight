@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "628d400841decc46ec371037ffdce84f2d4fd04696d5fd436d6e40e0f614bbc4",
+      "size": 1208
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "last-mile",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "a812be314b4bd0b4737b9dabdf6a4551505b35d397f5af694ba587621ef1714b",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

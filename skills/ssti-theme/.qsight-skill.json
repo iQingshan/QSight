@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "0e27520621572e82a2b36610a43491e16a4eba258251fc857ac3669dbdc48d1a",
+      "size": 3689
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "ssti-theme",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "21ec30984a5a2f8ac6f0e6207f9cd73df015bbd7c8abfd2be41d93a28b84989f",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "5d77526e1704d9b604c8115aeffc9b87ec370d832543b5afb5b5bd5413ee404b",
+      "size": 1223
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "agent-target",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "cba3abcd8fb2acf93963406d9a180ea41afbaae204c8dbe66369560596f7834d",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

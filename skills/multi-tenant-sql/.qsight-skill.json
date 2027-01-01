@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "eeece1207f4dcd7184d6b8a55db72bb5aa7e73653330f13640fbc050b11a51c0",
+      "size": 3478
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "multi-tenant-sql",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "7a8c0a192e475c25c3cf61af1332541ab71352df13f32134f4e8b44fcdb0bc57",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

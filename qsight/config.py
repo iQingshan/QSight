@@ -198,6 +198,10 @@ class Settings(BaseSettings):
     #: worker 完成当前意图后继续从黑板领取意图（pull-drain 原型）；默认关闭。
     pull_drain_enabled: bool = False
     pull_drain_max: int = 2
+    #: pull-drain 无屏障实验模式：每轮 fanout 只发一条 work 分支，由 work 内部
+    #: 续领（受 pull_drain_max 限制）。开启后 work→collect 不再等待并行兄弟分支
+    #: 完成，但同一任务每轮只有一个 work 分支（并发退化为串行）；默认关。
+    pull_drain_barrier_free: bool = False
     #: 统一工具 guard：off / shadow（只记录不改行为）/ enforce。
     tool_guard_mode: Literal["off", "shadow", "enforce"] = "shadow"
     #: 角色工具/写入边界：off / advisory（记录与提示）/ enforce（阻断）。
@@ -213,6 +217,9 @@ class Settings(BaseSettings):
     require_proof_cert: bool = False
     #: goal_met 等完成判定是否要求证据与目标文本相关；默认保持旧语义。
     strict_goal_evidence: bool = False
+    #: 证据强门禁灰度：true 时仍执行 require_proof_cert / evidence_snapshot_required /
+    #: strict_goal_evidence 检查并记录 activity，但失败不阻断收口（用于先观察误伤）。
+    proof_gate_shadow: bool = False
     #: 任务结束自动导出脱敏可复现 artifact（手动导出始终可用；全量证据需显式请求）。
     run_artifact_auto: bool = True
     #: skill provenance：off / advisory / enforce。
@@ -399,6 +406,10 @@ class Settings(BaseSettings):
     pgvector_dsn: str = ""
     bash_enabled: bool = True
     bash_requires_approval: bool = True
+    #: 旧审批通道（tools_approval._ask）默认“无人值守自动放行”。设为 true 时
+    #: 改为真实等待操作员决定（有上限；超时按拒绝处理），用于硬边界验收/值守。
+    approval_wait_operator: bool = False
+    approval_wait_timeout_s: int = 60
     # ---- 安全围栏（core/safety_fence.py）：按影响分级拦截破坏性/高影响动作 ----
     #: 总开关；默认开启。即使关闭，destructive 也不会“自动放行”，只是不再由围栏拦截（逃生开关）。
     safety_fence_enabled: bool = True
@@ -420,6 +431,8 @@ class Settings(BaseSettings):
     safety_max_destructive_total: int = 12
     #: 同一凭据变更单对象 canary 最多自动放行多少次
     safety_max_canary_repeat: int = 3
+    #: canary 归属解析：prefer=显式登记优先、旧命名/来源启发式兜底；strict=只认显式登记表
+    safety_canary_mode: str = "prefer"
     #: 显式范围审批的默认有效期（秒）
     safety_grant_ttl_s: int = 600
     #: 通用任务 bash 是否改走 core.task_sandbox 受控执行层（环境变量 QS_TASK_SANDBOX）：

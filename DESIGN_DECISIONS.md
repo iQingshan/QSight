@@ -580,3 +580,30 @@
 - **替代方案**：保留独立页面 + 手动预览（用户明确否定，认为不是“任务运行选择”）；让任务启动时无条件自动查外部引擎（未经任务内选择、且第三方外发需要显式触发）；只加 planner 提示不注册真实工具（不可执行）；worker 工具自动把范围外/重复资产也写库（污染资产/越界）；在 tool 内只返回 preview 让 worker 再手工调用 import（多一步，不符合用户“其余计入资产”）。
 - **理由**：用户要的是“任务运行时可调用的工具”，测绘完成后自动过滤无效资产并入库继续测试；独立页面和手动勾选是错误的产品形态。一步式 `collect_assets` 保留安全过滤（scope 重校验、去重、provenance 合并、审计），同时把动作放回任务执行流。
 - **风险/边界**：是否调用由模型决定；已用真实任务验证：planner 首轮生成“资产测绘：用 asset_search 收集 *.shfuyi.com.cn 根域资产并入库”意图，修复 stale payload lease 后 worker 调用 asset_search，FOFA 检索 92 条、范围外丢弃 0、重复 1、自动导入 91 条并写 fact #305，随后继续全域测试（任务资产最终 199 后人工停止）；但不同模型/目标下是否总会选择仍需观察。Hunter/Quake 仍只有 mock 测试；`asset_search` 把有效资产写入本地资产表，不直接产生 verified finding，后续仍需常规验证；provider 配置 UI 退化为设置组 + 管理 API，暂未在设置页提供 provider 级查询模板编辑；`web/lib/types.ts` 中仍有旧的资产测绘类型未清理（仅类型、不影响构建）；全量本地回归 **216 passed**，`tsc` 与 `next build` 通过，`web/out` 已重建并移除 `/asset-search` 路由。
+
+### D69. 前序遗留项集中落地：统计口径、canary/grant、矩阵预检、报告同步、Goal 统一、证据灰度与治理
+
+- **决定**：
+  - **统计口径**：`task_counts_map` 的 facts 排除 `state='archived'`，与 `overview.node_stats["facts"]` 使用同一口径。
+  - **finding_repair 参数化**：新增 `--merge TASK:DUP:CANON`、`--low-only-task`、`--gate-review-task`；任一显式选择参数即替换内置历史默认清单，`--defaults` 可显式追加默认；dry-run/apply 都记录本次 selection。
+  - **Canary 显式登记表**：任务级 `safety_canaries`（`list/register/unregister_canary` + API + 审批中心 UI）；`safety_canary_mode=prefer|strict`。`prefer` 仍兼容旧命名/注册来源启发式，`strict` 只认显式登记；未登记真实账号不得因名字含 canary 被放行。
+  - **agent 端授权查询/申请**：新增 worker 工具 `safety_status`（只读状态）与 `request_safety_grant`（只登记 pending 申请，去重、不创建 grant）；审批中心“安全授权”tab 新增待审批申请卡片（批准/拒绝）与 canary 登记卡片；`POST /api/tasks/{id}/safety/requests/{rid}/approve|deny` 是唯一批准路径，仍由操作员显式触发。
+  - **probe_matrix 逐请求 preflight**：外层“纯可逆写矩阵按只读 oracle 放行”后，`probe_matrix` 对每个真实渲染出的 method/url/body 再走 `safety_fence.preflight("http_request")`；被拦变体不执行并标记“已拦”，不计入离群判断。`campaign_v2_batch(authz)` 的嵌套 matrix 也复用该 child gate。`probe_matrix` 仍在真正出网前记录/消费写预算、凭据 canary 与破坏性审批。
+  - **证据强门禁灰度**：新增 `proof_gate_shadow`；开启时 `require_proof_cert` / `evidence_snapshot_required` / `strict_goal_evidence` 仍执行检查并在 `activity` 记录（按原因去重），但失败不阻断 `assessment_completion_gate` / `evidence_for`；基础 `verified+proof` 谓词与负向态判断不变，不会把未验证候选当通过。
+  - **Goal 读模型统一**：`GET /api/tasks/{id}/goals` 改为统一读模型：持久 Goal + planner `exploration_nodes(kind='goal')`，每行带 `source`/`source_id`，同时返回 `persistent` / `task_goals` / `sources`；写入源仍各自独立，不引入第二调度器。任务目标条与 ForceGraph 使用统一列表。
+  - **报告 / claims / fact_state 全量同步**：新增 `qsight.core.finding_sync`（dry-run/apply CLI）：以 findings 行为主状态，清理负向 finding 的旧正向 report；为每条 finding 补/更正 claim（proof-backed verified→verified、负向→refuted、其余→candidate，更正走 `claims.correct` 追加）；同步 `fact_state(finding_state)` 到 active/refuted 并经 `fact_state.ingest` 投影世界状态。幂等；`--apply` 前 SQLite online backup。
+  - **验证语义重验规则**：`finding_reconcile.semantic_reverification` 对已 verified 但语义证据不足的行输出只读复验队列：proof_level/quotes 不足、`proof_basis` 为空/静态分析/机械复盘、链式影响声明缺非空 `chain_steps` ProofObject；不自动降级，必须独立复验后再改状态。
+  - **记忆 / skills 治理**：`Store.add_knowledge` 成为统一治理写入点：默认先过 `memory_governance.authorize_write`（`rag_verified_only` 开时旧绕过入口一并被拦），写入后记录 provenance；`rag.ingest` 传 `governed=True` 避免重复。37 个存量技能已 bootstrap `.qsight-skill.json` sidecar，audit 37/37 ok。
+  - **pull-drain 屏障**：新增 `pull_drain_barrier_free`（默认关，需同时 `pull_drain_enabled=true`）：fanout 每轮只发一条 work 分支，其余 open 意图由 work 内部 `_pull_drain_extra` 续领；在该模式下 `work→collect` 不再等待并行兄弟分支，但每轮只有一个 work 分支（并发退化），是显式实验开关而非默认调度替换。
+  - **角色/工具硬边界旧通道（灰度）**：`tools_approval._ask` 新增 `approval_wait_operator`（默认关）：开启后旧自动放行通道改为真实等待操作员在审批中心决定，超时 fail-closed 拒绝；默认关保持旧语义。`campaign_v2_batch` 的嵌套 authz matrix 已接入逐请求预检。
+  - **多主机 / 长程 shadow**：复核 D36 已实现（`multi_host_campaign` 只读聚合、`longhorizon_shadow` 只观察/不接管调度），本轮不将其改造成第二调度源。
+- **替代方案**：直接把所有安全/证据开关默认拉满（会误伤存量任务与无人值守流程）；为 pull-drain 直接删掉所有 Send 并发（未经真实长跑验证，回滚成本高）；只在前端翻译术语或只补文档；把 claims 当第二事实源反向改 findings；让 agent 自动创建 grant（违反“仅操作员授予”）；只修 `rag.ingest` 不修 `Store.add_knowledge`（API/tools/reports 仍绕过）。
+- **理由**：把审计中仍可局部闭环的项做成可验证的增量：显式登记/审批保留人类边界，矩阵预检把配额落到真实请求，报告/claims/fact_state 同步与语义复验队列解决历史残留，Goal 统一先统一读模型而不引入第二写者；对需要真实长跑/并发调度验证的屏障与旧通道采用默认关的灰度开关。
+- **风险/边界**：
+  - `pull_drain_barrier_free` 只验证了 fanout 纯函数与既有 15 项本地回归，**未做真实长跑验证**；开启后单轮并发退化为 1，且剩余计划意图仍依赖 `pull_drain_max`（默认 2）逐轮消化；默认仍关闭。完整的“多分支并发 + 无 fan-in 屏障”外部调度器仍是后续架构项。
+  - `approval_wait_operator` 仅覆盖 `tools_approval._ask` 旧通道；chat/旧 manager、sidecar oast/propose、`probe_many` 内嵌请求、`compare_with` 第二 URL 的硬边界仍未全部收编；`tool_guard` 的 shadow/advisory 默认策略未改。默认关时旧自动放行语义仍在。
+  - `proof_gate_shadow` 只改变“是否阻断”，不改变基础 `verified+proof` 谓词；开启期间不应把 shadow 记录当作“已通过强门禁”；切换 enforce 前需核对 activity 中灰度记录。
+  - `finding_sync` 会把所有 active finding 写成 claim（包括 candidate），与过去“claims 只记录反证”不同；若未来 claims 只作为更正层而非全量账本，需要调整 projection 规则。`semantic_reverification` 是启发式规则，不自动改状态。
+  - canary strict 模式下必须预先登记自建对象，否则凭据变更一律审批；`safety_status`/`request_safety_grant` 已挂到 worker 核心工具与 COMMON_SAFE_TOOLS，但模型是否主动调用取决于提示词。
+  - 新设置已进入 `config_schema`（安全/前沿组），但未对每个新开关做真实 UI 点击回归；审批中心新增卡片通过 `tsc`、`next build` 与实时 API smoke。
+  - 全量本地回归 **231 passed**（其中新增 15 项 `tests_local/test_backlog_landing.py`，不入 Git）；`tsc --noEmit`、`next build` 通过；实时 API 验证 `safety` 新字段、canary 增删、统一 goals 返回（persistent 1 + task_goal 5）。多主机/长程仍按 D36 既有边界，未新增调度接管。

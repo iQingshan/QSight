@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "4c7e78ace553f0325744ff707e560e4207488cdf726fbe95c544c21f04515c7f",
+      "size": 7553
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "coremail-wmcall-dlp",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "5e15666927cef36e3124f275c9f1bb04100d4d2e1baba23cc2743bb603ac24e6",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

@@ -46,8 +46,9 @@ export default function TaskGoalBar({ id }: { id: string }) {
     <section className={`goalbar ${primary ? "has-goal" : ""}`}>
       <div className="goalbar-main">
         <div className="goalbar-top">
-          <span className="goalbar-kicker"><Icon name="target" size={13} /> 持久目标</span>
+          <span className="goalbar-kicker"><Icon name="target" size={13} /> 任务目标</span>
           <span className={`goalbar-state state-${state}`}>{stateLabel[state] || state}</span>
+          {primary?.source === "task_goal" ? <span className="goalbar-wf">规划分解</span> : null}
           {primary?.workflow ? <span className="goalbar-wf">{primary.workflow}</span> : null}
           {goals.length > 1 ? <span className="goalbar-more">+{goals.length - 1} 个 Goal</span> : null}
         </div>

@@ -631,11 +631,47 @@ export interface SafetyStatus {
   last_event?: SafetyEvent | null;
   active_grants?: SafetyGrant[];
   grants_total?: number;
+  canaries?: SafetyCanary[];
+  canary_registry_mode?: string;
+  grant_requests?: SafetyGrantRequestItem[];
+  grant_requests_pending?: number;
   writes?: SafetyWrites;
   top_fingerprints?: SafetyFingerprint[];
   has_blocks?: boolean;
   needs_attention?: boolean;
   [key: string]: unknown;
+}
+
+/** 显式登记的自建 canary（任务级；用于单对象凭据变更归属判定）。 */
+export interface SafetyCanary {
+  name: string;
+  credential_id?: number;
+  note?: string;
+  added_by?: string;
+  added_at?: string;
+}
+
+/** agent 提交的 scoped 授权申请；只有操作员批准后才会生成 grant。 */
+export interface SafetyGrantRequestItem {
+  id: string;
+  task_id?: string;
+  status: "pending" | "approved" | "denied" | string;
+  tool?: string;
+  action?: string;
+  target?: string;
+  method?: string;
+  object_ids?: string[];
+  allow_mass?: boolean;
+  max_actions?: number;
+  ttl_s?: number;
+  note?: string;
+  reason?: string;
+  requested_by?: string;
+  created_at?: string;
+  resolved_at?: string;
+  resolved_by?: string;
+  grant_id?: string;
+  resolution_note?: string;
 }
 
 /** POST /api/tasks/{id}/safety/approve 请求体（字段名与后端 SafetyGrantRequest 完全一致）。 */

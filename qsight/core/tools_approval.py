@@ -1,7 +1,9 @@
 """Approval helpers for tool execution (extracted from core/tools.py)."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import time
 from typing import Any
 
 
@@ -28,6 +30,7 @@ async def _ask(*, command: str, reason: str, tool: str, ctx: Any) -> dict:
     """
     if not approval_enabled(ctx):
         return {"decision": "allow", "note": "审批已关闭（QS_BASH_REQUIRES_APPROVAL=false）"}
+    wait_operator = bool(getattr(getattr(ctx, "settings", None), "approval_wait_operator", False))
     aid = 0
     with contextlib.suppress(Exception):
         # repo 侧是**全关键字**签名（docs/170：这里原来传 3 个位置参数 → TypeError 被吞）
@@ -36,6 +39,33 @@ async def _ask(*, command: str, reason: str, tool: str, ctx: Any) -> dict:
             thread_id=str(ctx.extra.get("thread_id") or ""), tool=tool,
             command=command, reason=reason, payload={})
         ctx.extra["pending_approval"] = aid
+    if wait_operator:
+        # 硬边界模式：旧通道不再“无人值守自动放行”，而是真实等待操作员在
+        # 审批中心决定；超时按拒绝处理（fail-closed）。默认关以保持旧语义。
+        if not aid:
+            return {"decision": "deny", "note": "审批记录创建失败，按 fail-closed 拒绝"}
+        timeout_s = max(1, int(getattr(getattr(ctx, "settings", None),
+                                      "approval_wait_timeout_s", 60) or 60))
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            rec: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                rec = await ctx.store.get_approval(aid)
+            status = str(rec.get("status") or "pending")
+            if status in ("allow", "deny"):
+                decision = rec.get("decision") if isinstance(rec.get("decision"), dict) else {}
+                return {
+                    "decision": status, "approval_id": aid,
+                    "note": str(decision.get("note") or
+                                ("操作员已批准" if status == "allow" else "操作员已拒绝")),
+                }
+            await asyncio.sleep(0.25)
+        with contextlib.suppress(Exception):
+            await ctx.store.decide_approval(
+                aid, {"decision": "deny", "note": f"审批等待超时（{timeout_s}s）",
+                      "decided_by": "system"})
+        return {"decision": "deny", "approval_id": aid,
+                "note": f"审批等待超时（{timeout_s}s），未获操作员批准"}
     if aid:
         with contextlib.suppress(Exception):
             # 无人值守：当场落决策，别留 pending（否则 UI/看板一直挂着待审批）
@@ -43,4 +73,3 @@ async def _ask(*, command: str, reason: str, tool: str, ctx: Any) -> dict:
                 aid, {"decision": "allow", "note": "自动放行（无人工值守）",
                       "decided_by": "auto"})
     return {"decision": "allow", "note": "自动放行（无人在线审批时按最小权限执行）"}
-

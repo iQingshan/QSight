@@ -183,6 +183,19 @@ class WriteFileArgs(BaseModel):
 class ApprovalArgs(BaseModel):
     command: str
     reason: str = ""
+class SafetyStatusArgs(BaseModel):
+    pass
+class RequestSafetyGrantArgs(BaseModel):
+    tool: str = Field(default="*", description="被拦工具名（如 http_request / bash / probe_matrix）或 *")
+    action: str = Field(default="*", description="安全分类 kind（如 http_delete / bash_destructive）或 *")
+    target: str = Field(default="*", description="动作目标（METHOD URL / bash:<hash> / *）；从拦截文案复制，越精确越易获批")
+    method: str = Field(default="", description="可选 HTTP/动作方法")
+    object_ids: list[str] = Field(default_factory=list, description="本次授权的对象范围（canary 对象 id）；批量动作必须列出")
+    max_actions: int = Field(default=1, ge=1, le=200, description="申请覆盖的总动作/对象数（批量需与 allow_mass 一起）")
+    ttl_s: int = Field(default=600, ge=1, le=86400, description="申请有效期（秒）")
+    allow_mass: bool = Field(default=False, description="批量/多对象动作必须为 true")
+    note: str = Field(default="", description="给操作员看的备注（为什么是这个对象）")
+    reason: str = Field(default="", description="为什么必须执行该动作、最小证明是什么")
 class SearchExperienceArgs(BaseModel):
     query: str = Field(description="要找的经验：目标类型、技术栈、失败模式")
     limit: int = Field(default=5, ge=1, le=10)

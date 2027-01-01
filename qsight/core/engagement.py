@@ -270,10 +270,15 @@ async def assessment_completion_gate(store: Any, task_id: str) -> tuple[bool, st
         # task.collect/finalize call this gate whenever ``goals_done`` is true.
         # Flags off => zero change for existing general/bench tasks.
         _ngate = await _pg.proof_cert_gate(store, task_id)
+        _shadow = await _pg.proof_gate_shadow_enabled(store, task_id)
         if _ngate.strict_goal:
             _sg_ok, _sg_why = await _pg.strict_goal_evidence_gate(store, task_id)
             if not _sg_ok:
-                return (False, _sg_why)
+                if _shadow:
+                    await _pg.note_proof_gate_shadow(
+                        store, task_id, gate="strict_goal_evidence", why=_sg_why)
+                else:
+                    return (False, _sg_why)
         if _ngate.active:
             try:
                 _nrows = [dict(r) for r in await store._fetchall(
@@ -292,17 +297,28 @@ async def assessment_completion_gate(store: Any, task_id: str) -> tuple[bool, st
                 if not _ok:
                     bad.append(f"#{int(_r.get('id') or 0)} {_why}")
             if bad:
-                return (False, "完成门禁加固：verified+proof finding 缺少可离线验证的 "
-                               "ProofObject 或完整证据快照，暂不得 goals_proven/done："
-                               + "；".join(bad[:6]))
+                _why_bad = ("完成门禁加固：verified+proof finding 缺少可离线验证的 "
+                            "ProofObject 或完整证据快照，暂不得 goals_proven/done："
+                            + "；".join(bad[:6]))
+                if _shadow:
+                    await _pg.note_proof_gate_shadow(
+                        store, task_id, gate="proof_cert/snapshot", why=_why_bad)
+                else:
+                    return (False, _why_bad)
         return True, ""
     # strict_goal_evidence (default off): proven goals must carry evidence whose
     # text is target-relevant.  This runs here so collect/finalize/check_completion
     # all see the same verdict for assessment tasks.
     _sg_ok, _sg_why = await _pg.strict_goal_evidence_gate(store, task_id)
     if not _sg_ok:
-        return (False, _sg_why)
+        _shadow = await _pg.proof_gate_shadow_enabled(store, task_id)
+        if _shadow:
+            await _pg.note_proof_gate_shadow(
+                store, task_id, gate="strict_goal_evidence", why=_sg_why)
+        else:
+            return (False, _sg_why)
     _cert_gate = await _pg.proof_cert_gate(store, task_id)
+    _shadow = await _pg.proof_gate_shadow_enabled(store, task_id)
     try:
         rows = [dict(r) for r in await store._fetchall(
             "SELECT id, title, severity, verify_state, impact_state, proof_level,"
@@ -323,6 +339,14 @@ async def assessment_completion_gate(store: Any, task_id: str) -> tuple[bool, st
             continue
         state = str(r.get("verify_state") or "candidate").strip().lower()
         if state in _NEGATIVE_VERIFY_STATES:
+            continue
+        if _shadow and _cert_gate.active and _pg.verified_with_proof(r):
+            # Grayscale: the base verification/proof-quote predicate passed; only
+            # the newly-enabled certificate/snapshot requirement failed.  Record
+            # it instead of blocking until operators confirm no false positives.
+            await _pg.note_proof_gate_shadow(
+                store, task_id, gate="proof_cert/snapshot", why=_why)
+            confirmed.append(r)
             continue
         blocked.append((r, _why))
     if blocked:
@@ -856,6 +880,12 @@ async def check_completion(ctx: Any, *, allow_stop: bool = True) -> bool:
         return False
     # strict_goal_evidence (default off): proven goals need target-relevant proof.
     _sg_ok, _sg_why = await _pg.strict_goal_evidence_gate(ctx.store, ctx.task_id)
+    if not _sg_ok:
+        if await _pg.proof_gate_shadow_enabled(ctx.store, ctx.task_id,
+                                              settings=getattr(ctx, "settings", None)):
+            await _pg.note_proof_gate_shadow(
+                ctx.store, ctx.task_id, gate="strict_goal_evidence", why=_sg_why)
+            _sg_ok = True
     if not _sg_ok:
         _flag = "strict_goal_evidence_noted"
         tmemo = (getattr(ctx, "extra", None) or {}).get("task_memo")

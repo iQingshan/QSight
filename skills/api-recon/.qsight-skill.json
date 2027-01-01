@@ -1,0 +1,63 @@
+{
+  "file_count": 10,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "58db88f39d91dc9c278cbeb33c414238dacd52b5d9dad8ffa6531ad7be7063bb",
+      "size": 18800
+    },
+    {
+      "path": "reference.md",
+      "sha256": "1059ccaa2518cd6c95691f817d20cf6aa571b6b69a3df57ef50721e34e087279",
+      "size": 19926
+    },
+    {
+      "path": "scripts/build_perm_tree.py",
+      "sha256": "0a4814fc3576c617b2ea92efcb9d3741070a58c058924d5872beb3b8586863ba",
+      "size": 8164
+    },
+    {
+      "path": "scripts/extract_route_map.py",
+      "sha256": "a96fce4cdf77ebdc0b099ba2259e2613c68be639c271250121761bd7c3a594ad",
+      "size": 1351
+    },
+    {
+      "path": "scripts/harvest_static.py",
+      "sha256": "616f9f7e3e54cd5cfeb53b25f62130602c710ca8206fddcee119e0b666dc1198",
+      "size": 12067
+    },
+    {
+      "path": "scripts/package-lock.json",
+      "sha256": "d4c4e0814dbc89f73ad11a3c978963c9d44fd064e98323732060293b210c5413",
+      "size": 37211
+    },
+    {
+      "path": "scripts/package.json",
+      "sha256": "389b649021e814c1874be39372ffd88a3f2873102dd6b86649e860a7311e48fa",
+      "size": 217
+    },
+    {
+      "path": "scripts/preload.js",
+      "sha256": "73b3dfb193bc756acb14a8f2b801440812762dd152d729d05b903b10fa3b5998",
+      "size": 13033
+    },
+    {
+      "path": "scripts/runtime_harvest.js",
+      "sha256": "63bd38ea82ab9028451a28d2fd460eb91b4016592baebfb2d45cae5b18ef3f83",
+      "size": 11629
+    },
+    {
+      "path": "scripts/spider_mpa.py",
+      "sha256": "829f6d0c01e036880ba227e46d4aa3669185c0ee9786efac12b8708990a28fa3",
+      "size": 9241
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "api-recon",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "374f9e60bd8ff6b409320ef2cf0f6d4fce6dc99bebb5b68a2c9265ec8cd19d6e",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

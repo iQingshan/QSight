@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "3a70ed5188844cbd0d6d2370078c12fe6056cb3a5885c08ba165fbc1073e849a",
+      "size": 1355
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "coverage-matrix",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "5bebce55e45931aa68270c602ef8c9ad817a9314a4af93e2c8981e81c4d4eaed",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}

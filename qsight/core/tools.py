@@ -51,6 +51,7 @@ from qsight.core.scan import scan_param
 from qsight.core.terminal import ScopeViolation
 from qsight.core.tool_schemas import (
     AddIntentArgs, ApprovalArgs, AssetSearchArgs, BashArgs, BrowseArgs, BrowserArgs, CompanyScopeArgs, ConstraintsArgs,
+    RequestSafetyGrantArgs, SafetyStatusArgs,
     CredentialArgs, CredentialRuleArgs, DiscardFindingArgs, DiscoverArgs, ExpandDigestArgs, ExploitSearchArgs,
     GetTraceHandleArgs, GoalMetArgs, GraphOverviewArgs, GraphqlArgs, HarvestArgs, HttpRequestArgs, HttpScanArgs,
     InsertAssetsArgs, IntelArgs, InvalidateFactArgs, KillWorkArgs, ListAssetsArgs,
@@ -322,6 +323,15 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
                 ctx, _name, kw, getattr(_sf, "assessment", None))
             if _cp_lock_blk:
                 return _cp_lock_blk
+            # probe_matrix 的“纯可逆写矩阵”在外层会被按只读 oracle 放行；其内部
+            # 逐变体真正出网前还要再过一次单请求 preflight（见 probe_matrix 循环），
+            # 否则可逆写会绕过写预算/凭据变更/canary 计数。
+            _matrix_child_gate = bool(
+                _name in ("probe_matrix", "campaign_v2_batch")
+                and _sf.allowed
+                and str(getattr(_sf, "effect", "") or "") in ("allow", "disabled"))
+            if _matrix_child_gate:
+                ctx.extra["_matrix_child_gate"] = True
             _ob = None
             if _name in _oracle_gate.GATED_TOOLS:
                 _ob = await _oracle_gate.gate_async(ctx, _name, kw)
@@ -362,6 +372,9 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
                 await _ei_t.register_call(ctx.store, ctx.task_id, ctx.intent_id,
                                           _name, _call_id, _rjid)
             result = await _orig(**kw)
+            if _matrix_child_gate:
+                with contextlib.suppress(Exception):
+                    ctx.extra.pop("_matrix_child_gate", None)
             with contextlib.suppress(Exception):
                 from qsight.core import replay_policy as _rp_j2
                 await _rp_j2.after(ctx, _rjid, result)
@@ -1903,6 +1916,8 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
         _deadline = time.monotonic() + max(1.0, float(total_timeout_s or 30))
         _stop = False
         _timed_out = 0
+        _blocked = 0
+        _child_gate = bool((ctx.extra or {}).get("_matrix_child_gate"))
         for meth in _meths:
             if _stop:
                 break
@@ -1923,6 +1938,37 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                         _timed_out += 1
                         break
                     _per = max(0.2, min(float(timeout_s or 20), _left))
+                    # 非破坏性矩阵（尤其是纯可逆写 oracle）外层可能只做只读放行
+                    # （docs/366 §3.2 #3）。逐变体出网前按真实渲染出的 method/url/body
+                    # 重新过一次安全围栏，使写预算、凭据 canary 与破坏性审批对
+                    # “真正要发的请求”生效，而不是只对最坏分类生效。
+                    if _child_gate:
+                        try:
+                            _child = await _safety_fence.preflight(
+                                ctx, "http_request", {
+                                    "url": u, "method": meth or "GET", "body": body,
+                                    "credential_id": int(ident or 0),
+                                    "anonymous": int(ident or 0) == 0,
+                                },
+                                role=str((ctx.extra or {}).get("role") or "worker"),
+                            )
+                        except Exception as _gexc:  # noqa: BLE001
+                            _child = _safety_fence.fail_closed(
+                                ctx, "http_request",
+                                {"url": u, "method": meth or "GET", "body": body}, _gexc)
+                        if not _child.allowed:
+                            rows.append({
+                                "label": f"{meth or 'GET'} i={ident} "
+                                         f"{param or '—'}={v or '—'}",
+                                "status": "BLOCKED", "len": "", "blocked": True,
+                                "sig": f"BLOCKED|{getattr(_child, 'effect', '')}",
+                                "error": str(getattr(_child, "reason", "") or ""),
+                                "message": str(getattr(_child, "message", "") or ""),
+                                "url": u[:110],
+                            })
+                            _blocked += 1
+                            _stop = True
+                            break
                     try:
                         out = await asyncio.wait_for(
                             http_request(url=u, method=meth or "GET", body=body,
@@ -1955,16 +2001,17 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                                  "url": u[:110]})
         if not rows:
             return "矩阵没有发出任何请求（检查 url/参数）。"
-        sigs = [r["sig"] for r in rows if not r.get("timeout")]
+        sigs = [r["sig"] for r in rows
+                if not r.get("timeout") and not r.get("blocked")]
         common = max(set(sigs), key=sigs.count) if sigs else ""
         table = ["| # | 变体 | 状态 | 长度 | 内容指纹/字段 | 与基线 |", "|---|---|---|---|---|---|"]
         odd: list[str] = []
         for i, r in enumerate(rows, 1):
-            same = ("超时" if r.get("timeout")
+            same = ("**已拦**" if r.get("blocked") else "超时" if r.get("timeout")
                     else "一致" if r["sig"] == common else "**不同**")
             table.append(f"| {i} | `{r['label']}` | {r['status']} | {r['len']} | "
                          f"{r.get('body','') or '—'}{(' · ' + r['keys'][:36]) if r.get('keys') else ''} | {same} |")
-            if not r.get("timeout") and r["sig"] != common:
+            if not r.get("timeout") and not r.get("blocked") and r["sig"] != common:
                 odd.append(f"- `{r['label']}` → {r['status']} {r['len']}B body:{r.get('body','') or '—'}"
                            f"{(' keys:' + r['keys'][:60]) if r.get('keys') else ''}　{r['url']}")
         if odd:
@@ -1980,12 +2027,19 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                 + "\n".join(table))
         if odd:
             tail = "\n\n**离群行**（响应与基线不同 = 有信息量）：\n" + "\n".join(odd[:8])
+        elif _blocked:
+            tail = (f"\n\n⚠ 安全围栏逐请求预检拦截了 {_blocked} 个变体（见上表 **已拦** 行）："
+                    "未执行的变体不能据此判断“响应一致”。需要时用 `safety_status` 查看状态，"
+                    "或 `request_safety_grant` 申请精确授权；等待期间改用只读/最小证明路径。")
         elif _timed_out:
             tail = ("\n\n⚠ 请求超时 / 总时长到点，已**快速止损**并返回已有结果；"
                     "超时行不代表“响应一致”，不要据此加值或下结论。")
         else:
             tail = ("\n\n全部变体响应一致：这个参数位/身份位**没有**差异 → 换维度"
                     "（换参数名、换对象类型、换路径、换方法），别在同一维度上继续加值。")
+        if _blocked and odd:
+            tail += (f"\n\n⚠ 另有 {_blocked} 个变体被安全围栏逐请求预检拦截，未执行；"
+                     "上表 **已拦** 行不计入离群判断。")
         verdict = ("\n\n判读：离群行里若出现**他人数据/更大数据量/不同身份的内容** → 越权/IDOR，"
                    "**同长度但 body 指纹/字段不同也算离群**；把最小请求 + 响应原文写进 `report_finding`；"
                    "若出现报错/长度跳变 → 注入候选，"
@@ -3273,6 +3327,55 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
         return "审批通过，可继续" if d.get("decision") == "allow" else \
             f"审批被拒绝：{d.get('note', '')}"
 
+    async def safety_status() -> str:
+        """查看当前任务的安全围栏状态、有效授权与待审批申请。"""
+        try:
+            st = await _safety_fence.status(
+                ctx.store, ctx.task_id, settings=getattr(ctx, "settings", None))
+        except Exception as exc:  # noqa: BLE001
+            return f"ERROR: 读取安全围栏状态失败：{type(exc).__name__}: {exc}"
+        slim = {
+            "enabled": st.get("enabled"),
+            "impact_counts": st.get("counts"),
+            "blocked_total": st.get("blocked_total"),
+            "canary_total": st.get("canary_total"),
+            "active_grants": st.get("active_grants"),
+            "grant_requests_pending": st.get("grant_requests_pending"),
+            "grant_requests": st.get("grant_requests"),
+            "canaries": st.get("canaries"),
+            "canary_registry_mode": st.get("canary_registry_mode"),
+            "writes": st.get("writes"),
+            "recent_events": st.get("events", [])[-3:],
+        }
+        return ("安全围栏状态（只读；授权必须由操作员批准）：\n"
+                + json.dumps(slim, ensure_ascii=False, indent=2)[:5000])
+
+    async def request_safety_grant(tool: str = "*", action: str = "*", target: str = "*",
+                                   method: str = "", object_ids: list[str] | None = None,
+                                   max_actions: int = 1, ttl_s: int = 600,
+                                   allow_mass: bool = False, note: str = "",
+                                   reason: str = "") -> str:
+        """提交 scoped 安全授权**申请**（仅登记待审批，绝不自动授予）。"""
+        try:
+            req = await _safety_fence.create_grant_request(
+                ctx.store, ctx.task_id, tool=tool, action=action, target=target,
+                method=method, object_ids=object_ids or [], max_actions=max_actions,
+                ttl_s=ttl_s, allow_mass=allow_mass, note=note, reason=reason,
+                requested_by="worker",
+                limits=_safety_fence.SafetyLimits.from_ctx(ctx),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return f"ERROR: 登记安全授权申请失败：{type(exc).__name__}: {exc}"
+        return (
+            f"已登记待审批安全授权申请 {req.get('id')}（仍为未授权状态，动作不会自动放行）。\n"
+            f"请求范围：tool={req.get('tool')} action={req.get('action')} "
+            f"target={req.get('target')} method={req.get('method') or '—'} "
+            f"object_ids={req.get('object_ids')} allow_mass={req.get('allow_mass')} "
+            f"max_actions={req.get('max_actions')} ttl_s={req.get('ttl_s')}。\n"
+            "请操作员在「审批中心 → 安全授权」中批准或拒绝；不要重复提交同一申请，"
+            "也不要把“已申请”当成“已授权”。等待期间改用只读/最小证明路径。"
+        )
+
     async def discard_finding(finding_id: int = 0, reason: str = "") -> str:
         # repo 是 (task_id, finding_id, *, intent_id, reason)（docs/170：`by=` 不存在）
         await ctx.store.discard_finding(ctx.task_id, int(finding_id),
@@ -4015,6 +4118,11 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
         _tool("load_skill", "按名字加载技能方法论（SKILL.md 或附件），加载即计数。", SkillArgs, load_skill, read_only=True),
         _tool("request_tool_approval", "高风险动作前申请人工审批（阻塞直到有人决策）。", ApprovalArgs,
               request_tool_approval),
+        _tool("safety_status", "查看当前任务的安全围栏状态：计数、有效 scoped 授权、待审批申请、已登记 canary。",
+              SafetyStatusArgs, safety_status, read_only=True),
+        _tool("request_safety_grant", "被安全围栏拦截时，为精确的 tool/action/target 申请操作员 scoped 授权。"
+                                     "只登记待审批申请，不会自动授予；批量动作须 allow_mass 并列出 object_ids。",
+              RequestSafetyGrantArgs, request_safety_grant),
         _tool("discard_finding", "显式丢弃一条证明不了的候选发现（带原因），不进入报告也不计入目标。", DiscardFindingArgs, discard_finding),
         _tool("verify_finding", "独立复核一条发现：用**不同意图**重新触发，给出 verified / not_reproduced / suspect。"
                              "原始发现意图不能给自己作证。verified 需 positive/negative/oracle + proof_level>=3；"

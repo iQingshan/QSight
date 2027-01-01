@@ -56,6 +56,7 @@ COMMON_SAFE_TOOLS: tuple[str, ...] = (
     "finish_intent", "record_fact", "report_finding", "insert_assets",
     "record_hypothesis", "record_experience", "record_credential",
     "record_intelligence", "request_tool_approval", "load_skill", "list_skills",
+    "safety_status", "request_safety_grant",
     "progress_check", "list_findings", "list_assets", "list_credentials",
     "list_proofs", "get_trace_handle", "get_worker_trace", "traffic_search",
     "traffic_get", "node_detail", "evidence_search", "search_experience",

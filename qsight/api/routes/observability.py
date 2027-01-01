@@ -488,7 +488,7 @@ async def task_projection(task_id: str, request: Request) -> dict:
 
 @router.get("/tasks/{task_id}/goals")
 async def task_goals(task_id: str, request: Request) -> dict:
-    """持久 Goal 列表与 open/done 汇总。"""
+    """统一 Goal 读模型：持久 Goal + planner 分解目标（带 source 标记）。"""
     from qsight.core import goal_engine
 
     return await goal_engine.summary(request.app.state.store, task_id)

@@ -1,0 +1,18 @@
+{
+  "file_count": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "56b2cef6505b0f5e3be7596cfc0bba1f89e417abafcf4c5af83696055be926d1",
+      "size": 1733
+    }
+  ],
+  "installed_at": "2027-01-01T18:32:41+00:00",
+  "name": "business-logic",
+  "schema": "qsight.skill-provenance/1",
+  "schema_version": 1,
+  "sealed_at": "2027-01-01T18:32:41+00:00",
+  "sha256": "9480dc53fbc3bca2f3468a53046dc7cf04b91c28ac306690d0eaa6c05ad63992",
+  "source": "bootstrap",
+  "version": "0.0.0"
+}
