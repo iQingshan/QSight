@@ -254,3 +254,10 @@
 - **替代方案**：所有意图共用一个 `worker_count`（旧行为）；从 `worker_count` 静态划出 N 个槽给验证（会减少探索总量）；验证无限并发/完全异步（可能打爆 host 与 LLM 网关）；只靠 planner 提示降低验证优先级；为验证单独起进程/外部队列（当前规模过重）。
 - **理由**：验证是“证明/复核”而不是“扩面”，其节奏不应挤占探索/利用；独立 lane 既保留探索容量，又给验证明确上限。分类复用 worker 实际使用的 `roles.infer_role`，避免调度角色与实际执行角色不一致；不按目标/基准名分类。
 - **风险/边界**：总 worker 并发上限变为 `primary + verify`；`llm_max_concurrency` 仍是共享总闸，验证可能需要等 LLM；host 负载最多增加验证通道的 `per_host`；验证意图超过容量时会被延后而非丢弃（仍 open）。默认开启；设为 `verify_lane_enabled=false` 可回退旧共享槽行为；通道在 Task 图构建时创建，故为 `new_task` 生效。
+- **实现层的额外取舍（用户未指定，逐项记录）**：
+  1. **分类依据**：用 `roles.infer_role`（worker 实际使用的同一套角色推断）+ payload 显式 `lane` 覆盖，不用摘要关键词表、不按目标/基准名、不让 planner 写死优先级。替代方案：摘要正则匹配“验证/复核”；按 target 或 benchmark 类型优先；由 planner 在 payload 写死 `lane`。理由：避免调度角色与实际执行角色不一致，也不为目标特判。
+  2. **host 闸门**：验证通道用独立 `verify_lane_per_host`，不共享 primary 的 `max_inflight_per_host`。替代方案：共享 host 闸门（仍会占探索 host 槽）；只设全局验证上限、不限 host；完全不放 host 闸门。理由：单目标/多目标都不让验证把探索 host 槽挤掉，同时给 host 明确上限。
+  3. **容量与溢出**：plan/refill/drain 总量按 `primary + verify`，claim 用 `lane_limits`；单轮超出验证容量的 verifier 意图留在 open 下一波再领。替代方案：plan 目标仍只算 primary（验证仍会减少探索计划）；丢弃多余验证；允许超领后在 work 里无限排队；把溢出验证强行转到 primary。理由：保留探索容量，验证不丢，但有界。
+  4. **端点锁顺序**：验证分支先拿 lane 槽，再取端点锁。替代方案：沿用旧顺序（先端点锁再等槽，验证排队时会握住端点锁）；验证使用独立端点锁（会放松同一端点互斥）。理由：不阻塞探索同端点，同时保留端点互斥的质量保护。
+  5. **LLM 总并发**：`llm_max_concurrency` 仍全局共享，不新开验证 LLM 池；LLM retester 原有 `_SEM=2` 保持不动。替代方案：把 LLM 并发也分 lane/预留；提高 `llm_max_concurrency`；把 retester 并入验证 lane。理由：先解决 worker 槽位挤占，避免为了“独立”悄悄提高网关总压力；后续有排队数据再单独设计 LLM 预算。
+  6. **默认与生效**：默认开启、每任务可配、`new_task` 生效、`verify_lane_enabled=false` 回退；不预先从 `worker_count` 里划走固定槽。替代方案：默认关闭等人工开启；从 `worker_count` 静态预留 2 个验证槽（探索总量反降）；常开不可回退。理由：默认保留完整探索容量，同时给验证独立通道；灰度/回退成本低。
