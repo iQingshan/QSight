@@ -85,6 +85,11 @@ export const api = {
   },
   findings: (id?: string) =>
     request<{ items: Finding[] }>(`/api/findings${id ? `?task_id=${id}` : ""}`),
+  /** 全库漏洞（全局「漏洞」页）：服务端按 id 倒序返回最近 limit 条，已排除 merged 合并项。
+   *  与 `findings(id)` 不同，这里不带 task_id，一次聚合所有任务的漏洞。 */
+  allFindings: (limit = 1000) =>
+    request<{ items: Finding[]; total?: number }>(
+      `/api/findings?limit=${encodeURIComponent(String(limit))}`),
   assets: (id?: string) => request<{ items: Asset[] }>(`/api/assets${id ? `?task_id=${id}` : ""}`),
   approvals: (status = "pending") => request<{ items: Approval[] }>(`/api/approvals?status=${status}`),
   decide: (id: number, decision: "allow" | "deny", note = "") =>

@@ -29,6 +29,7 @@ const NAV_GROUPS: { group: string; items: { href: string; icon: string; label: s
   {
     group: "观测",
     items: [
+      { href: "/vulns", icon: "bug", label: "漏洞" },
       { href: "/llm", icon: "bolt", label: "模型" },
       { href: "/logs", icon: "search", label: "日志" },
       { href: "/approvals", icon: "approvals", label: "审批" },
@@ -49,7 +50,7 @@ const NAV = NAV_GROUPS.flatMap((g) => g.items);
 const PAGE_TITLE: Record<string, string> = {
   "/": "总览", "/tasks": "任务", "/task": "任务详情", "/chat": "对话",
   "/scheduler": "调度", "/traffic": "流量", "/replayer": "重放", "/skills": "技能",
-  "/mcp": "MCP", "/llm": "模型", "/logs": "日志", "/approvals": "审批",
+  "/mcp": "MCP", "/llm": "模型", "/logs": "日志", "/approvals": "审批", "/vulns": "漏洞",
   "/agents": "角色", "/rag": "知识", "/archives": "归档", "/settings": "设置",
   "/ops": "运维",
 };

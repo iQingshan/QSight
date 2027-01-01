@@ -30,6 +30,17 @@ export interface Activity {
   created_at: string;
 }
 
+/** Proof Object 2.0 证书摘要（列表接口随 finding 附带；无证书时 proof 为 null/缺省）。 */
+export interface FindingProofSummary {
+  proof_id?: string;
+  proof_level?: number;
+  proof_basis?: string;
+  /** 离线校验 + 哈希链校验均通过才为 true */
+  verified?: boolean;
+  certificate_digest?: string;
+  [key: string]: unknown;
+}
+
 export interface Finding {
   id: number;
   title: string;
@@ -39,6 +50,8 @@ export interface Finding {
   created_at: string;
   intent_id?: number;
   updated_at?: string;
+  /** 所属任务（全库列表按它 join 任务标题 / 状态） */
+  task_id?: string;
   /** 候选 / verified / not_reproduced / discarded（shannon 式候选池） */
   verify_state?: string;
   verify_note?: string;
@@ -47,6 +60,12 @@ export interface Finding {
   disposition?: string;
   impact_state?: string;
   affected_endpoints?: string[];
+  /** 最新一张 Proof Object 证书摘要（GET /api/findings 附带；无证书为 null） */
+  proof?: FindingProofSummary | null;
+  /** 该 finding 的全部证书摘要（链顺序） */
+  proofs?: FindingProofSummary[];
+  /** 最新证书是否通过校验 */
+  proof_verified?: boolean;
 }
 
 export interface Asset {

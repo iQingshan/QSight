@@ -104,7 +104,20 @@ export default function SightOverview({ taskId, onOpenTab }: { taskId: string; o
         </section>
 
         <section className="sight-panel">
-          <div className="sight-panel-head"><h3>正在做什么</h3><span>{runningN} 执行中 · {queuedN} 排队</span></div>
+          <div className="sight-panel-head">
+            <div className="sight-doing-title">
+              <h3>正在做什么</h3>
+              <button
+                type="button"
+                className="sight-link sight-doing-link"
+                onClick={() => onOpenTab?.("questions")}
+                title="打开“调度”页查看问题、尝试、动作租约与对象锁的执行明细"
+              >
+                执行明细 →
+              </button>
+            </div>
+            <span>{runningN} 执行中 · {queuedN} 排队</span>
+          </div>
           <div className="sight-doing">
             {active.length === 0 && <div className="sight-empty">当前没有活跃实验</div>}
             {active.map((i: AnyObj) => (

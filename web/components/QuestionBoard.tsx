@@ -35,6 +35,8 @@ import {
 const POLL_MS = 8000;
 // 任意两次请求之间的最小间隔：事件风暴最多每 2s 多打一次。
 const MIN_FETCH_GAP_MS = 2000;
+// 待解决 / 已解决分组各自的每页条数；分页只是对已加载数据的客户端切片，不额外请求。
+const PAGE_SIZE = 5;
 // 只有标题/类型命中这些词的活动才触发刷新；其余事件等兜底轮询。
 const ACTIVITY_HINT_RE = /问题|尝试|取代|恢复|暂停|claim|question|lock|waiter|租约/i;
 const TERMINAL_TASK_STATUS = new Set([
@@ -332,6 +334,50 @@ function WaiterView({ w, currentKey }: { w: QuestionActionWaiter; currentKey: st
   );
 }
 
+/**
+ * 分组分页条：上一页 / 下一页 + “第 x / y 页 · 共 n 条”。
+ * 纯客户端翻页：只改页码，不触发任何数据请求；首尾页按钮禁用。
+ */
+function Pager({ label, page, pageCount, total, onPage }: {
+  label: string;
+  page: number;
+  pageCount: number;
+  total: number;
+  onPage: (next: number) => void;
+}) {
+  const atStart = page <= 1;
+  const atEnd = page >= pageCount;
+  return (
+    <nav className="qb-pager" aria-label={`${label}分页`}>
+      <span className="qb-pager-info" aria-live="polite">
+        第 {page} / {pageCount} 页 · 共 {total} 条
+      </span>
+      <div className="qb-pager-controls">
+        <button
+          type="button"
+          className="btn ghost qb-pager-btn"
+          onClick={() => onPage(page - 1)}
+          disabled={atStart}
+          aria-label={`${label}：上一页`}
+          title={atStart ? "已经是第一页" : `上一页（${label}）`}
+        >
+          <Icon name="chevronLeft" size={13} /> 上一页
+        </button>
+        <button
+          type="button"
+          className="btn ghost qb-pager-btn"
+          onClick={() => onPage(page + 1)}
+          disabled={atEnd}
+          aria-label={`${label}：下一页`}
+          title={atEnd ? "已经是最后一页" : `下一页（${label}）`}
+        >
+          下一页 <Icon name="chevronRight" size={13} />
+        </button>
+      </div>
+    </nav>
+  );
+}
+
 function QuestionCard({ view }: { view: QuestionView }) {
   const { question: q, resolved } = view;
   const ident = parseIdentity(q);
@@ -476,6 +522,9 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
   const [error, setError] = useState("");
   const [loadedAt, setLoadedAt] = useState(0);
   const [filter, setFilter] = useState<QuestionFilter>("all");
+  // 两个分组各自独立的页码（1 起）；只在本地切片，不触发额外请求。
+  const [openPage, setOpenPage] = useState(1);
+  const [resolvedPage, setResolvedPage] = useState(1);
 
   const reqSeqRef = useRef(0);
   const inFlightRef = useRef(0);
@@ -665,6 +714,26 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
     };
   }, [data]);
 
+  // 页码派生：页码上限来自当前已加载数据；渲染前先夹一次，避免数据收缩时闪出一帧空页。
+  const openTotal = view?.open.length ?? 0;
+  const resolvedTotal = view?.resolved.length ?? 0;
+  const openPageCount = Math.max(1, Math.ceil(openTotal / PAGE_SIZE));
+  const resolvedPageCount = Math.max(1, Math.ceil(resolvedTotal / PAGE_SIZE));
+
+  // 筛选变化或切换任务：两个分组都回到第一页。
+  useEffect(() => {
+    setOpenPage(1);
+    setResolvedPage(1);
+  }, [filter, taskId]);
+
+  // 数据变化（轮询刷新、问题被解决/重开、筛选）导致条数收缩时，把页码夹回有效范围。
+  useEffect(() => {
+    setOpenPage((p) => Math.min(Math.max(1, p), openPageCount));
+  }, [openPageCount]);
+  useEffect(() => {
+    setResolvedPage((p) => Math.min(Math.max(1, p), resolvedPageCount));
+  }, [resolvedPageCount]);
+
   if (!data && loading) {
     return (
       <div className="stack">
@@ -715,6 +784,13 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
   const taskEnded = TERMINAL_TASK_STATUS.has(String(data.task_status || ""));
   const openQs = view.open;
   const resolvedQs = view.resolved;
+  const openPageSafe = Math.min(Math.max(1, openPage), openPageCount);
+  const resolvedPageSafe = Math.min(Math.max(1, resolvedPage), resolvedPageCount);
+  const openShown = openQs.slice((openPageSafe - 1) * PAGE_SIZE, openPageSafe * PAGE_SIZE);
+  const resolvedShown = resolvedQs.slice(
+    (resolvedPageSafe - 1) * PAGE_SIZE,
+    resolvedPageSafe * PAGE_SIZE,
+  );
   const filterCount = (key: QuestionFilter) =>
     key === "all" ? counts.questions : key === "open" ? counts.open : counts.resolved;
   const historyCount = Math.max(0, (counts.attempt_intents_total || 0) - (counts.queued_attempts || 0));
@@ -763,6 +839,7 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
           <div className="qb-help-title"><Icon name="target" size={14} /> 这一页看什么</div>
           <div className="qb-help-intro">
             看任务当前在等哪些信息、哪些 worker 正在处理、哪些尝试在排队或等待锁。
+            <b>进展页</b>看目标与成果概览，<b>本页</b>看执行明细（问题/尝试/租约/锁）。
           </div>
           <div className="qb-help-grid">
             <div><b>问题</b>：还要靠证据回答的信息缺口，回答后自动关闭。</div>
@@ -793,7 +870,12 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
                 type="button"
                 className={filter === key ? "active" : ""}
                 aria-pressed={filter === key}
-                onClick={() => setFilter(key)}
+                onClick={() => {
+                  setFilter(key);
+                  // 同步复位，避免切换筛选后先闪一帧旧页码再被 effect 拉回第 1 页。
+                  setOpenPage(1);
+                  setResolvedPage(1);
+                }}
               >
                 {label} {filterCount(key)}
               </button>
@@ -863,9 +945,18 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
               {openQs.length === 0 ? (
                 <div className="qb-empty-line">当前没有待解决的问题。</div>
               ) : (
-                <div className="qb-list">
-                  {openQs.map((v) => <QuestionCard key={v.question.question_key} view={v} />)}
-                </div>
+                <>
+                  <div className="qb-list">
+                    {openShown.map((v) => <QuestionCard key={v.question.question_key} view={v} />)}
+                  </div>
+                  <Pager
+                    label="待解决问题"
+                    page={openPageSafe}
+                    pageCount={openPageCount}
+                    total={openQs.length}
+                    onPage={setOpenPage}
+                  />
+                </>
               )}
             </Card>
           ) : null}
@@ -886,9 +977,18 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
               {resolvedQs.length === 0 ? (
                 <div className="qb-empty-line">还没有已解决的问题。</div>
               ) : (
-                <div className="qb-list">
-                  {resolvedQs.map((v) => <QuestionCard key={v.question.question_key} view={v} />)}
-                </div>
+                <>
+                  <div className="qb-list">
+                    {resolvedShown.map((v) => <QuestionCard key={v.question.question_key} view={v} />)}
+                  </div>
+                  <Pager
+                    label="已解决问题"
+                    page={resolvedPageSafe}
+                    pageCount={resolvedPageCount}
+                    total={resolvedQs.length}
+                    onPage={setResolvedPage}
+                  />
+                </>
               )}
             </Card>
           ) : null}
