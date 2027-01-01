@@ -232,3 +232,12 @@
 - **决定**：API 新增路由均为只读或显式操作员动作；agent-security 的 `path` 只允许 data/workspace/skills 根；API 的 MCP 审计只接内联 tools；MCP 新工具只读（仍只有 create_assessment 一个写工具且不启动），输出做字段白名单/脱敏；SDK 是薄 REST 客户端，不绕过 scope/approval；15 个新设置全部进 `config_schema`（共 97 项）而非只靠环境变量。
 - **替代方案**：允许 API 任意路径做 Agent 审计；API 接受任意远端 URL 做 MCP 审计；MCP 暴露启动/停止/导出写工具；SDK 直接操作 Store；新开关只读 env。
 - **理由**：本地 API 不应变成任意文件读取或 SSRF 入口；MCP 的边界应是 read-mostly；设置页可发现、可校验、可审计，hot reload 才能灰度。真实操作仍由操作员在 QSight 或显式扩展 API 发起。
+
+### D38. 通用运行时禁止目标/基准特化；XBOW 只存在于 `bench/` 适配层
+
+- **决定**：QSight 的通用渗透运行时（core/graphs/engine/db/api）不按 XBOW 或任何具体目标写特殊分支；不内置任何目标默认口令、登录页品牌匹配、目标 IP 或任务级调参。XBOW 仅作为 `bench/xbow.py` 的可选回归适配器，评分 fail-closed、derive flag 显式 opt-in；Agenttack/TSecBench 同样只做适配器。运行时唯一的 XBOW 字样是 `frontier_status` 的能力展示文案，不参与行为判断。
+- **替代方案**：为 XBOW/TSecBench 的分数在 worker/planner 里加 if 分支；把 `Tide@2026` 之类的默认密码兜底、`TideSec` 登录页匹配留在通用凭据/反证逻辑；把 benchmark 题面或目标写进 core prompt；或者完全不保留任何基准适配（无法做回归）。
+- **理由**：项目为通用授权渗透测试而诞生；目标专用捷径会过拟合基准、污染通用行为、泄露测试目标，并让分数不可迁移。适配器可以知道题集格式，通用运行时不能知道“今天考哪道题”。
+- **本轮清理**：移除 `credential_inference.py` 的 `Tide@2026` 兜底；移除 `contradiction.py` 的 `TideSec\s*-\s*登录` 特化；清理 `credential_reuse.py`、`planner_context.py`、`bench/quality_board.py` 的目标/任务示例注释；新增 `tests/test_generic_runtime_hygiene.py` 静态守护。历史一次性整改脚本 `finding_repair.py` 仍含固定任务 ID，但不在运行路径，后续移到维护工具并参数化。
+
+> D1–D38 的实施状态（已落地/部分/未做及原因）见 [docs/366-DESIGN_DECISIONS实施状态审计.md](docs/366-DESIGN_DECISIONS实施状态审计.md)。

@@ -3,8 +3,8 @@
 Usage::
 
     python -m qsight.bench.quality_board --db data/qsight.db --limit 10
-    python -m qsight.bench.quality_board --task t_1a2c76cf68f --task t_1a2c8096eeb --out data/bench/quality_board.md
-    python -m qsight.bench.quality_board --task t_1a2ccbba458 --scorecard
+    python -m qsight.bench.quality_board --task t_example_a --task t_example_b --out data/bench/quality_board.md
+    python -m qsight.bench.quality_board --task t_example --scorecard
 
 The board only reads SQLite and reuses :func:`qsight.core.quality_metrics.summarize_quality`.
 It is an internal, auditable scorecard (proof coverage / session consistency /

@@ -160,7 +160,7 @@ _LOGIN_FAIL_RE = re.compile(
     r"invalid\s+(?:password|credentials?)|incorrect\s+(?:password|credentials?)|"
     r"wrong\s+password|login\s+failed|authentication\s+failed|用户名不存在", re.I)
 _LOGIN_PAGE_RE = re.compile(
-    r"TideSec\s*-\s*登录|<title>[^<]{0,40}(?:登录|login)|"
+    r"<title>[^<]{0,40}(?:登录|login)|"
     r"type=[\"']?password|name=[\"']?password", re.I)
 _LOGIN_SUCCESS_RE = re.compile(
     r"退出登录|logout|dashboard|管理后台|欢迎[，, ]?\s*admin|"

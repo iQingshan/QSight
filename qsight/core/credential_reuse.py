@@ -505,7 +505,7 @@ def _attempt_state(secret: dict[str, Any], cred_row: dict[str, Any] | None,
     user = str(secret.get("username") or "").lower()
     if not user or len(user) < 3:
         return "unused", ""
-    # 用户名按「词边界」匹配：tidesec 不能命中 tidesec_backup；admin 不能命中 administrator，
+    # 用户名按「词边界」匹配：alice 不能命中 alice_backup；admin 不能命中 administrator，
     # 也不能命中 URL 路径里的 /admin 或 phpMyAdmin。
     pat = re.compile(r"(?<![A-Za-z0-9_.@\-/])" + re.escape(user) + r"(?![A-Za-z0-9_.@\-])", re.I)
     for c in chunks:

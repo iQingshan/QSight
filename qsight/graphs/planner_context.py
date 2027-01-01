@@ -931,8 +931,8 @@ async def _intent_gate_impl(store: Any, task_id: str, summary: str, *, family_ma
         if scope:
             def _in_scope(h: str) -> bool:
                 # Parse BOTH sides properly: scope is a URL like
-                # http://122.51.19.64:18080/, not a bare host.  The old
-                # split(":")[0] compared "122.51.19.64" with "http" and
+                # http://target.example.com:8080/, not a bare host.  The old
+                # split(":")[0] compared "target.example.com" with "http" and
                 # falsely rejected every valid bare-host intent.
                 from urllib.parse import urlsplit as _urlsplit
                 import ipaddress as _ipaddr

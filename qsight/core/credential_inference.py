@@ -4,6 +4,10 @@ Generic problem: reset was recorded as a text fact but never became a
 credential, so the planner could not see "admin now has this password".
 We store only candidates (session_valid=false); the planner sees them and must
 verify login; they never count as an effective session.
+
+No target/benchmark-specific passwords are hardcoded here: a credential is
+only derived when the source text itself supplies both user and password in a
+generic reset/default context.
 """
 
 from __future__ import annotations
@@ -38,8 +42,6 @@ def _extract(text: str) -> dict[str, str] | None:
         if m:
             pw = m.group(1)
             break
-    if not pw and "Tide@2026" in t:
-        pw = "Tide@2026"
     if not pw:
         return None
     return {"username": user, "password": pw}
