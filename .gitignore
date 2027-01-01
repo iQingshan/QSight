@@ -22,3 +22,6 @@ web/.next/
 *.bak
 *.bak[0-9]*
 *.broken
+
+# 本地回归测试（不入库）
+tests_local/
