@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -416,7 +417,8 @@ class GraphRepo(StoreBase):
                          parent_intent: int = 0,
                          depends_on: list[int] | None = None,
                          goal_id: int = 0, dedupe: bool = False,
-                         technique: str = "") -> int:
+                         technique: str = "",
+                         payload_hint: dict | None = None) -> int:
         """新增意图。
 
         parent_intent / depends_on 表达"子任务"结构：
@@ -435,7 +437,16 @@ class GraphRepo(StoreBase):
         系统不定义枚举、也不按它做任何路由——只用来聚合出"某种手法在这个目标面上
         试过几次、有没有产出、失败原因是什么"。没有它，模型永远只知道"这个 URL
         打过"，不知道"这类手法已经失败 20 次"（实测同一登录页 913 次、579 个签名）。
+
+        `payload_hint` 是 planner 提供的**结构化观测字段**（target/endpoint/method/
+        parameter/question/resolution_policy/expected_assertions/allow_parallel/
+        side_effect/object_ids/...）：它先并入节点 payload，再参与控制面
+        question_key/action_key 的确定性计算与动作去重。默认 None，老调用行为不变。
         """
+        _hint: dict[str, Any] = dict(payload_hint) if isinstance(payload_hint, Mapping) else {}
+        # A planner hint may carry the technique when the explicit argument is empty.
+        if not technique and _hint.get("technique"):
+            technique = str(_hint.get("technique") or "")[:60]
         if dedupe:
             key = intent_key(summary)
             # 语义键（docs/186 P0-1）：同文件 + 同动作 + 同关键参数 → 视为同一条意图。
@@ -470,7 +481,11 @@ class GraphRepo(StoreBase):
         with contextlib.suppress(Exception):
             from qsight.core import intent_churn as _churn_mod
 
-            _churn = await _churn_mod.precheck(self, task_id, summary, technique=technique) or {}
+            # Planner hints (target/endpoint/method/parameter/...) participate
+            # in the canonical churn direction key; without a hint this is the
+            # old summary/technique-only behavior.
+            _churn = await _churn_mod.precheck(
+                self, task_id, summary, technique=technique, item=_hint or None) or {}
             _churn_fields = dict(_churn.get("fields") or {})
             if (_churn.get("action") == "merge"
                     and int(_churn.get("duplicate_id") or 0) > 0):
@@ -540,14 +555,71 @@ class GraphRepo(StoreBase):
             }
         if _state == "blocked" and _churn_reason_code:
             _churn_payload["churn_reason_code"] = _churn_reason_code
+        # ------------------------------------------------------------------ #
+        # Question/attempt control-plane identity (task-39).
+        #
+        # Runs *after* the existing text/semantic dedupe, churn precheck and
+        # dispatch gate so blocked/gate behavior is unchanged.  For non-blocked
+        # intents we attach the canonical question/action identity to the node
+        # payload, ensure the question row, and merge an exact active-action
+        # duplicate (same action_key already open/running/paused) into the
+        # existing intent instead of creating a second node.
+        # ------------------------------------------------------------------ #
+        _cp_fields: dict[str, Any] = {}
+        _cp_action_key = ""
+        _cp_dup_id = 0
+        if _state != "blocked":
+            with contextlib.suppress(Exception):
+                from qsight.core import control_plane as _cp
+
+                _ident = _cp.compute_identity(summary, _hint, technique=technique)
+                _cp_action_key = str(_hint.get("action_key") or _ident.get("action_key") or "")
+                # Generic "think about it" intents (no target/path/parameter/body/
+                # object) all share the degenerate action_key `act|global|GET|-|-|
+                # <family>|-`.  Merging on that key would silently collapse
+                # unrelated programmatic intents (e.g. two different
+                # technique="login" summaries), so only an *identifiable* action
+                # participates in add-time action merging.  Question identity is
+                # still attached for every non-blocked intent.
+                _action_specific = bool(_hint.get("action_key"))
+                if not _action_specific:
+                    _action_specific = any((
+                        str(_ident.get("target") or "") not in ("", "global"),
+                        bool(_ident.get("paths")),
+                        str(_hint.get("parameter") or _hint.get("param") or "").strip(),
+                        bool(_hint.get("body") or _hint.get("body_tpl")),
+                        bool(_hint.get("object_ids") or _hint.get("objects")
+                             or _hint.get("object")),
+                    ))
+                if _cp_action_key and _action_specific:
+                    _cp_dup_id = int(await _cp.active_action_intent(
+                        self, task_id, _cp_action_key) or 0)
+                if not _cp_dup_id:
+                    await _cp.ensure_question(self, task_id, _ident, summary)
+                    # Explicit planner values win; otherwise attach canonical ones.
+                    for _k in ("question_key", "action_key", "resolution_policy",
+                               "expected_assertions", "lane", "max_parallel",
+                               "side_effect", "object_ids"):
+                        if _k not in _hint or _hint.get(_k) in (None, "", []):
+                            _cp_fields[_k] = _ident.get(_k)
+        if _cp_dup_id:
+            with contextlib.suppress(Exception):
+                await self.add_activity(
+                    task_id, _cp_dup_id, 0, "system", "动作重复合并",
+                    f"「{str(summary)[:120]}」与意图 #{_cp_dup_id} 是同一动作"
+                    f"（{_cp_action_key[:160]}）→ 复用已有意图，不新建",
+                    kind="system")
+            return int(_cp_dup_id)
         nid = await self.add_node(
             task_id, "intent", summary, state=_state, detail=_why_txt,
-            payload={"asset_ids": asset_ids, "parents": parents or [],
+            payload={**_hint,
+                     "asset_ids": asset_ids, "parents": parents or [],
                      "parent_intent": int(parent_intent or 0),
                      "depends_on": list(depends_on or []),
                      "goal_id": int(goal_id or 0),
                      "technique": str(technique or "")[:60],
                      **_churn_payload,
+                     **_cp_fields,
                      # 拦截原因结构化落库（docs/193 P0-2）：旧实现只写 detail 自然语言，
                      # payload 里没有任何可归因字段 → 450 条 blocked 无法统计、无法复活、
                      # 也无法在下一轮 plan 时把"被写法拦掉"的意图自动放回来。

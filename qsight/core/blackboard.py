@@ -46,6 +46,20 @@ def _p(node: dict) -> dict:
     return {}
 
 
+def _cp_managed(payload: Mapping[str, Any]) -> bool:
+    """Whether an intent participates in the question/attempt control plane.
+
+    ``Store.add_intent`` attaches ``question_key``/``action_key`` to every
+    non-blocked intent; a planner may also request parallel slots explicitly
+    via ``allow_parallel``/``parallel_policy``.  Legacy candidates created by
+    ``blackboard.publish`` or raw ``add_node`` calls carry none of these and
+    keep the old lease-only claim path.  (``task.py`` still enforces
+    ``claim_attempt`` at execution time for everything it runs.)
+    """
+    return bool(payload.get("question_key") or payload.get("action_key")
+                or payload.get("allow_parallel") or payload.get("parallel_policy"))
+
+
 #: 同一条意图（summary 完全一致）最多重复投递几次（docs/135 S3）
 REPEAT_MAX = 3
 #: 单任务意图配额（docs/147 P1-5）：超过后只允许高优意图（取数据/提交/复核）
@@ -180,6 +194,7 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
     limit = max(1, min(MAX_CLAIM, int(limit or 1)))
     now = time.time()
     claimed: list[dict] = []
+    _cp_cancelled: list[int] = []
     excluded: set[int] = set()
     for _x in (exclude_ids or ()):
         with contextlib.suppress(Exception):
@@ -275,21 +290,100 @@ async def claim(store: Any, task_id: str, worker: str, *, limit: int = 1,
                             str(p.get("object") or p.get("object_id") or ""))
                         if not await try_acquire(store, task_id, int(r["id"]), _lock):
                             continue
-                if _lock:
+                # Control-plane claim (task-39): question slot + exact-action
+                # single-flight + object locks.  Called while this write lock
+                # is held; control_plane._write_guard detects the held lock
+                # and does not re-acquire it.  Only CP-managed intents are
+                # routed here; legacy publish/raw intents keep the old path.
+                _cp_res: dict[str, Any] = {}
+                if _cp_managed(p):
+                    try:
+                        from qsight.core import control_plane as _cp
+
+                        _cp_res = await _cp.claim_attempt(
+                            store, task_id, int(r["id"]), worker=worker,
+                            lease_s=lease_s) or {}
+                    except Exception:  # noqa: BLE001 - fail closed, keep legacy intents claimable
+                        _cp_res = {"ok": False, "reason": "claim_error"}
+                    if not _cp_res.get("ok"):
+                        _why = str(_cp_res.get("reason") or "claim_failed")
+                        if _lock:
+                            with contextlib.suppress(Exception):
+                                from qsight.core.wave_scheduler import release as _release_ep
+
+                                await _release_ep(store, task_id, int(r["id"]), _lock)
+                        if _why == "question_resolved":
+                            # The question already has an answer: do not leave
+                            # this attempt queued as if it could still run.
+                            _cpay = dict(p)
+                            _cpay.update({
+                                "cancel_requested": True,
+                                "attempt_status": "superseded",
+                                "cancel_reason": "question_resolved",
+                            })
+                            if _cp_res.get("question_key"):
+                                _cpay["question_key"] = str(_cp_res["question_key"])
+                            with contextlib.suppress(Exception):
+                                await store.db.execute(
+                                    "UPDATE exploration_nodes SET state='cancelled', payload=?,"
+                                    " updated_at=? WHERE task_id=? AND id=? AND state='open'",
+                                    (json.dumps(_cpay, ensure_ascii=False),
+                                     time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+                                     task_id, int(r["id"])))
+                                await store.db.commit()
+                            # Clean any stale (expired) rows fenced by this
+                            # intent's own token; there is no live claim here
+                            # (claim_attempt returned question_resolved).
+                            with contextlib.suppress(Exception):
+                                from qsight.core import control_plane as _cp_qr
+
+                                await _cp_qr.release_attempt(
+                                    store, task_id, int(r["id"]), reason="question_resolved")
+                            _cp_cancelled.append(int(r["id"]))
+                        continue
+                    # Use the payload returned by the control plane (claim_token,
+                    # claim_slot, question_key/action_key, ...), not our stale read.
+                    p = dict(_cp_res.get("payload") or p)
+                    if _lock:
+                        p["_endpoint_lock"] = _lock
+                elif _lock:
                     p["_endpoint_lock"] = _lock
                 p.update({"lease_owner": str(worker)[:40], "lease_until": now + lease_s})
-                await store.db.execute(
-                    "UPDATE exploration_nodes SET state='running', payload=?, worker=?,"
-                    " updated_at=? WHERE id=?",
-                    (json.dumps(p, ensure_ascii=False), str(worker)[:40],
-                     time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), int(r["id"])))
-                await store.db.commit()
+                try:
+                    await store.db.execute(
+                        "UPDATE exploration_nodes SET state='running', payload=?, worker=?,"
+                        " updated_at=? WHERE id=?",
+                        (json.dumps(p, ensure_ascii=False), str(worker)[:40],
+                         time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+                         int(r["id"])))
+                    await store.db.commit()
+                except Exception:
+                    # claim_attempt commits its own rows; never leave a committed
+                    # claim behind if we could not mark the node running.
+                    if _cp_res.get("ok"):
+                        with contextlib.suppress(Exception):
+                            from qsight.core import control_plane as _cp_rb
+
+                            await _cp_rb.release_attempt(
+                                store, task_id, int(r["id"]), reason="claim_not_applied")
+                    if _lock:
+                        with contextlib.suppress(Exception):
+                            from qsight.core.wave_scheduler import release as _release_ep2
+
+                            await _release_ep2(store, task_id, int(r["id"]), _lock)
+                    continue
                 claimed.append({"id": int(r["id"]), "summary": str(r["summary"] or ""),
                                 "detail": str(r["detail"] or ""), "payload": p})
                 if _lane:
                     _active_lanes[_lane] = int(_active_lanes.get(_lane) or 0) + 1
                 if _cand_cls:
                     _active_cls[_cand_cls] = int(_active_cls.get(_cand_cls) or 0) + 1
+    for _cid in _cp_cancelled:
+        with contextlib.suppress(Exception):
+            await store.add_activity(
+                task_id, _cid, 0, "system", "问题已解决，排队意图取消",
+                "question_resolved：该问题已有事实/验证结果，取消排队尝试（不执行）",
+                kind="system")
     return claimed
 
 
@@ -301,22 +395,67 @@ async def touch(store: Any, task_id: str, node_id: int, *, worker: str = "",
         p = _p(node)
         p.update({"lease_owner": str(worker)[:40], "lease_until": time.time() + lease_s})
         await store.update_node(int(node_id), payload=p)
-
-
-async def release(store: Any, node_id: int, *, state: str = "open", reason: str = "") -> None:
-    """归还租约（跑完=done / 放弃=open / 卡死=open+清租约）。"""
-    task_id = ""
+    # Extend control-plane attempt/action/object leases for token-bearing
+    # intents (legacy intents have no claim_token -> no-op).
     with contextlib.suppress(Exception):
-        node = await store.get_node(int(node_id))
-        task_id = str(node.get("task_id") or "")
-        p = _p(node)
-        p.pop("lease_owner", None)
-        p.pop("lease_until", None)
-        if reason:
-            p["release_reason"] = reason[:120]
-        await store.update_node(int(node_id), state=state, payload=p)
+        from qsight.core import control_plane as _cp
+
+        await _cp.touch_attempt(store, task_id, int(node_id), lease_s=lease_s, worker=worker)
+
+
+async def release(store: Any, node_id: int, *, state: str = "open", reason: str = "",
+                  claim_token: str = "") -> None:
+    """归还租约（跑完=done / 放弃=open / 卡死=open+清租约）。
+
+    ``claim_token`` fences stale workers: when supplied it must match the
+    intent's current payload ``claim_token``; when omitted only legacy intents
+    (no control-plane claim token) are released.  A stale/no-token release of a
+    token-bearing intent is a no-op and must not clobber a newer worker's lease
+    or control-plane claim.
+    """
+    task_id = ""
+    current_token = ""
+    applied = False
+    with contextlib.suppress(Exception):
+        # Hold the store write lock across "verify token -> clear lease/set
+        # state -> delete control-plane claims" so a concurrent claim() cannot
+        # slip between the open state and the claim release (which would let
+        # the release delete the new worker's claim).
+        async with store._write_lock:
+            row = await store._fetchone(
+                "SELECT task_id, payload FROM exploration_nodes WHERE id=?",
+                (int(node_id),))
+            if row is None:
+                return
+            task_id = str(row["task_id"] or "")
+            p = _p({"payload": row["payload"]})
+            current_token = str(p.get("claim_token") or "")
+            want = str(claim_token or "")
+            if want and want != current_token:
+                return
+            if not want and current_token:
+                # Token-bearing intent: a legacy no-token release cannot fence
+                # the current owner; require the matching claim_token.
+                return
+            p.pop("lease_owner", None)
+            p.pop("lease_until", None)
+            if reason:
+                p["release_reason"] = reason[:120]
+            await store.db.execute(
+                "UPDATE exploration_nodes SET state=?, payload=?, updated_at=? WHERE id=?",
+                (state, json.dumps(p, ensure_ascii=False),
+                 time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), int(node_id)))
+            await store.db.commit()
+            applied = True
+            if current_token and task_id:
+                # release_attempt is fenced by the payload token we just
+                # verified and runs under this same held lock.
+                with contextlib.suppress(Exception):
+                    from qsight.core import control_plane as _cp
+
+                    await _cp.release_attempt(store, task_id, int(node_id), reason=reason)
     # 释放回 open = 重新有活可领；通知等待者，但不改变任何 DB 语义。
-    if state == "open" and task_id:
+    if applied and state == "open" and task_id:
         with contextlib.suppress(Exception):
             from qsight.core import wake_bus as _wake_bus
 

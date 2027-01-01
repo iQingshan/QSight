@@ -328,3 +328,61 @@
 - **替代方案**：继续全局扫描 outputs（跨任务泄漏）；只删当前目录文件（不会阻止新任务写回）；把 finding 否定后的证书继续当“有效”只给 warning（本次真实出现）；删除证书链或把 finding 改回 verified（破坏审计/证据）；降低 proof/gate 门槛让指标好看（逆向优化）。
 - **理由**：两轮实测中 t1 的 6 条 worker 请求（`llm_records` #78/#81/#93/#148/#150/#154）在未读输出段出现了 t2 的 `exchange#23/#25/#46` 摘要；虽然未发现 t1 向 t2 目标实际发请求，但提示词已跨任务污染。另 finding #2 被反证审计标记 `not_reproduced` 后，其 ProofObject 仍通过校验，使 t1 目标 #3/#4/#5 继续为 `proven`。这两处都是“状态/上下文与事实不一致”，必须 fail-closed。
 - **风险/边界**：历史证书若引用当前非 verified finding 会变为无效，需要重新复验，这是有意的严格化；`require_verified=False` 仍保留 warning，供审计/恢复工具查看；输出目录作用域依赖当前 `task_id`，老任务的顶层散落输出不再被自动列出（应使用任务目录）；本次两轮任务只修正了暂停任务的目标状态，没有恢复执行，因此修复后的完整运行效果仍需下一轮验证。
+
+### D45. 实时协作的数据模型：证据流、世界状态与问题控制面分离
+
+- **决定**：
+  - 证据仍是 append-only 事件流；世界状态图只保存“当前相信什么”（断言、关系、发现、证明），并新增 `authority`（1=事实/普通观察，2=finding 候选，3=proof/verified/系统失效），低权威写入不能覆盖高权威状态。
+  - 问题、尝试、claim、动作锁、对象锁放入独立控制面表（`questions` / `attempt_claims` / `action_claims` / `object_locks`），不把意图与租约塞进知识图。
+  - 同一值的再次观测只做 evidence_ref 合并（`world_state_evidence` 事件，不升版本、不写 history）；真正状态变化才升 version；已验证状态不能被普通 worker 候选观测降级。
+- **替代方案**：所有信息一张大图（查询统一但知识/失效/调度耦合，租约写入会污染状态历史）；把可变内存图共享给所有角色（并发和故障时无法恢复）；继续只靠多套只读表各自推断（当前 stale proof/goal 的根因）。
+- **理由**：角色共享的应是“可信事实”，调度共享的是“谁在做什么”；两者混在一起会让一次写锁同时承担知识、执行和失效传播，无法解释也无法重放。
+- **风险/边界**：`authority` 是运行时策略而非形式化证明；旧数据的 authority 通过迁移回填，极端历史数据仍需审计；世界状态仍是派生投影，最终一致性由 replay 兜底。
+
+### D46. 意图不重复：问题键与动作键双轨、问题级单飞
+
+- **决定**：
+  - 每个意图同时生成确定性的 `action_key` 与 `question_key`：
+    `action_key = target|method|规范化路径集合|parameter|technique|body_sig|identity|objects`（无具体路径/参数/对象或验证 lane 时追加 `fid:` 与 `q:` 判别，避免把不同 finding / 无关无址意图当成同一动作）；
+    `question_key = explore:{target}|{aspect}|{路径维度}`，验证意图使用独立的 `verify:finding:<id>`。
+  - 默认每个问题最多 1 个活跃尝试（`max_parallel=1`）；同一动作在全任务内单飞；`allow_parallel=true` 仅显式放开到 2 路探索，验证 lane 始终独立。
+  - 相同问题的不同做法排队而不是并行；同一动作即使服务不同问题也合并：后到问题进入 `action_waiters`，拥有者解决时把同一证据 ref 回填给等待问题（验证策略除外）；精确动作重复在 `Store.add_intent` 返回既有意图 id。
+  - 字段由 planner 尽量结构化提供，缺失时用确定性归一化；热路径不调用 LLM/embedding 判重。
+- **替代方案**：只按摘要/动作去重（t2 的 `file_inspection` vs `file_leak`、多端点拼接会漏）；用 LLM/embedding 判重（每意图多一次模型调用，成本与漂移不可控）；所有意图全局串行（简单但牺牲独立验证与吞吐）；仅依赖请求台账（只能挡网络重放，挡不住已花掉的 token 与状态写入）。
+- **理由**：真正重复的是“信息缺口”，不是“动作措辞”；问题级 claim 把“还需不需要做”和“具体怎么做”解耦，同时保留独立验证的重新取证权。
+- **风险/边界**：问题键是确定性近似，不是语义理解；未知手法可能落回动作键而少合并，但不会误合并；`allow_parallel` 只允许两路且受同一问题/对象写锁约束；长期低质量 broad question 需要 planner prompt 与后续语义切分继续打磨。
+
+### D47. 实时共享：步骤级增量 + 工具执行前强校验
+
+- **决定**：
+  - worker 在 prepare 记录 `world_seen_seq`；每次 LLM 调用前调用 `control_plane.world_delta`，只注入 `seen_seq` 之后的 world-state/问题状态/竞争尝试/对象写锁增量，不重放全图。
+  - 增量作为末尾 HumanMessage 注入，并通过 `RemoveMessage` 移除旧增量，checkpoint 中只保留最新一条；空增量不注入。
+  - 真正的强约束不在提示词，而在 `_instrument` 的工具执行前 guard：问题 resolved / `cancel_requested` / claim token 失效时，除 `QUIESCE_ALLOW_TOOLS` 外一律拦截并记 `control_plane` tool_run。
+  - `wake_bus` 仍只做同进程低延迟唤醒；跨进程正确性由 DB 的 `evidence_events.seq` 与轮询/事件表兜底；前端继续走 SSE。
+- **替代方案**：每个 worker 每步重建全量上下文（token 高、延迟大）；把每个事件实时推入模型生成流（模型无法消化、破坏可复现）；让 worker 直接共享内存广播（单进程外不成立）；只靠模型自觉读最新状态（无法阻止已过期的探测）。
+- **理由**：模型只需要在下一步知道“世界变了没有”，而系统必须在动作发出前知道“我还该不该做”；这两层不能互相替代。
+- **风险/边界**：步骤级而非 token 级，单次 LLM 生成期间不会被打断；工具已发出后才到达的事实只能作为 late evidence，不能撤回；增量压缩/溢出仍需真实长跑观察。
+
+### D48. 事实驱动收束：按问题策略解决、取消竞争尝试、验证通道豁免、失效重开
+
+- **决定**：
+  - 探索问题使用 `resolution_policy=observed`：当前尝试成功 `record_fact`（或 `report_finding` 候选）后解决；验证问题使用 `verified`：只有 finding 进入 `verified`/有效 Proof 后才解决，普通观察不取消也不满足它。
+  - 解决时：问题置 resolved；同问题其他 running 尝试写入 `cancel_requested`/`superseded_by` 并撤销其 claim/动作锁/对象锁；排队中的尝试直接 `cancelled`；解析尝试保留到 settle 以便写回迟到证据；同一动作的 `action_waiters` 以同一证据 ref 回填（仅同 resolution_policy 的等待问题）。
+  - 被取代的尝试在 worker settle 时写 `cancelled`、`done=false`，不调 `on_intent_finished`，不推进/失败绑定主线；task collect 的兜底循环也显式跳过 `superseded`/`cancelled`。
+  - 被取代/claim 丢失的 worker 只能调用 `record_fact` 留作 late evidence；late fact 不写 `fact_state`/world_state、不派生能力/后续意图；`report_finding` 等写入能力账本/发现的工具只允许解析尝试（resolver）使用，超时后被取代的 worker 不能产生新结论或新状态。
+  - 事实被 `invalidate_fact`/反证失效时重新打开问题；不自动复活已 cancelled/blocked 的尝试，只允许重新调度新尝试。链式任务只取消已解决的子问题。
+  - 写操作在安全围栏放行后、执行前获取对象级写锁（`object_locks`）；同一对象同一时刻只允许一个尝试写入；对象锁按 claim token 释放。
+- **替代方案**：任何 worker 写 fact 就取消全部同类（会误杀独立验证、可能被候选观察带偏）；只靠 verified 才取消（探索期重复仍多）；事实到达后硬 kill worker（可能留下半写状态/无法保存迟到证据）；依赖全局锁（安全但拖慢全部任务）。
+- **理由**：探索和验证需要不同的证据强度；问题状态必须由提交事实触发，而不是等下一轮 planner 猜测；主线不能因为一个被取代的尝试而失败。
+- **风险/边界**：写请求已在网络中的极端竞态无法撤回，只能保证单对象单写与事前 guard；独立验证不受观察事实取消，但仍受对象锁和安全边界约束；`attempt_status`/`cancelled` 对旧 UI/统计的展示需要后续统一。
+
+### D49. 写权限、租约 fencing 与可恢复语义
+
+- **决定**：
+  - claim 生成随机 `claim_token`，所有状态变更、动作锁、对象锁都带 token；旧 worker 的 release/finish 不能清掉新 worker 的 claim（fencing + stale release 防护）。
+  - `attempt_claims` 用 `(task_id, question_key, slot)` 唯一约束实现问题级并发上限；`action_claims` 唯一键实现动作单飞；对象锁按 `(task_id, object_key)` 唯一。
+  - 角色写入遵循可信度：worker 记录 observation/candidate，finding 候选 authority=2；proof/verified/系统失效 authority=3；规划者只创建问题/尝试，不直接伪造事实。
+  - worker 暂停/恢复/重启的中断路径必须释放 claim（settle、exception 或租约过期 + fencing 兜底）；resume 不重复派发已 running 的同一 claim。
+- **替代方案**：只靠 lease_until/owner 字符串（旧 worker 可覆盖新 claim）；全局单锁（安全但吞吐差）；所有角色共享可写状态、只靠提示约束（无法防并发）；每个状态写都广播全库（成本高）。
+- **理由**：没有 fencing 的租约只是“尽量不并发”，旧 worker 在 LLM 长调用后仍可能写回；把 token 绑定到 claim/锁后，过期 worker 会被确定性拒绝。
+- **风险/边界**：SQLite 单进程写锁之外，多实例部署仍需数据库唯一约束/事务保证；claim 过期时间与 LLM 长调用/暂停恢复的参数需实跑调优；对象锁只覆盖能够从安全评估/意图字段解析出的对象，未知对象仍依赖 safety fence。

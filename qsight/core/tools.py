@@ -297,6 +297,12 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
                             target=_guard.source)
                 return _guard.message or (
                     "[已拦·角色边界] 该工具调用被运行时角色策略拦截。")
+            # task-38：控制面守卫，先于安全围栏与任何执行。问题已解决/尝试被取代/
+            # claim 失效后只允许 QUIESCE_ALLOW_TOOLS（record_*/report_finding/finish_intent
+            # 等收尾动作）；探测类工具在这里直接短路，不进入安全围栏/oracle/hints。
+            _cp_blk = await _control_plane_guard(ctx, _name)
+            if _cp_blk:
+                return _cp_blk
             # 安全围栏（破坏性高影响动作，docs/safety fence）：先于 oracle/hints/source
             # 等闸门执行，确保被拦动作不会触达任何可能写状态的前置步骤。
             # 破坏性/批量动作默认拒绝（需显式 scoped approval），重复与写入风暴直接中断。
@@ -310,6 +316,12 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
                         ctx.task_id, ctx.intent_id, _name, False, 0,
                         f"safety:{_sf.effect}", str(_sf.reason)[:200])
                 return _sf.message or "[已拦·安全围栏] 该动作被安全围栏拦截。"
+            # task-38：围栏放行后、执行前，对状态变更动作取对象写锁。同一对象同一时刻
+            # 只允许一个尝试写入（同一尝试重入放行）；冲突时不执行 _orig。
+            _cp_lock_blk = await _control_plane_locks(
+                ctx, _name, kw, getattr(_sf, "assessment", None))
+            if _cp_lock_blk:
+                return _cp_lock_blk
             _ob = None
             if _name in _oracle_gate.GATED_TOOLS:
                 _ob = await _oracle_gate.gate_async(ctx, _name, kw)
@@ -508,6 +520,158 @@ def _instrument(ctx: "ToolContext", tools: list[BaseTool], *, role: str = "worke
                                                 description=tool.description or "",
                                                 args_schema=tool.args_schema))
     return out
+
+
+# --------------------------------------------------------------------------- #
+# task-38：控制面（问题/尝试/对象写锁）在工具层的接线
+# --------------------------------------------------------------------------- #
+_CP_RESOLVED_TAIL = (
+    "；同问题竞争尝试已停止，本尝试不要再发起新探测，保存必要证据后 finish_intent 收尾。")
+
+
+def _control_plane_error_code(message: str) -> str:
+    """把控制面守卫文案归一成 tool_runs.error 的稳定短码。"""
+    text = str(message or "")
+    if "信息问题已解决" in text:
+        return "question_resolved"
+    if "尝试" in text or "租约" in text or "claim" in text.lower():
+        return "claim_lost"
+    return "control_plane_block"
+
+
+async def _control_plane_guard(ctx: "ToolContext", name: str) -> str | None:
+    """控制面守卫（task-38）：问题已解决/尝试被取代/claim 失效时拦探测。
+
+    必须在安全围栏之前调用；返回非空字符串时调用方不执行工具，直接把它作为
+    工具结果返回，并记一条 ``ok=False, decision="control_plane"`` 的 tool_run。
+    控制面内部异常时放行（后续安全围栏仍独立生效，原有 fail-closed 语义不变）。
+    """
+    try:
+        from qsight.core import control_plane as _cp
+    except Exception:  # pragma: no cover - defensive
+        return None
+    try:
+        msg = await _cp.assert_tool_allowed(ctx, name)
+    except Exception:  # noqa: BLE001 - guard must never crash the tool layer
+        return None
+    if not msg:
+        return None
+    with contextlib.suppress(Exception):
+        await ctx.store.record_tool_run(
+            ctx.task_id, int(ctx.intent_id or 0), name, False, 0,
+            "control_plane", _control_plane_error_code(msg)[:200])
+    return str(msg)
+
+
+def _control_plane_lock_objects(assessment: Any,
+                                args: dict[str, Any] | None = None) -> list[str]:
+    """从安全围栏评估推出需要加对象写锁的键（task-38）。
+
+    仅状态变更动作需要锁；优先用 ``assessment.object_ids``，为空时依次回退到
+    ``assessment.target`` / ``assessment.url`` / 本次调用参数里的 target/url。
+    """
+    if assessment is None:
+        return []
+    impact = getattr(assessment, "impact", None)
+    impact_val = str(getattr(impact, "value", impact) or "")
+    state_changing = bool(getattr(assessment, "state_changing", False))
+    if not state_changing and impact_val not in ("credential-changing", "destructive"):
+        return []
+    raw = getattr(assessment, "object_ids", ()) or ()
+    if isinstance(raw, str):
+        raw = [raw]
+    objs = [str(x).strip() for x in raw if x is not None and str(x).strip()]
+    if not objs:
+        a = args or {}
+        fallback = ""
+        for cand in (
+            getattr(assessment, "target", ""),
+            getattr(assessment, "url", ""),
+            a.get("target"),
+            a.get("url"),
+        ):
+            s = str(cand or "").strip()
+            if s:
+                fallback = s
+                break
+        if fallback:
+            objs = [fallback]
+    return list(dict.fromkeys(objs))[:20]
+
+
+async def _control_plane_locks(ctx: "ToolContext", name: str,
+                               args: dict[str, Any] | None,
+                               assessment: Any) -> str | None:
+    """对象写锁（task-38）：安全围栏放行后、执行 ``_orig`` 前调用。
+
+    返回非空字符串表示其他活跃尝试占用同一对象，调用方不执行工具；同一尝试
+    重入由 ``control_plane.acquire_object_locks`` 放行。被拦时记一条
+    ``ok=False, decision="control_plane", error="object_locked"`` 的 tool_run。
+    """
+    # Local workspace writes are not target-side mutations: guard allows them
+    # for wrap-up, and they must not be blocked by a lost target claim/object
+    # lock.  Target effects are still covered by the safety fence + object locks.
+    if str(name or "") in {"write_file", "record_fact", "report_finding",
+                           "record_hypothesis", "insert_assets"}:
+        return None
+    objs = _control_plane_lock_objects(assessment, args)
+    if not objs:
+        return None
+    try:
+        from qsight.core import control_plane as _cp
+    except Exception:  # pragma: no cover - defensive
+        return None
+    try:
+        msg = await _cp.acquire_object_locks(
+            ctx.store, ctx.task_id, int(ctx.intent_id or 0), objs, reason=name)
+    except Exception:  # noqa: BLE001 - lock failure must never crash the tool layer
+        return None
+    if not msg:
+        return None
+    with contextlib.suppress(Exception):
+        await ctx.store.record_tool_run(
+            ctx.task_id, int(ctx.intent_id or 0), name, False, 0,
+            "control_plane", "object_locked")
+    return str(msg)
+
+
+async def _fact_question_key(ctx: "ToolContext") -> str:
+    """当前意图的 question_key（task-38）：控制面优先，意图节点 JSON 兜底。"""
+    iid = int(getattr(ctx, "intent_id", 0) or 0)
+    if not iid:
+        return ""
+    qkey = ""
+    with contextlib.suppress(Exception):
+        from qsight.core import control_plane as _cp
+        payload, _q = await _cp.current_question(ctx.store, ctx.task_id, iid)
+        qkey = str((payload or {}).get("question_key") or "")
+    if not qkey:
+        with contextlib.suppress(Exception):
+            node = await ctx.store.get_node(iid) or {}
+            qkey = str((node.get("payload") or {}).get("question_key") or "")
+    return qkey[:300]
+
+
+async def _attach_fact_question_key(ctx: "ToolContext", fact_id: int) -> None:
+    """把产生事实的意图所回答的 question_key 并入事实 payload（保留已有字段）。"""
+    qkey = await _fact_question_key(ctx)
+    if not qkey:
+        return
+    with contextlib.suppress(Exception):
+        node = await ctx.store.get_node(int(fact_id)) or {}
+        payload = dict(node.get("payload") or {})
+        if not str(payload.get("question_key") or ""):
+            payload["question_key"] = qkey
+            await ctx.store.update_node(int(fact_id), payload=payload)
+
+
+def _control_plane_resolved_note(res: Any, what: str) -> str:
+    """问题被本条写回解决时，追加到工具返回末尾的简短提示（否则为空串）。"""
+    if not isinstance(res, dict) or not res.get("resolved"):
+        return ""
+    ref = str(res.get("resolved_by_ref") or res.get("resolved_by") or "")[:120]
+    return ("\n[控制面] 该问题已由本条" + str(what or "记录") + "解决"
+            + (f"（{ref}）" if ref else "") + _CP_RESOLVED_TAIL)
 
 
 # --------------------------------------------------------------------------- #
@@ -2257,6 +2421,17 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
         _sess_err = await _session_claim_conflict(ctx, str(summary), str(detail))
         if _sess_err:
             return _sess_err
+        # Question already resolved by another attempt / claim lost: this is
+        # late evidence.  It may be persisted, but must not project into world
+        # state, derive follow-ups or write the capability ledger.
+        _late_info: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            if int(ctx.intent_id or 0):
+                from qsight.core import control_plane as _cp_late
+
+                _late_info = await _cp_late.attempt_quiesce_info(
+                    ctx.store, ctx.task_id, int(ctx.intent_id or 0))
+        _late = bool(_late_info.get("late_evidence"))
         _prov_ref = str(provenance_ref or "").strip()
         _quote = str(observed_quote or "").strip()
         _prov_payload: dict[str, Any] = {}
@@ -2301,6 +2476,9 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                              "observed_quote": _quote[:500]}
         _cs = str(capability_status or "").strip().lower()
         if _cs:
+            if _late:
+                return ("ERROR: 本尝试已被取代/迟到，只能把观察记录为迟到 fact，"
+                        "不能再写入能力账本或派生后续能力。")
             if _cs not in {"held", "required", "closed"}:
                 return "ERROR: capability_status 必须是 held / required / closed"
             if not capability_verb.strip() or not capability_object.strip():
@@ -2360,6 +2538,8 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                     ctx.task_id, "fact", str(summary)[:300], detail=str(detail)[:4000],
                     state="confirmed", payload=_cap_payload)
             _bump(ctx, "facts")
+            # task-38：事实节点带上产出它的意图所回答的问题（保留能力 payload）。
+            await _attach_fact_question_key(ctx, int(cid))
             await ctx.store.add_activity(
                 ctx.task_id, int(ctx.intent_id or 0), int(cid), "system", "能力账本",
                 f"{_cs}: {_cap_payload['holder']} {_cap_payload['verb']} {_cap_payload['object']}",
@@ -2399,6 +2579,21 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
             _fp.update(_prov_payload)
             await ctx.store.update_node(fid, payload=_fp)
         _bump(ctx, "facts")
+        # task-38：事实节点带上产出它的意图所回答的问题（保留已有 payload）。
+        await _attach_fact_question_key(ctx, int(fid))
+        if _late:
+            # Persist the observation only.  No fact_state.ingest, no world
+            # state, no follow-up/registration/conflict derivation, no gain
+            # credit.  The fact node carries late_evidence for audit.
+            with contextlib.suppress(Exception):
+                _ln = await ctx.store.get_node(int(fid)) or {}
+                _lp = dict(_ln.get("payload") or {})
+                _lp.update({"late_evidence": True,
+                            "late_reason": str(_late_info.get("cancel_reason")
+                                               or "question_resolved_or_claim_lost")[:160]})
+                await ctx.store.update_node(int(fid), payload=_lp)
+            return (f"已记录迟到证据 #{fid}（问题已解决/本尝试已被取代："
+                    "不写入世界状态，不派生后续意图，也不计入能力账本）。")
         # Generic state projection: subject/predicate/value/status; same-key
         # newer state supersedes old state.  No password-specific special case.
         with contextlib.suppress(Exception):
@@ -2413,6 +2608,15 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                 evidence_refs=([_pn.get("provenance_ref")] if _pn.get("provenance_ref") else []),
                 subject=str(state_subject or ""), predicate=str(state_predicate or ""),
                 value=str(state_value or ""), status=str(state_status or ""))
+        # task-38：世界状态事件已在 fact_state.ingest 发出，再解决控制面问题，
+        # 这样 resolved_event_seq 指向真实 world-state 事件，worker delta 才有意义。
+        _cp_note = ""
+        with contextlib.suppress(Exception):
+            from qsight.core import control_plane as _cp_fact
+            _cp_res = await _cp_fact.on_fact_recorded(
+                ctx.store, ctx.task_id, int(ctx.intent_id or 0), int(fid),
+                str(summary or ""), str(detail or ""))
+            _cp_note = _control_plane_resolved_note(_cp_res, "事实")
         with contextlib.suppress(Exception):
             from qsight.core import registration as _reg_f
             await _reg_f.seed_followup(ctx.store, ctx.task_id, f"{summary}\n{detail}",
@@ -2479,7 +2683,7 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
             from qsight.core import recall as _rc0
 
             _rc0.mark_gain(ctx, "fact")
-        return f"已记录事实 #{fid}"
+        return f"已记录事实 #{fid}" + _cp_note
 
     async def insert_assets(assets: list[dict[str, Any]] | None = None) -> str:
         """登记资产（url/host/credential/endpoint 等）。"""
@@ -2498,6 +2702,15 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                              detail: str = "", vulnclass: str = "", root_cause: str = "",
                              endpoint: str = "", parameter: str = "") -> str:
         """上报漏洞（带证据；会自动排一次复测）。"""
+        with contextlib.suppress(Exception):
+            if int(ctx.intent_id or 0):
+                from qsight.core import control_plane as _cp_rep_late
+
+                _ri = await _cp_rep_late.attempt_quiesce_info(
+                    ctx.store, ctx.task_id, int(ctx.intent_id or 0))
+                if _ri.get("late_evidence"):
+                    return ("ERROR: 本尝试已被取代/迟到，不能上报新漏洞；"
+                            "只能 record_fact 留作迟到证据并 finish_intent 收尾。")
         if severity not in {"critical", "high", "medium", "low", "info"}:
             severity = "medium"
         ev = (evidence or "").strip()
@@ -2554,12 +2767,21 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                     ctx.store, ctx.task_id, ctx.intent_id, kind="finding", ref_id=fid,
                     text=str(title or ""), detail=str(ev or "")[:2000], advance=True,
                     result=f"finding #{fid}: {str(title or '')[:200]}")
+            # task-38：同根因合并也算本次尝试上报了漏洞 → 通知控制面（verify: 问题
+            # 由 on_finding_recorded 自己跳过）。返回语义保持不变，仅追加可选提示。
+            _cp_note_m = ""
+            with contextlib.suppress(Exception):
+                from qsight.core import control_plane as _cp_fnd_m
+                _cp_res_m = await _cp_fnd_m.on_finding_recorded(
+                    ctx.store, ctx.task_id, int(ctx.intent_id or 0), int(fid),
+                    str(title or ""))
+                _cp_note_m = _control_plane_resolved_note(_cp_res_m, "漏洞上报")
             return (
                 f"同根因合并：新证据已并入既有 finding #{fid}（canonical），未新建 "
                 "finding / 探索节点 / 复测任务 / 利用链或 goal。\n"
                 f"受影响端点、证据、引文与流量引用已追加；后续复核/利用请继续使用 "
                 f"finding_id={fid}。"
-            )
+            ) + _cp_note_m
         _bump(ctx, "findings")
         # 单一 Exploit 主线（docs/337 P0-1）：可复现 finding = 主线步骤达到判据 → 自动
         # 记证据并 advance 当前步骤，恢复下一步骤已绑定的意图。
@@ -2640,9 +2862,19 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
                 predicate="finding_state",
                 value=f"{severity}/{vulnclass or 'finding'}"[:180],
                 status="active")
+        # task-38：finding 已落库且 finding_state 事件已发出后，通知控制面解决
+        # 当前探索问题（verify: 问题由 on_finding_recorded 自己跳过）。
+        _cp_note = ""
+        with contextlib.suppress(Exception):
+            from qsight.core import control_plane as _cp_fnd
+            _cp_res = await _cp_fnd.on_finding_recorded(
+                ctx.store, ctx.task_id, int(ctx.intent_id or 0), int(fid),
+                str(title or ""))
+            _cp_note = _control_plane_resolved_note(_cp_res, "漏洞上报")
         return (f"已上报漏洞 #{fid}（这是漏洞 ID；探索节点 ID 用 list_findings 查）。\n"
                 "已排进自动复测队列：重放复现 → 标为已确认；不复现 → 仍是候选，"
-                f"需另一条意图独立复核（verify_finding(finding_id={fid}, result=…)）。" + _tip)
+                f"需另一条意图独立复核（verify_finding(finding_id={fid}, result=…)）。"
+                + _tip + _cp_note)
 
     async def web_search(query: str = "", limit: int = 5) -> str:
         """联网检索（docs/173 P2-3）：不可用会写事实并熔断。"""
@@ -2938,6 +3170,11 @@ def build_worker_tools(ctx: ToolContext) -> list[BaseTool]:
             from qsight.core import fact_state as _fs_inv
             await _fs_inv.invalidate_source(ctx.store, ctx.task_id, "fact", int(node_id),
                                             reason=reason or "fact invalidated")
+        # task-38：失效后重开由该事实解决的信息问题（不复活被取消的尝试）。
+        with contextlib.suppress(Exception):
+            from qsight.core import control_plane as _cp_inv
+            await _cp_inv.on_fact_invalidated(
+                ctx.store, ctx.task_id, int(node_id), reason=str(reason or ""))
         return f"已作废事实 #{node_id}"
 
     # ---------------- 技能 ----------------

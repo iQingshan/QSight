@@ -173,6 +173,8 @@ EVENT_KINDS: tuple[str, ...] = (
     "claim_supported", "claim_contradicted",
     "oracle_changed",
     "world_state_set", "world_state_invalidated",
+    "world_state_evidence",
+    "question_resolved", "question_reopened",
 )
 KNOWN_KINDS: frozenset[str] = frozenset(EVENT_KINDS)
 INTENT_EVENTS: frozenset[str] = frozenset({"intent_created", "intent_claimed", "intent_completed"})

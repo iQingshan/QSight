@@ -17,6 +17,13 @@ and then projects the same transition into world_state with an event, so a
 replay from events restores the canonical state without reading fact_state.
 Planner/context readers use ``world_state_v2.get_hot`` / world_state; the
 tables here are never dropped, they are kept for compatibility and audit.
+
+Authority: ``ingest`` forwards source-kind authority to world_state
+(fact=1 observation, finding=2 candidate, proof/verified=3).  Real
+refutations (``invalidate_subject`` / ``invalidate_source``, also reached from
+contradiction / belief-graph invalidation) always write authority 3 and carry
+the invalidated evidence refs, so a later observation or candidate report can
+never resurrect the refuted state.
 """
 
 from __future__ import annotations
@@ -270,18 +277,28 @@ async def ingest(store: Any, task_id: str, text: str, *, fact_id: int = 0,
             store, task_id, subject=subj, predicate=pred, value=val, status=st,
             evidence_refs=evidence_refs or ([f"{source_kind}:{source_id}"] if source_id else []),
             source=f"{source_kind}:{source_id}", confidence=confidence,
+            # fact/observation=1, finding candidate=2, proof/verified=3.
+            authority=_ws2.authority_for_source_kind(source_kind),
             entity_kind=("finding" if pred == "finding_state" else
                          "credential" if pred == "credential_state" else "state"))
     return {"state_key": key, "subject": subj, "predicate": pred, "value": val, "status": st}
 
 
 async def invalidate_subject(store: Any, task_id: str, subject: str | None = None,
-                             predicate: str | None = None, reason: str = "") -> int:
-    """Mark matching current states refuted and pause intents depending on them."""
+                             predicate: str | None = None, reason: str = "",
+                             extra_refs: list[Any] | None = None) -> int:
+    """Mark matching current states refuted and pause intents depending on them.
+
+    The refutation is written to world_state at authority 3 (system
+    invalidation) so it wins over observations/candidates; the evidence refs of
+    the invalidated states (plus ``extra_refs``, e.g. the invalidating source)
+    are carried on the refutation event.
+    """
     await ensure_tables(store)
     n = 0
     with contextlib.suppress(Exception):
-        sql = "SELECT state_key,subject,predicate FROM fact_state WHERE task_id=? AND status='active'"
+        sql = ("SELECT state_key,subject,predicate,evidence_refs FROM fact_state "
+               "WHERE task_id=? AND status='active'")
         args: list[Any] = [task_id]
         if subject:
             sql += " AND subject=?"; args.append(subject)
@@ -289,6 +306,31 @@ async def invalidate_subject(store: Any, task_id: str, subject: str | None = Non
             sql += " AND predicate=?"; args.append(predicate)
         rows = await store._fetchall(sql, args) or []
         for r in rows:
+            refs: list[Any] = []
+            with contextlib.suppress(Exception):
+                got = json.loads(r["evidence_refs"] or "[]")
+                if isinstance(got, list):
+                    refs = got
+            # The canonical world_state row may have merged evidence from later
+            # re-observations; carry those refs on the refutation too so the
+            # refutation records everything it invalidates.
+            _kind = ("finding" if str(r["predicate"]) == "finding_state"
+                     else "credential" if str(r["predicate"]) == "credential_state"
+                     else "state")
+            with contextlib.suppress(Exception):
+                from qsight.core import world_state_v2 as _ws_ref
+
+                _eid = _ws_ref._entity_id(_kind, r["subject"])
+                _wr = await store._fetchone(
+                    "SELECT evidence_refs FROM world_state WHERE task_id=? AND entity_id=?"
+                    " AND attribute=?", (task_id, _eid, r["predicate"]))
+                if _wr is not None:
+                    for _ref in json.loads(_wr["evidence_refs"] or "[]"):
+                        if _ref not in refs:
+                            refs.append(_ref)
+            for extra in (extra_refs or []):
+                if extra not in refs:
+                    refs.append(extra)
             await store._exec(
                 "UPDATE fact_state SET status='refuted', updated_at=strftime('%Y-%m-%dT%H:%M:%S+00:00','now') "
                 "WHERE task_id=? AND state_key=?", (task_id, r["state_key"]))
@@ -301,13 +343,14 @@ async def invalidate_subject(store: Any, task_id: str, subject: str | None = Non
                 await _ws_i.record_state(
                     store, task_id, subject=r["subject"], predicate=r["predicate"],
                     value={"text": reason[:160]}, status="refuted",
-                    evidence_refs=[], source="state_invalidated",
+                    # Invalidated refs travel with the refutation; authority 3
+                    # so a real refutation beats verified/candidate/fact state.
+                    evidence_refs=refs, source="state_invalidated",
+                    authority=_ws_i.AUTHORITY_PROOF,
                     # Match the entity_kind used by record_state/backfill; with
                     # the default "state" an invalidation of finding_state wrote
                     # state:<subject> and left finding:<subject> active forever.
-                    entity_kind=("finding" if str(r["predicate"]) == "finding_state"
-                                 else "credential" if str(r["predicate"]) == "credential_state"
-                                 else "state"),
+                    entity_kind=_kind,
                     # Event-sourced like every other transition: without the
                     # event an invalidation would be lost on replay (world_state
                     # rebuilt from events would keep the row active forever).
@@ -335,21 +378,28 @@ async def invalidate_subject(store: Any, task_id: str, subject: str | None = Non
 
 async def invalidate_source(store: Any, task_id: str, source_kind: str,
                             source_id: int, reason: str = "") -> int:
-    """Invalidate every state projected from a source (finding/proof/fact)."""
+    """Invalidate every state projected from a source (finding/proof/fact).
+
+    Refutations use world-state authority 3 and include the invalidating
+    source ref plus the evidence refs of the invalidated states.
+    """
     await ensure_tables(store)
     n = 0
+    src_ref = f"{source_kind}:{int(source_id or 0)}"
     with contextlib.suppress(Exception):
         rows = await store._fetchall(
-            "SELECT state_key,subject,predicate,value FROM fact_state WHERE task_id=? "
+            "SELECT state_key,subject,predicate,value,evidence_refs FROM fact_state WHERE task_id=? "
             "AND status='active' AND source_kind=? AND source_id=?",
             (task_id, source_kind, int(source_id or 0))) or []
         for r in rows:
             n += await invalidate_subject(store, task_id, subject=r["subject"],
-                                          reason=reason or f"{source_kind}:{source_id} invalidated")
+                                          reason=reason or f"{src_ref} invalidated",
+                                          extra_refs=[src_ref])
         # finding_state rows are also keyed by finding id in value/source.
         if source_kind == "finding":
             n += await invalidate_subject(store, task_id, subject=f"finding:{source_id}",
-                                          reason=reason or "finding invalidated")
+                                          reason=reason or "finding invalidated",
+                                          extra_refs=[f"finding:{source_id}"])
     return n
 
 

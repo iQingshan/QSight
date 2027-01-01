@@ -11,10 +11,12 @@ from __future__ import annotations
 import contextlib
 import re
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (HumanMessage, RemoveMessage, SystemMessage,
+                                     ToolMessage)
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 
@@ -113,6 +115,228 @@ def _summarize_tool_run(blob: str, intent_summary: str) -> str:
     if seen:
         parts.append("响应中出现：" + "、".join(seen[:4]))
     return "｜".join(parts)[:200] or "（无输出）"
+
+
+# --------------------------------------------------------------------------- #
+# 控制面（control plane）接入：步级世界状态增量 + 收尾判定
+# --------------------------------------------------------------------------- #
+#: 注入消息的稳定标记。模型看到的增量块都以它开头；清理旧增量时只认这个前缀，
+#: 避免误删 plan/steer/自检等其它 HumanMessage。
+WORLD_DELTA_MARKER = "## 世界状态更新"
+_WORLD_DELTA_KW = "control_plane_delta"
+_SUPERSEDED_NEXT_HINT = "同一问题已有结果/本尝试已被取代，不再重复探测"
+
+
+def _is_world_delta_message(msg: Any) -> bool:
+    """判断一条消息是否是控制面注入的世界状态增量。"""
+    kw = getattr(msg, "additional_kwargs", None)
+    if isinstance(kw, dict) and kw.get(_WORLD_DELTA_KW):
+        return True
+    return (isinstance(msg, HumanMessage)
+            and str(getattr(msg, "content", "") or "").lstrip().startswith(WORLD_DELTA_MARKER))
+
+
+def _strip_world_delta_messages(messages: Sequence[Any]) -> tuple[list[Any], list[str]]:
+    """移除之前注入的增量消息；返回 ``(保留消息, 被移除消息的 id)``。
+
+    被移除消息的 id 用于返回 ``RemoveMessage``，让 checkpoint 里的历史也不会随
+    步数累积（模型上下文只保留最新一条增量）。
+    """
+    kept: list[Any] = []
+    removed_ids: list[str] = []
+    for msg in messages or []:
+        if _is_world_delta_message(msg):
+            mid = str(getattr(msg, "id", "") or "")
+            if mid:
+                removed_ids.append(mid)
+        else:
+            kept.append(msg)
+    return kept, removed_ids
+
+
+def _inject_world_delta(messages: Sequence[Any], delta_text: Any) -> tuple[list[Any], Any | None]:
+    """先清理旧增量，再在末尾追加本次增量（空文本不注入，省 token）。
+
+    追加的是普通 HumanMessage 且位于最后，不会修改 AIMessage(tool_calls) 与
+    ToolMessage 的相邻配对关系。
+    """
+    kept, _ = _strip_world_delta_messages(messages)
+    text = str(delta_text or "").strip()
+    if not text:
+        return kept, None
+    if not text.startswith(WORLD_DELTA_MARKER):
+        text = f"{WORLD_DELTA_MARKER}\n{text}"
+    msg = HumanMessage(content=text, additional_kwargs={_WORLD_DELTA_KW: True})
+    return [*kept, msg], msg
+
+
+async def _init_world_seen_seq(ctx: Any) -> int:
+    """prepare 阶段：记录本意图起始的 evidence 水位（失败回退 0）。"""
+    extra = getattr(ctx, "extra", None)
+    if not isinstance(extra, dict):
+        return 0
+    seq = 0
+    try:
+        from qsight.core import control_plane as _cp
+
+        store = getattr(ctx, "store", None)
+        task_id = str(getattr(ctx, "task_id", "") or "")
+        if store is not None and task_id:
+            seq = int(await _cp.current_seq(store, task_id) or 0)
+    except Exception:  # noqa: BLE001 - 控制面不可用不能拖垮 worker
+        seq = 0
+    extra["world_seen_seq"] = seq
+    return seq
+
+
+async def _compute_world_delta(ctx: Any, intent_id: int) -> str:
+    """拉取自 ``world_seen_seq`` 之后的世界状态/问题状态增量，并推进水位。"""
+    extra = getattr(ctx, "extra", None)
+    try:
+        seen = int((extra or {}).get("world_seen_seq", 0) or 0) if isinstance(extra, dict) else 0
+    except (TypeError, ValueError):
+        seen = 0
+    try:
+        from qsight.core import control_plane as _cp
+
+        store = getattr(ctx, "store", None)
+        task_id = str(getattr(ctx, "task_id", "") or "")
+        if store is None or not task_id:
+            return ""
+        text, new_seq = await _cp.world_delta(
+            store, task_id, seen_seq=seen, intent_id=int(intent_id or 0))
+        if isinstance(extra, dict):
+            extra["world_seen_seq"] = int(new_seq if new_seq is not None else seen)
+        return str(text or "")
+    except Exception:  # noqa: BLE001 - 增量失败只跳过本次注入，不阻塞模型调用
+        return ""
+
+
+async def _finish_attempt_safe(ctx: Any, iid: int, se: Mapping[str, Any] | None,
+                               reason: str) -> dict[str, Any]:
+    """调用 ``control_plane.finish_attempt`` 释放 claim 并判定是否被取代。
+
+    失败时退回 ``release_attempt`` 释放 claim（租约过期仍是最后兜底），并写活动；
+    绝不因控制面异常阻断 settle。
+    """
+    store = getattr(ctx, "store", None)
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    initial = dict(se or {})
+    out: dict[str, Any] = {"cancelled": False, "claim_lost": False, "self_eval": initial}
+    if store is None or not task_id or not iid:
+        return out
+    try:
+        from qsight.core import control_plane as _cp
+
+        res = await _cp.finish_attempt(
+            store, task_id, int(iid), self_eval=initial, terminal=str(reason or ""))
+        if isinstance(res, Mapping):
+            out.update(dict(res))
+        else:
+            # 旧/异常返回值：至少按传入 self_eval 继续走正常收尾。
+            out["self_eval"] = initial
+    except Exception as exc:  # noqa: BLE001
+        with contextlib.suppress(Exception):
+            from qsight.core import control_plane as _cp2
+
+            await _cp2.release_attempt(
+                store, task_id, int(iid), reason="finish_attempt_error")
+        with contextlib.suppress(Exception):
+            await store.add_activity(
+                task_id, int(iid), 0, "system", "control plane finish_attempt 失败",
+                f"{type(exc).__name__}: {exc}"[:400], kind="system")
+    if not isinstance(out.get("self_eval"), Mapping):
+        out["self_eval"] = initial
+    # claim_lost 时 finish_attempt 只能确认 attempt claim 已不在，不会再清理同
+    # token 残留的 action/object claim；settle 侧再按 token 围栏释放一次。
+    if out.get("claim_lost"):
+        with contextlib.suppress(Exception):
+            from qsight.core import control_plane as _cp3
+
+            await _cp3.release_attempt(
+                store, task_id, int(iid), reason="claim_lost_settle")
+    return out
+
+
+def _resolve_settle_outcome(reason: str, se: Mapping[str, Any] | None,
+                            attempt: Mapping[str, Any] | None) -> tuple[str, dict[str, Any], bool]:
+    """根据 finish_attempt 的结果决定终态 reason 与 self_eval。
+
+    返回 ``(terminal_reason, self_eval, superseded)``。被取代/claim 丢失的尝试：
+    reason 固定 ``superseded``，self_eval ``done=False``、``blocked_by`` 固定
+    ``superseded_by_fact``，并保留/补齐 ``next_hint``。
+    """
+    out_se = dict(se or {})
+    res = dict(attempt or {})
+    res_se = res.get("self_eval")
+    if isinstance(res_se, Mapping):
+        out_se.update(dict(res_se))
+    superseded = bool(
+        res.get("cancelled")
+        or res.get("claim_lost")
+        or str(out_se.get("blocked_by") or "") == "superseded_by_fact"
+    )
+    if not superseded:
+        return str(reason or ""), out_se, False
+    out_se["done"] = False
+    out_se["blocked_by"] = "superseded_by_fact"
+    if not str(out_se.get("next_hint") or "").strip():
+        out_se["next_hint"] = _SUPERSEDED_NEXT_HINT
+    return "superseded", out_se, True
+
+
+async def _finalize_intent_settle(ctx: Any, iid: int, reason: str,
+                                  se: Mapping[str, Any] | None,
+                                  writes: Mapping[str, Any] | None, *,
+                                  why: str = "", steps: int = 0) -> dict[str, Any]:
+    """settle 的收尾落库：先 finish_attempt，再终态/自评/主线。
+
+    * 被取代/claim 丢失：意图状态写 ``cancelled``，保留 writes/stats，**不推进**
+      ``exploit_builder.on_intent_finished``；
+    * 正常尝试：状态写 ``done`` 并沿用既有主线闭环。
+    """
+    se_in = dict(se or {})
+    w = dict(writes or {})
+    if not iid:
+        return {"terminal_reason": str(reason or ""), "self_eval": se_in,
+                "superseded": False, "intent_state": "", "attempt": {}}
+    attempt = await _finish_attempt_safe(ctx, int(iid), se_in, str(reason or ""))
+    final_reason, final_se, superseded = _resolve_settle_outcome(reason, se_in, attempt)
+    store = ctx.store
+    task_id = ctx.task_id
+    detail = f"{final_reason}｜{why}" if why else final_reason
+    if final_se.get("next_hint"):
+        detail += f"｜下一步：{str(final_se['next_hint'])[:120]}"
+    if final_se.get("blocked_by"):
+        detail += f"｜卡点：{str(final_se['blocked_by'])[:120]}"
+    state_name = "cancelled" if superseded else "done"
+    await store.set_intent_state(int(iid), state_name, detail)
+    # 自评落库（docs/200 P1-2）：failure_kind 只有进 payload，链对账与复盘才看得见。
+    # 被取代时 payload 里 finish_attempt 写的 attempt_status/claim_released 一并保留。
+    with contextlib.suppress(Exception):
+        _n = await store.get_node(int(iid)) or {}
+        _pl = dict(_n.get("payload") or {})
+        _pl.update({"self_eval": final_se,
+                    "failure_kind": str(final_se.get("failure_kind") or "")})
+        await store.update_node(int(iid), payload=_pl)
+    await store.add_activity(
+        task_id, int(iid), 0, "worker", "意图结束",
+        f"{final_reason}：事实 {w.get('facts', 0)} 资产 {w.get('assets', 0)} "
+        f"漏洞 {w.get('findings', 0)}，步数 {int(steps or 0)}"
+        + (f"（{final_se.get('blocked_by')}，不推进主线）" if superseded else ""),
+        kind="intent",
+    )
+    if not superseded:
+        # 单一主线自动闭环（docs/337 P0-1）：意图完成 → 自动 advance/fail 绑定步骤
+        # 并把结论记入主线证据账本；被取代的尝试绝不能推进/失败主线步骤。
+        with contextlib.suppress(Exception):
+            from qsight.core import exploit_builder as _eb_wsettle
+
+            await _eb_wsettle.on_intent_finished(
+                store, task_id, int(iid),
+                self_eval=final_se, writes=w, terminal=final_reason)
+    return {"terminal_reason": final_reason, "self_eval": final_se,
+            "superseded": superseded, "intent_state": state_name, "attempt": attempt}
 
 
 #: 端口 → 最可能的协议（客观常识，写进约束避免"用 http 打 TLS 端口"）
@@ -430,6 +654,9 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
                       "结束时在 finish_intent 里写清这条判据与结果。")
         ctx.intent_id = iid
         ctx.extra["writes"] = {"facts": 0, "assets": 0, "findings": 0}
+        # 控制面：记录本意图起始的 evidence 水位；agent 每步只拉取此后的增量。
+        # 放在 payload 加载之后、worker 真正开始之前；控制面异常回退 0，不影响启动。
+        await _init_world_seen_seq(ctx)
         # 每条意图都是新的子图实例；清理上一意图/复用 ctx 可能残留的收尾与早停标志，
         # 否则 "self_eval 已落" 会让新意图误判为已在终态。
         for _k in ("self_eval", "oracle_gate_blocked", "stall_stopped",
@@ -1183,6 +1410,9 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
                 "【枚举方式】如果你正在「一次试一个参数组合」（偏移/长度/异或顺序/编码变体…），"
                 "别一条命令试一个 —— 把**剩余所有组合写进一个脚本一次跑完**，"
                 "把每组的结果一起打出来再判断。单条命令试一个组合，会把预算耗在往返上。"))
+        # 世界状态增量只保留最新一条：先把上一步注入的增量摘掉（并记住 id，稍后用
+        # RemoveMessage 从 checkpoint 历史里删掉），避免它们被折叠进历史台账或随步数累积。
+        messages, _prior_delta_ids = _strip_world_delta_messages(messages)
         # 上下文预算：**折叠成台账**，不删除。
         # 旧实现（trim_for_model + shrink 到 1200 字符）会让模型只剩最近 3–4 次调用，
         # 于是它重发同样的请求、或去文件系统找一个其实从未落盘的文件（heapdump 那一题）。
@@ -1193,6 +1423,10 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
         messages = shrink_tool_messages(messages, keep_full=3, cap=6_000)
         # 最后一道保险：任何裁剪/中断导致的 tool_calls 缺口都补齐，避免 provider 400
         messages = ensure_tool_pairs(messages)
+        # 控制面：模型调用前拉取世界状态/问题状态增量（步级）。空增量不注入；注入在
+        # ensure_tool_pairs 之后、作为末尾 HumanMessage，不破坏工具调用/结果配对。
+        _delta_text = await _compute_world_delta(ctx, int(state.get("intent_id") or 0))
+        messages, _delta_msg = _inject_world_delta(messages, _delta_text)
         # 成本归因：role 仍固定为 "worker"（兼容历史 KPI），真实子角色记入 role_detail；
         # 没有专业角色时记 "worker"，避免新旧数据混成同一空串分组。
         _role_detail = str((getattr(ctx, "extra", None) or {}).get("role") or "").strip() or "worker"
@@ -1214,8 +1448,14 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
             return {"messages": [_AI(content="（模型调用失败，结束本意图）")],
                     "steps": int(state.get("steps", 0)) + 1,
                     "writes": dict(ctx.extra.get("writes") or {})}
+        _delta_out: list[Any] = []
+        if _prior_delta_ids:
+            # 旧增量从状态中移除，模型上下文/checkpoint 都只保留最新一条。
+            _delta_out.extend(RemoveMessage(id=mid) for mid in _prior_delta_ids)
+        if _delta_msg is not None:
+            _delta_out.append(_delta_msg)
         out: dict[str, Any] = {
-            "messages": [resp],
+            "messages": [*_delta_out, resp],
             "steps": int(state.get("steps", 0)) + 1,
             "writes": dict(ctx.extra.get("writes") or {}),
         }
@@ -1368,33 +1608,16 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
                     # 让 solver_controller._ingest_results 不把被拒的 done=true 当作
                     # completed 证据回写（它按 done or terminal in (completed, done) 判断）。
                     reason = "handoff_back"
+        # 控制面收尾：先 finish_attempt（释放 claim + 判定是否被取代），再落终态。
+        # 被取代/claim 丢失 → 状态 cancelled、不调 on_intent_finished；正常 → done。
+        # settle 无提前 return；即使后续落库步骤失败，claim 也已在此释放。
+        _outcome: dict[str, Any] = {}
         if iid:
-            detail = f"{reason}｜{why}" if why else reason
-            if se.get("next_hint"):
-                detail += f"｜下一步：{str(se['next_hint'])[:120]}"
-            if se.get("blocked_by"):
-                detail += f"｜卡点：{str(se['blocked_by'])[:120]}"
-            await ctx.store.set_intent_state(iid, "done", detail)
-            # 自评落库（docs/200 P1-2）：failure_kind 只有进 payload，链对账与复盘才看得见。
-            with contextlib.suppress(Exception):
-                _n = await ctx.store.get_node(int(iid)) or {}
-                _pl = dict(_n.get("payload") or {})
-                _pl.update({"self_eval": se,
-                            "failure_kind": str(se.get("failure_kind") or "")})
-                await ctx.store.update_node(int(iid), payload=_pl)
-            await ctx.store.add_activity(
-                ctx.task_id, iid, 0, "worker", "意图结束",
-                f"{reason}：事实 {writes.get('facts', 0)} 资产 {writes.get('assets', 0)} "
-                f"漏洞 {writes.get('findings', 0)}，步数 {state.get('steps', 0)}", kind="intent",
-            )
-            # 单一主线自动闭环（docs/337 P0-1）：意图完成 → 自动 advance/fail 绑定步骤
-            # 并把结论记入主线证据账本；下一步骤的绑定意图会自动恢复 open 续跑。
-            with contextlib.suppress(Exception):
-                from qsight.core import exploit_builder as _eb_wsettle
-
-                await _eb_wsettle.on_intent_finished(
-                    ctx.store, ctx.task_id, iid,
-                    self_eval=se, writes=writes, terminal=reason)
+            _outcome = await _finalize_intent_settle(
+                ctx, iid, reason, se, writes,
+                why=why, steps=int(state.get("steps", 0) or 0))
+            reason = str(_outcome.get("terminal_reason") or reason)
+            se = dict(_outcome.get("self_eval") or se)
         return {
             "terminal_reason": reason,
             "results": [{
@@ -1405,6 +1628,7 @@ def build_worker_subgraph(*, model: BaseChatModel, ctx: ToolContext, max_steps: 
                 "assets": int(writes.get("assets", 0)),
                 "findings": int(writes.get("findings", 0)),
                 "self_eval": se,
+                "superseded": bool(_outcome.get("superseded")),
             }],
         }
 

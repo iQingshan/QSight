@@ -6,6 +6,16 @@ projections (``entities`` / ``world_state`` / ``state_history`` /
 ``hot_working_set``) can be rebuilt without reading fact_state, claims,
 findings, credentials or sessions.
 
+``world_state_evidence`` events are evidence-only re-observations of the same
+value+status.  The fold merges their evidence_refs / confidence / authority
+into the current row without bumping the version or emitting a state_history
+row; every payload still carries the full merged state (same version), so a
+rebuild restores merged evidence refs exactly.  Authority (1=observation,
+2=finding candidate, 3=proof/verified/system invalidation) is persisted in
+``world_state.authority``, carried in every world-state event payload and
+compared by snapshot/diff; legacy rows and events without it fall back to
+``world_state_v2._infer_legacy_authority``.
+
 Public API
 ----------
 ``fold_world_state_events(events)``
@@ -42,12 +52,14 @@ from typing import Any
 
 from qsight.core import world_state_v2 as _ws
 
-WS_EVENT_KINDS = frozenset({"world_state_set", "world_state_invalidated"})
+WS_TRANSITION_KINDS = frozenset({"world_state_set", "world_state_invalidated"})
+WS_EVIDENCE_KIND = "world_state_evidence"
+WS_EVENT_KINDS = WS_TRANSITION_KINDS | {WS_EVIDENCE_KIND}
 
 _WS_STATE_FIELDS = ("value_json", "status", "confidence", "version",
-                    "evidence_refs", "source_event_seq")
+                    "evidence_refs", "source_event_seq", "authority")
 _WS_COMPARE_FIELDS = ("value_json", "status", "confidence", "version",
-                      "evidence_refs", "source_event_seq")
+                      "evidence_refs", "source_event_seq", "authority")
 
 
 # --------------------------------------------------------------------------- #
@@ -138,6 +150,13 @@ def fold_world_state_events(events: Iterable[Mapping[str, Any]] | None, *,
     Payloads without ``confidence`` / ``entity_kind`` / ``version`` (events
     written before those fields existed) fall back to 0.6 / the entity_id
     prefix / a per-key counter.
+
+    ``world_state_evidence`` events are special: they only merge evidence refs
+    (order-stable), ``confidence=max`` and ``authority=max`` into the current
+    state, keep the same version and never append a state_history row.  Their
+    payload carries the full merged state so replay restores merged refs.
+    Authority is read from the payload, or inferred from the predicate/value/
+    status for legacy events that predate it.
     """
     evs = sorted((dict(e) for e in (events or []) if isinstance(e, Mapping)),
                  key=lambda e: _int(e.get("seq")))
@@ -145,10 +164,13 @@ def fold_world_state_events(events: Iterable[Mapping[str, Any]] | None, *,
     state: dict[tuple[str, str], dict[str, Any]] = {}
     history: list[dict[str, Any]] = []
     applied = 0
+    transitions = 0
+    evidence_events = 0
     skipped = 0
     last_seq = 0
     for ev in evs:
-        if str(ev.get("kind") or "") not in WS_EVENT_KINDS:
+        event_kind = str(ev.get("kind") or "")
+        if event_kind not in WS_EVENT_KINDS:
             continue
         p = _mapping(ev.get("payload"))
         seq = _int(ev.get("seq"))
@@ -172,13 +194,56 @@ def fold_world_state_events(events: Iterable[Mapping[str, Any]] | None, *,
         }
         key = (eid, attr)
         old = state.get(key) or {}
+        ts = _sqlite_ts(ev.get("ts"))
         raw_vj = p.get("value_json")
-        if isinstance(raw_vj, str) and raw_vj.strip():
+        has_value_json = isinstance(raw_vj, str) and bool(raw_vj.strip())
+
+        if event_kind == WS_EVIDENCE_KIND:
+            # Evidence-only re-observation: merge refs/confidence/authority,
+            # keep version, no history row.
+            if has_value_json:
+                val_json = raw_vj
+            elif old.get("value_json"):
+                val_json = str(old["value_json"])
+            else:
+                val_json = _ws._value_json(p.get("value"))
+            status = str(p.get("status") or old.get("status") or "active")
+            refs = _ws._merge_refs(
+                _ws._refs_list(old.get("evidence_refs")),
+                _as_list(p.get("evidence_refs")))
+            refs_json = json.dumps(refs, ensure_ascii=False)
+            old_conf = _float(old.get("confidence"), 0.6) if old else 0.6
+            confidence = max(old_conf, _float(p.get("confidence"), old_conf))
+            old_auth = _int(old.get("authority"), 0) if old else 0
+            ev_auth = _int(p.get("authority"), 0)
+            if ev_auth > 0:
+                authority = max(old_auth or 1, ev_auth)
+            elif old_auth > 0:
+                authority = old_auth
+            else:
+                authority = _ws._infer_legacy_authority(
+                    attr, status=status, value_json=val_json)
+            raw_version = p.get("version")
+            version = _int(raw_version, 0) if raw_version is not None else 0
+            if version <= 0:
+                version = _int(old.get("version"), 0) or 1
+            state[key] = {
+                "entity_id": eid, "attribute": attr, "value_json": val_json,
+                "status": status, "confidence": confidence, "version": version,
+                "evidence_refs": refs_json, "source_event_seq": seq,
+                "updated_at": ts, "authority": authority,
+            }
+            applied += 1
+            evidence_events += 1
+            continue
+
+        # Initial state / transition event.
+        if has_value_json:
             val_json = raw_vj
         else:
             val_json = _ws._value_json(p.get("value"))
         status = str(p.get("status") or (
-            "refuted" if str(ev.get("kind") or "") == "world_state_invalidated" else "active"))
+            "refuted" if event_kind == "world_state_invalidated" else "active"))
         refs = _as_list(p.get("evidence_refs"))
         refs_json = json.dumps(refs, ensure_ascii=False)
         confidence = _float(p.get("confidence"), 0.6)
@@ -186,12 +251,17 @@ def fold_world_state_events(events: Iterable[Mapping[str, Any]] | None, *,
         version = _int(raw_version, 0) if raw_version is not None else 0
         if version <= 0:
             version = _int(old.get("version"), 0) + 1
-        ts = _sqlite_ts(ev.get("ts"))
+        if p.get("authority") is not None:
+            authority = _ws._norm_authority(p.get("authority"))
+        else:
+            authority = _ws._infer_legacy_authority(
+                attr, p.get("value"), status,
+                value_json=val_json if has_value_json else None)
         state[key] = {
             "entity_id": eid, "attribute": attr, "value_json": val_json,
             "status": status, "confidence": confidence, "version": version,
             "evidence_refs": refs_json, "source_event_seq": seq,
-            "updated_at": ts,
+            "updated_at": ts, "authority": authority,
         }
         history.append({
             "entity_id": eid, "attribute": attr,
@@ -203,10 +273,12 @@ def fold_world_state_events(events: Iterable[Mapping[str, Any]] | None, *,
             "evidence_refs": refs_json, "event_seq": seq, "created_at": ts,
         })
         applied += 1
+        transitions += 1
     ws_rows = sorted(state.values(), key=lambda r: (r["entity_id"], r["attribute"]))
     ent_rows = sorted(entities.values(), key=lambda r: r["entity_id"])
     return {
         "task_id": str(task_id or ""), "events": applied, "skipped": skipped,
+        "transitions": transitions, "evidence_events": evidence_events,
         "last_seq": last_seq, "world_state": ws_rows, "entities": ent_rows,
         "state_history": history,
     }
@@ -225,7 +297,7 @@ async def snapshot_world_state(store: Any, task_id: str) -> dict[str, Any]:
     tid = str(task_id or "")
     ws_rows = await store._fetchall(
         "SELECT entity_id,attribute,value_json,status,confidence,version,evidence_refs,"
-        "source_event_seq FROM world_state WHERE task_id=? ORDER BY entity_id,attribute",
+        "source_event_seq,authority FROM world_state WHERE task_id=? ORDER BY entity_id,attribute",
         (tid,)) or []
     ent_rows = await store._fetchall(
         "SELECT entity_id,kind,canonical_key,attrs_json FROM entities WHERE task_id=? "
@@ -240,6 +312,7 @@ async def snapshot_world_state(store: Any, task_id: str) -> dict[str, Any]:
         "status": str(r["status"] or ""), "confidence": _float(r["confidence"], 0.0),
         "version": _int(r["version"]), "evidence_refs": str(r["evidence_refs"] or "[]"),
         "source_event_seq": _int(r["source_event_seq"]),
+        "authority": _int(r["authority"], 1) or 1,
     } for r in ws_rows]
     entities = [{
         "entity_id": str(r["entity_id"] or ""), "kind": str(r["kind"] or ""),
@@ -316,7 +389,7 @@ def _canon_attrs(raw: Any) -> Any:
 def _compare_state_field(field: str, a: Any, b: Any) -> tuple[Any, Any]:
     if field == "confidence":
         return _float(a, 0.0), _float(b, 0.0)
-    if field in ("version", "source_event_seq"):
+    if field in ("version", "source_event_seq", "authority"):
         return _int(a), _int(b)
     if field == "evidence_refs":
         return _row_refs({"evidence_refs": a}), _row_refs({"evidence_refs": b})
@@ -540,14 +613,15 @@ async def _rebuild_world_state_locked(store: Any, tid: str, *, clear: bool = Tru
     for row in folded["world_state"]:
         await store._exec(
             "INSERT INTO world_state(task_id,entity_id,attribute,value_json,status,confidence,"
-            "version,evidence_refs,source_event_seq,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "version,evidence_refs,source_event_seq,authority,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(task_id,entity_id,attribute) DO UPDATE SET value_json=excluded.value_json,"
             " status=excluded.status, confidence=excluded.confidence, version=excluded.version,"
             " evidence_refs=excluded.evidence_refs, source_event_seq=excluded.source_event_seq,"
-            " updated_at=excluded.updated_at",
+            " authority=excluded.authority, updated_at=excluded.updated_at",
             (tid, row["entity_id"], row["attribute"], row["value_json"], row["status"],
              float(row["confidence"]), int(row["version"]), row["evidence_refs"],
-             int(row["source_event_seq"]), row["updated_at"] or None))
+             int(row["source_event_seq"]), int(row.get("authority") or 1),
+             row["updated_at"] or None))
 
     existing: set[tuple[Any, ...]] = set()
     if not clear:
@@ -574,6 +648,8 @@ async def _rebuild_world_state_locked(store: Any, tid: str, *, clear: bool = Tru
     result: dict[str, Any] = {
         "task_id": tid, "clear": bool(clear),
         "events": folded["events"], "skipped_events": folded["skipped"],
+        "transitions": folded.get("transitions", folded["events"]),
+        "evidence_events": folded.get("evidence_events", 0),
         "total_events": len(all_events),
         "world_state": len(folded["world_state"]),
         "entities": len(folded["entities"]),
@@ -603,11 +679,38 @@ rebuild_from_events = rebuild_world_state_from_events
 # legacy drift reconciliation
 # --------------------------------------------------------------------------- #
 def _state_differs(cur: Mapping[str, Any], exp: Mapping[str, Any]) -> bool:
-    for field in ("value_json", "status", "confidence", "version", "evidence_refs"):
+    for field in ("value_json", "status", "confidence", "version", "evidence_refs",
+                  "authority"):
         a, b = _compare_state_field(field, cur.get(field), exp.get(field))
         if a != b:
             return True
     return False
+
+
+def _same_transition(cur: Mapping[str, Any], exp: Mapping[str, Any]) -> bool:
+    """value/status/version match: only evidence fields (refs/conf/auth) differ."""
+    a_vj = str(cur.get("value_json") if cur.get("value_json") is not None else "")
+    b_vj = str(exp.get("value_json") if exp.get("value_json") is not None else "")
+    return (a_vj == b_vj
+            and str(cur.get("status") or "") == str(exp.get("status") or "")
+            and _int(cur.get("version")) == _int(exp.get("version")))
+
+
+def _evidence_follows(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """True when an evidence event carrying ``a`` turns fold state ``b`` into ``a``.
+
+    Evidence events only union refs and take max(confidence)/max(authority), so
+    ``a`` is reachable from ``b`` iff its refs equal merge(b.refs, a.refs) in
+    order and its confidence/authority are at least b's.
+    """
+    a_refs, b_refs = _row_refs(a), _row_refs(b)
+    if a_refs != _ws._merge_refs(b_refs, a_refs):
+        return False
+    if _float(a.get("confidence"), 0.0) + 1e-9 < _float(b.get("confidence"), 0.0):
+        return False
+    if _int(a.get("authority"), 1) < _int(b.get("authority"), 1):
+        return False
+    return True
 
 
 async def reconcile_world_state_events(store: Any, task_id: str, *,
@@ -622,6 +725,12 @@ async def reconcile_world_state_events(store: Any, task_id: str, *,
     is pointed at it.  Rows present in events but missing from the projection
     are re-inserted (no event needed).  Missing entity rows are restored and
     the hot snapshot is rebuilt.  Idempotent; no rows are deleted.
+
+    Evidence-only drift (same value/status/version, only refs/confidence/authority
+    differ) never emits a transition correction or a history row: a projection
+    that lags the folded evidence is refreshed from the stream, while a
+    projection that is ahead gets a ``world_state_evidence`` correction (same
+    version) so replay can fold the merged evidence.
     """
     await _ws.ensure(store)
     tid = str(task_id or "")
@@ -639,14 +748,32 @@ async def _reconcile_world_state_locked(store: Any, tid: str, *,
     replay_map = {(r["entity_id"], r["attribute"]): r for r in folded["world_state"]}
     cur_map = {(r["entity_id"], r["attribute"]): r for r in current["world_state"]}
     corrections: list[tuple[tuple[str, str], Mapping[str, Any]]] = []
+    evidence_corrections: list[tuple[tuple[str, str], Mapping[str, Any]]] = []
+    refresh_rows: list[tuple[tuple[str, str], Mapping[str, Any]]] = []
     missing_rows: list[Mapping[str, Any]] = []
     pointer_updates: list[tuple[int, tuple[str, str]]] = []
     for key, cur in cur_map.items():
         exp = replay_map.get(key)
-        if exp is None or _state_differs(cur, exp):
+        if exp is not None and not _state_differs(cur, exp):
+            if _int(cur.get("source_event_seq")) != _int(exp.get("source_event_seq")):
+                pointer_updates.append((_int(exp.get("source_event_seq")), key))
+            continue
+        if exp is not None and _same_transition(cur, exp):
+            # Same transition, only evidence fields differ: never emit a
+            # transition correction (that would create phantom history).
+            if _evidence_follows(cur, exp):
+                # Projection carries evidence the stream has not folded yet
+                # (e.g. an emit_event=False merge): append an evidence event.
+                evidence_corrections.append((key, cur))
+            elif _evidence_follows(exp, cur):
+                # Stream already folded an evidence merge the projection
+                # missed (crash between event append and row update): refresh
+                # the projection from the fold, no event needed.
+                refresh_rows.append((key, exp))
+            else:
+                corrections.append((key, cur))
+        else:
             corrections.append((key, cur))
-        elif _int(cur.get("source_event_seq")) != _int(exp.get("source_event_seq")):
-            pointer_updates.append((_int(exp.get("source_event_seq")), key))
     for key, exp in replay_map.items():
         if key not in cur_map:
             missing_rows.append(exp)
@@ -669,6 +796,10 @@ async def _reconcile_world_state_locked(store: Any, tid: str, *,
         "task_id": tid, "dry_run": bool(dry_run),
         "events_before": len(events), "world_state_events": folded["events"],
         "corrections": [{"entity_id": k[0], "attribute": k[1]} for k, _c in corrections],
+        "evidence_corrections": [{"entity_id": k[0], "attribute": k[1]}
+                                 for k, _c in evidence_corrections],
+        "refreshed_rows": [{"entity_id": k[0], "attribute": k[1]}
+                           for k, _r in refresh_rows],
         "missing_rows": [{"entity_id": r["entity_id"], "attribute": r["attribute"]}
                          for r in missing_rows],
         "pointer_updates": [{"entity_id": k[0], "attribute": k[1], "to_seq": s}
@@ -676,6 +807,7 @@ async def _reconcile_world_state_locked(store: Any, tid: str, *,
         "missing_entities": [e["entity_id"] for e in missing_entities],
         "orphan_entities": [e["entity_id"] for e in orphan_entities],
         "events_appended": 0, "rows_inserted": 0, "entities_inserted": 0,
+        "evidence_events_appended": 0, "rows_refreshed": 0,
         "pointers_updated": 0, "hot_rebuilt": False,
     }
     if dry_run:
@@ -692,15 +824,65 @@ async def _reconcile_world_state_locked(store: Any, tid: str, *,
     for row in missing_rows:
         await store._exec(
             "INSERT INTO world_state(task_id,entity_id,attribute,value_json,status,confidence,"
-            "version,evidence_refs,source_event_seq,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "version,evidence_refs,source_event_seq,authority,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(task_id,entity_id,attribute) DO UPDATE SET value_json=excluded.value_json,"
             " status=excluded.status, confidence=excluded.confidence, version=excluded.version,"
-            " evidence_refs=excluded.evidence_refs, source_event_seq=excluded.source_event_seq",
+            " evidence_refs=excluded.evidence_refs, source_event_seq=excluded.source_event_seq,"
+            " authority=excluded.authority",
             (tid, row["entity_id"], row["attribute"], row["value_json"], row["status"],
              float(row.get("confidence") or 0.6), int(row.get("version") or 1),
              row["evidence_refs"], int(row["source_event_seq"]),
+             int(row.get("authority") or 1),
              row.get("updated_at") or None))
         summary["rows_inserted"] += 1
+
+    for key, exp in refresh_rows:
+        eid, attr = key
+        await store._exec(
+            "UPDATE world_state SET evidence_refs=?, confidence=?, authority=?,"
+            " source_event_seq=? WHERE task_id=? AND entity_id=? AND attribute=?",
+            (json.dumps(_row_refs(exp), ensure_ascii=False),
+             _float(exp.get("confidence"), 0.6),
+             _int(exp.get("authority"), 1) or 1,
+             _int(exp.get("source_event_seq")), tid, eid, attr))
+        summary["rows_refreshed"] += 1
+
+    for key, cur in evidence_corrections:
+        eid, attr = key
+        ent = cur_entities.get(eid) or folded_entities.get(eid) or {}
+        subject = str(ent.get("canonical_key") or (eid.split(":", 1)[-1] if ":" in eid else eid))
+        entity_kind = str(ent.get("kind") or (eid.split(":", 1)[0] if ":" in eid else "state"))
+        raw_val = str(cur.get("value_json") if cur.get("value_json") is not None else "{}")
+        refs = _row_refs(cur)
+        status = str(cur.get("status") or "active")
+        version = _int(cur.get("version"), 1) or 1
+        confidence = _float(cur.get("confidence"), 0.6)
+        authority = _ws._norm_authority(cur.get("authority"))
+        payload = {
+            "entity_id": eid, "subject": subject, "attribute": attr,
+            "value": _decode_value_json(raw_val), "value_json": raw_val,
+            "status": status, "evidence_refs": refs, "source": "reconcile",
+            "confidence": confidence, "entity_kind": entity_kind,
+            "version": version, "authority": authority,
+            "evidence_merge": True, "reconcile": True,
+        }
+        digest = hashlib.sha1(
+            (raw_val + "|" + status + "|" + json.dumps(refs, ensure_ascii=False, sort_keys=True)
+             + "|" + repr(confidence) + "|" + repr(version) + "|" + repr(authority)
+             ).encode("utf-8", "ignore")
+        ).hexdigest()[:16]
+        dedupe_key = f"ws:reconcile-evidence:{eid}:{attr}:v{version}:{digest}"
+        ev = await _ev.append_event(
+            store, tid, WS_EVIDENCE_KIND, payload, actor="world_state",
+            ref="reconcile", dedupe_key=dedupe_key)
+        new_seq = _int(ev.get("seq"))
+        if new_seq:
+            await store._exec(
+                "UPDATE world_state SET source_event_seq=? WHERE task_id=? AND entity_id=? "
+                "AND attribute=?", (new_seq, tid, eid, attr))
+            summary["pointers_updated"] += 1
+        summary["events_appended"] += 1
+        summary["evidence_events_appended"] += 1
 
     for key, cur in corrections:
         eid, attr = key
@@ -712,6 +894,7 @@ async def _reconcile_world_state_locked(store: Any, tid: str, *,
         status = str(cur.get("status") or "active")
         version = _int(cur.get("version"), 1) or 1
         confidence = _float(cur.get("confidence"), 0.6)
+        authority = _ws._norm_authority(cur.get("authority"))
         prev_seq = _int(cur.get("source_event_seq"))
         legacy_row = legacy_hist.get((eid, attr)) if prev_seq == 0 else None
         source = str((legacy_row or {}).get("reason") or "reconcile")[:300]
@@ -720,12 +903,13 @@ async def _reconcile_world_state_locked(store: Any, tid: str, *,
             "value": _decode_value_json(raw_val), "value_json": raw_val,
             "status": status, "evidence_refs": refs, "source": source,
             "confidence": confidence, "entity_kind": entity_kind,
-            "version": version, "reconcile": True,
+            "version": version, "authority": authority, "reconcile": True,
             "previous_source_event_seq": prev_seq,
         }
         digest = hashlib.sha1(
             (raw_val + "|" + status + "|" + json.dumps(refs, ensure_ascii=False, sort_keys=True)
-             + "|" + repr(confidence) + "|" + repr(version)).encode("utf-8", "ignore")
+             + "|" + repr(confidence) + "|" + repr(version) + "|" + repr(authority)
+             ).encode("utf-8", "ignore")
         ).hexdigest()[:16]
         dedupe_key = f"ws:reconcile:{eid}:{attr}:v{version}:{digest}"
         ev = await _ev.append_event(
@@ -750,7 +934,8 @@ async def _reconcile_world_state_locked(store: Any, tid: str, *,
             "UPDATE world_state SET source_event_seq=? WHERE task_id=? AND entity_id=? "
             "AND attribute=?", (seq, tid, eid, attr))
         summary["pointers_updated"] += 1
-    if summary["events_appended"] or summary["rows_inserted"] or summary["pointers_updated"]:
+    if (summary["events_appended"] or summary["rows_inserted"]
+            or summary["pointers_updated"] or summary["rows_refreshed"]):
         await _ws.rebuild_hot(store, tid)
         summary["hot_rebuilt"] = True
     return summary
@@ -787,7 +972,8 @@ async def verify_world_state_against_events(store: Any, task_id: str, *,
     }
 
 
-__all__ = ["WS_EVENT_KINDS", "fold_world_state_events", "snapshot_world_state",
+__all__ = ["WS_EVENT_KINDS", "WS_TRANSITION_KINDS", "WS_EVIDENCE_KIND",
+           "fold_world_state_events", "snapshot_world_state",
            "diff_world_state", "rebuild_world_state_from_events", "rebuild_from_events",
            "reconcile_world_state_events", "verify_world_state_against_events"]
 

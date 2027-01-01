@@ -364,7 +364,9 @@ async def _pull_drain_extra(
             with contextlib.suppress(Exception):
                 node = await store.get_node(iid) or {}
                 if str(node.get("state") or "") == "running":
-                    await _bb.release(store, iid, state="open", reason="drain_error")
+                    _plr = node.get("payload") if isinstance(node.get("payload"), dict) else {}
+                    await _bb.release(store, iid, state="open", reason="drain_error",
+                                      claim_token=str(_plr.get("claim_token") or ""))
                     from qsight.core import wave_scheduler as _ws
 
                     await _ws.release_all_for_intent(store, task_id, iid)
@@ -4018,6 +4020,18 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 note = (note + "；意图超长已截断（请拆成更窄的动作）").strip("；")
             _parent_intent = _safe_int(item.get("parent_intent"), 0)
             _goal_id = _safe_int(item.get("goal_id"), 0)
+            # Structured intent fields for the question/attempt control plane.
+            # The canonical question/action keys are still computed
+            # deterministically by control_plane; the model only supplies
+            # observable facts (target/endpoint/etc.), never claim tokens.
+            _payload_hint = {
+                _k: item.get(_k) for _k in (
+                    "target", "endpoint", "endpoints", "paths", "method",
+                    "parameter", "question", "question_key", "resolution_policy",
+                    "expected_assertions", "allow_parallel", "parallel_policy",
+                    "side_effect", "object_ids", "objects",
+                ) if item.get(_k) not in (None, "", [], {})
+            }
             if item.get("parent_intent") and not _parent_intent:
                 with contextlib.suppress(Exception):
                     await store.add_activity(
@@ -4028,11 +4042,15 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 task_id, summary[:300], assets, parents,
                 parent_intent=_parent_intent,
                 goal_id=_goal_id,
-                technique=str(item.get("technique") or "")[:60])
+                technique=str(item.get("technique") or "")[:60],
+                payload_hint=_payload_hint or None)
             with contextlib.suppress(Exception):
                 # 合并写：整块替换会把 add_intent 刚写入的 asset_ids/parents/goal_id 抹掉
                 node = await store.get_node(iid) or {}
                 payload = dict(node.get("payload") or {})
+                for _k, _v in (_payload_hint or {}).items():
+                    if payload.get(_k) in (None, "", [], {}):
+                        payload[_k] = _v
                 if want_steps:
                     payload["steps"] = want_steps
                 if done_when:
@@ -5359,7 +5377,11 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 if not isinstance(_r, dict):
                     continue
                 _iid = int(_r.get("intent_id") or 0)
-                if not _iid or str(_r.get("terminal") or "") == "paused_by_mainline":
+                _terminal = str(_r.get("terminal") or _r.get("terminal_reason") or "")
+                _se_r = _r.get("self_eval") if isinstance(_r.get("self_eval"), dict) else {}
+                if (not _iid or _terminal in {"paused_by_mainline", "superseded", "cancelled"}
+                        or bool(_r.get("superseded"))
+                        or str(_se_r.get("blocked_by") or "") == "superseded_by_fact"):
                     continue
                 await _eb_collect.on_intent_finished(
                     store, task_id, _iid,
@@ -6000,15 +6022,50 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                     with contextlib.suppress(Exception):
                         from qsight.core import blackboard as _bb_ep
 
+                        _ep_node = await store.get_node(iid) or {}
+                        _ep_pl = _ep_node.get("payload") if isinstance(_ep_node.get("payload"), dict) else {}
                         await _bb_ep.release(store, iid, state="open",
-                                             reason="endpoint_busy_defer")
+                                             reason="endpoint_busy_defer",
+                                             claim_token=str(_ep_pl.get("claim_token") or ""))
                     with contextlib.suppress(Exception):
                         await store.add_activity(
                             task_id, iid, 0, "system", "端点互斥延后",
                             f"{_ep_method} {_ep_target} 正被其它意图占用 → 本意图退回 open，"
                             "稍后由黑板重新领取（不并发重放同一端点）", kind="system")
                     return {"results": []}
-            return await sub.ainvoke(payload)
+            # Plan-direct dispatch does not pass through blackboard.claim.
+            # Claim the question/action/object control-plane slot here, before
+            # handing the intent to a worker.  The plan path may still hold an
+            # old claim from a previous run; claim_attempt is idempotent and
+            # returns already_claimed when the token is still live.
+            _cp_claimed = False
+            if iid:
+                from qsight.core import control_plane as _cp_work
+
+                _cp_res = await _cp_work.claim_attempt(
+                    store, task_id, iid, worker=f"w{iid}", lease_s=900)
+                if not _cp_res.get("ok"):
+                    with contextlib.suppress(Exception):
+                        await store.add_activity(
+                            task_id, iid, 0, "system", "问题/动作租约未取得，延后",
+                            f"{_cp_res.get('reason') or 'claim_busy'}（不执行本意图，等待黑板/问题解决后重排）",
+                            kind="system")
+                    if _cp_res.get("reason") == "question_resolved":
+                        with contextlib.suppress(Exception):
+                            await store.set_intent_state(iid, "cancelled",
+                                                         "question_resolved: 已有事实/验证结果")
+                    return {"results": []}
+                _cp_claimed = True
+            try:
+                _cp_out = await sub.ainvoke(payload)
+                return _cp_out
+            finally:
+                if _cp_claimed and iid:
+                    with contextlib.suppress(Exception):
+                        from qsight.core import control_plane as _cp_work2
+
+                        await _cp_work2.release_attempt(store, task_id, iid,
+                                                       reason="work_exit")
         finally:
             if _slot_held and _slot_sem is not None:
                 _slot_sem.release()

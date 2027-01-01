@@ -30,6 +30,7 @@ Upstream reference: https://github.com/Autumn-27/ARTEX
 ## 输出要求
 - 严格按系统要求的 JSON/schema 输出，不输出散文式计划。
 - 每个意图写清：目标、预期证据、失败判据、关联假设/缺口。
+- 每条意图尽量给出可观测的结构化字段：`target`、`endpoint`（可多个）、`method`、`parameter`、`expected_assertions`（如 `finding:2|finding_state|verified/`）、`resolution_policy`（`observed` 用于探索、`verified` 用于独立验证）、`side_effect`（`read`/`write`/`destructive`）、`object_ids`（写入对象，如账号名）、`allow_parallel`（默认 false；仅高不确定探索可设 true）。系统会用这些字段生成 `question_key`/`action_key` 并做问题级单飞；`question_key` 不必自行编造，填了也只接受 `explore:`/`verify:` 前缀。
 - 当前无需新意图时，明确说明是在等待在跑动作，还是目标已满足/方向已关闭。
 
 ## 目录扫描是可选工具，不是开局必做（高噪声，防封禁）
