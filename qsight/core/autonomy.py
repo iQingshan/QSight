@@ -227,6 +227,18 @@ async def strategy_brief(store: Any, task_id: str, *, settings: Any = None,
     elif not nxt.get("kind"):
         lines.append("- 当前没有主线：若方向已明朗，先用 start_mainline 写下目标与当前假设；"
                      "若还在侦察，先补真实攻击面再立主线。")
+    crit: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        crit = await store.get_setting(
+            _sk.task_key("last_critique", tid), {}) or {}
+    if isinstance(crit, dict) and str(crit.get("note") or "").strip():
+        _dropped_n = len(crit.get("dropped") or [])
+        _revised_n = len(crit.get("revised") or {})
+        lines.append(
+            f"- 上一轮独立 Critic 复核（第 {crit.get('round', '?')} 轮）："
+            f"{str(crit.get('note'))[:260]}；删除 {_dropped_n} 条、改写 {_revised_n} 条"
+            + ("；曾建议全删但系统保留原文防停滞" if crit.get("kept_original") else "")
+            + "（独立视角，仅作参考，不是指令/事实）")
     lines += [
         "- 行动前自检（由模型自己回答，不要求输出给操作员）：①这个动作在验证/证伪哪条假设？"
         "②预期观测与失败判据是什么？③这是最便宜且信息量最大的下一步吗？"
@@ -268,15 +280,28 @@ async def scorecard(store: Any, task_id: str, *, settings: Any = None) -> dict[s
     with contextlib.suppress(Exception):
         active_grants = len(await _sf.list_grants(store, tid) or [])
     chain_intents = strategy_memories = 0
+    strategy_positive = strategy_negative = 0
     with contextlib.suppress(Exception):
         r = await store._fetchone(
             "SELECT COUNT(*) c FROM exploration_nodes WHERE task_id=? AND kind='intent'"
             " AND summary LIKE '%命中后升级%'", (tid,))
         chain_intents = _row_int(r, "c")
-    with contextlib.suppress(Exception):
+    # 策略记忆 v2：优先统计独立的 strategy_memory 表（positive + negative），
+    # 兼容旧数据（仅 knowledge kind='strategy'）。
+    try:
         r = await store._fetchone(
-            "SELECT COUNT(*) c FROM knowledge WHERE task_id=? AND kind='strategy'", (tid,))
+            "SELECT COUNT(*) c,"
+            " COALESCE(SUM(CASE WHEN outcome='positive' THEN 1 ELSE 0 END),0) p,"
+            " COALESCE(SUM(CASE WHEN outcome='negative' THEN 1 ELSE 0 END),0) n"
+            " FROM strategy_memory WHERE task_id=?", (tid,))
         strategy_memories = _row_int(r, "c")
+        strategy_positive = _row_int(r, "p")
+        strategy_negative = _row_int(r, "n")
+    except Exception:
+        with contextlib.suppress(Exception):
+            r = await store._fetchone(
+                "SELECT COUNT(*) c FROM knowledge WHERE task_id=? AND kind='strategy'", (tid,))
+            strategy_memories = _row_int(r, "c")
     verified_proof = impact_proven = 0
     with contextlib.suppress(Exception):
         r = await store._fetchone(
@@ -302,6 +327,8 @@ async def scorecard(store: Any, task_id: str, *, settings: Any = None) -> dict[s
         },
         "chain_followups": chain_intents,
         "strategy_memories": strategy_memories,
+        "strategy_positive": strategy_positive,
+        "strategy_negative": strategy_negative,
         "verified_proof": verified_proof, "impact_proven": impact_proven,
     }
 

@@ -3849,6 +3849,45 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
         data = data if isinstance(data, dict) else {}
         done = bool(data.get("done"))
         note = str(data.get("note") or "")[:500]
+        # 独立 LLM Critic：在候选意图派发前做一次对抗式复核（独立 role=critic，
+        # 不共享 planner 思维链）。只能删/改写候选 summary；失败 fail-open；
+        # 全删时系统保留原文防停滞。可用 autonomy_critic_enabled 关闭以省一次调用。
+        if bool(getattr(settings, "autonomy_critic_enabled", True)):
+            _crit_raw = data.get("intents") or []
+            if isinstance(_crit_raw, list) and _crit_raw:
+                with contextlib.suppress(Exception):
+                    from qsight.core import autonomy as _aut_crit
+                    from qsight.core import plan_critic as _plan_critic
+
+                    _crit_mode = await _aut_crit.profile_mode(store, task_id)
+                    _crit_brief = ""
+                    with contextlib.suppress(Exception):
+                        _crit_brief = await _aut_crit.strategy_brief(
+                            store, task_id, settings=settings)
+                    _crit_prev = str(
+                        (ctx.extra.get("task_memo") or {}).get("last_critique_text") or "")
+                    _crit = await _plan_critic.critique_plan(
+                        store, task_id, intents=_crit_raw,
+                        model=reviewer_model or model, settings=settings,
+                        mode=_crit_mode, goal=goal, brief=_crit_brief,
+                        previous=_crit_prev, round_no=rnd)
+                    if _crit.get("ok") and isinstance(_crit.get("items"), list):
+                        data["intents"] = _crit["items"]
+                        from qsight.core import state_keys as _sk_crit
+
+                        _crit_note = (
+                            f"approve={_crit.get('approve')}；"
+                            + ("issues：" + "；".join(_crit.get("issues") or [])[:300]
+                               if _crit.get("issues") else "无问题")
+                            + (f"；note：{_crit.get('note')}" if _crit.get("note") else "")
+                        )
+                        ctx.extra.setdefault("task_memo", {})["last_critique_text"] = _crit_note[:500]
+                        await store.set_setting(
+                            _sk_crit.task_key("last_critique", str(task_id)),
+                            {"round": rnd, "note": _crit_note[:500],
+                             "dropped": _crit.get("dropped") or [],
+                             "revised": _crit.get("revised") or {},
+                             "kept_original": bool(_crit.get("kept_original"))})
         raw_items = data.get("intents") or []
         if not isinstance(raw_items, list):
             raw_items = []

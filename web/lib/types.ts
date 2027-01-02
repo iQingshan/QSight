@@ -735,6 +735,8 @@ export interface AutonomyScorecard {
   safety?: { approved?: number; canary?: number; blocked?: number; destructive_executed?: number };
   chain_followups?: number;
   strategy_memories?: number;
+  strategy_positive?: number;
+  strategy_negative?: number;
   verified_proof?: number;
   impact_proven?: number;
 }

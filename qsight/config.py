@@ -222,6 +222,9 @@ class Settings(BaseSettings):
     proof_gate_shadow: bool = False
     #: Planner 注入“自主决策协议 / 策略记忆 / 当前主线下一步”简报（AI 主导决策）。
     autonomy_brief_enabled: bool = True
+    #: 每轮规划后增加一次独立 LLM Critic 复核（role=critic），可删除/改写候选意图；
+    #: 失败 fail-open，不阻断 planner。默认开；会增加一次模型调用成本。
+    autonomy_critic_enabled: bool = True
     #: 任务结束自动导出脱敏可复现 artifact（手动导出始终可用；全量证据需显式请求）。
     run_artifact_auto: bool = True
     #: skill provenance：off / advisory / enforce。

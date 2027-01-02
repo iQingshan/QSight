@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { api } from "@/lib/api";
 import type {
-  Approval, AutonomyStatusResponse, SafetyEvent, SafetyGrantRequest, SafetyStatus, Task,
+  Approval, AutonomyStandingGrant, AutonomyStatusResponse, SafetyEvent, SafetyGrantRequest, SafetyStatus, Task,
 } from "@/lib/types";
 import {
   Card, Empty, Field, Icon, KV, StatusPill, TASK_STATUS_LABEL,
@@ -31,6 +31,78 @@ const EMPTY_GRANT_FORM: GrantForm = {
   tool: "", action: "", target: "", method: "", object_ids: "",
   max_actions: "1", ttl_s: "600", allow_mass: false, note: "",
 };
+
+/** standing grant 表单（与单次授权表单同字段，但作用于自治预授权清单）。 */
+function standingToForm(g: AutonomyStandingGrant): GrantForm {
+  return {
+    tool: g.tool || "",
+    action: g.action || "",
+    target: g.target || "",
+    method: g.method || "",
+    object_ids: (g.object_ids || []).join(", "),
+    max_actions: String(g.max_actions ?? 1),
+    ttl_s: String(g.ttl_s ?? 600),
+    allow_mass: !!g.allow_mass,
+    note: g.note || "",
+  };
+}
+
+/** 只把 API 接受的字段回传（profile 里的 id 等字段不透传）。 */
+function grantForApi(g: AutonomyStandingGrant): AutonomyStandingGrant {
+  return {
+    tool: g.tool,
+    action: g.action,
+    target: g.target,
+    method: g.method || "",
+    object_ids: g.object_ids || [],
+    max_actions: Number(g.max_actions ?? 1),
+    ttl_s: Number(g.ttl_s ?? 600),
+    allow_mass: !!g.allow_mass,
+    note: g.note || "",
+  };
+}
+
+/** 前端与核心层 _clean_grant 对齐的校验；最终仍由服务端强制校验。 */
+function formToStandingGrant(form: GrantForm, mode: string): { grant?: AutonomyStandingGrant; error?: string } {
+  const tool = form.tool.trim();
+  const action = form.action.trim();
+  const target = form.target.trim();
+  if (!tool || tool === "*") return { error: "工具必填，且不能用 * 通配（必须指定明确工具名）" };
+  if (!action || action === "*") return { error: "动作必填，且不能用 * 通配（必须指定明确 action）" };
+  if (!target || target === "*") return { error: "目标必填，且不能用 * 通配（必须指定明确 target）" };
+  const objectIds = parseObjectIds(form.object_ids);
+  if (objectIds.length > 60) return { error: "对象 ID 最多 60 个" };
+  const maxActions = Number(form.max_actions);
+  const ttlS = Number(form.ttl_s);
+  if (!Number.isInteger(maxActions) || maxActions < 1 || maxActions > 200) {
+    return { error: "最大动作数必须是 1–200 的整数" };
+  }
+  if (!Number.isInteger(ttlS) || ttlS < 1 || ttlS > 86400) {
+    return { error: "有效期必须是 1–86400 的整数秒" };
+  }
+  if (mode === "bounded" && maxActions > 20) {
+    return { error: "bounded 模式单条 standing grant 最多 20 个动作；需要更大额度请用 delegated" };
+  }
+  if (mode === "bounded" && ttlS > 3600) {
+    return { error: "bounded 模式单条 TTL 最多 3600 秒；需要更长有效期请用 delegated" };
+  }
+  if (form.allow_mass && objectIds.length === 0) {
+    return { error: "勾选批量 allow_mass 时必须列 object_ids（禁止无限批量）" };
+  }
+  return {
+    grant: {
+      tool,
+      action,
+      target,
+      method: form.method.trim().toUpperCase(),
+      object_ids: objectIds,
+      max_actions: maxActions,
+      ttl_s: ttlS,
+      allow_mass: form.allow_mass,
+      note: form.note.trim().slice(0, 200),
+    },
+  };
+}
 
 const AUTONOMY_MODES: { key: string; label: string; hint: string }[] = [
   { key: "observe", label: "只读观察", hint: "拒绝一切状态变更，只允许侦察与取证" },
@@ -245,6 +317,11 @@ export default function Approvals() {
   const [autonomy, setAutonomy] = useState<AutonomyStatusResponse | null>(null);
   const [autonomyBusy, setAutonomyBusy] = useState("");
   const [autonomyErr, setAutonomyErr] = useState("");
+  const [standingForm, setStandingForm] = useState<GrantForm>(EMPTY_GRANT_FORM);
+  const [standingEdit, setStandingEdit] = useState<number | null>(null);
+  const [standingBusy, setStandingBusy] = useState(false);
+  const [standingErr, setStandingErr] = useState("");
+  const [standingSaved, setStandingSaved] = useState("");
 
   const taskIdRef = useRef(taskId);
   taskIdRef.current = taskId;
@@ -330,6 +407,11 @@ export default function Approvals() {
     setAutonomy(null);
     setAutonomyErr("");
     setAutonomyBusy("");
+    setStandingForm(EMPTY_GRANT_FORM);
+    setStandingEdit(null);
+    setStandingBusy(false);
+    setStandingErr("");
+    setStandingSaved("");
     setSafety(null);
     setSafetyErr("");
     setSafetyLoading(false);
@@ -555,10 +637,21 @@ export default function Approvals() {
     setAutonomyBusy(mode);
     setAutonomyErr("");
     try {
-      const res = await api.setTaskAutonomy(tid, { mode });
+      // 切到 guarded/observe 必须清空 standing grants（服务端会拒绝带 grant 的配置，
+      // 并撤销此前由自治配置创建、note 以 autonomy: 开头的 scoped grant）；
+      // 在 bounded/delegated 之间切换时保留现有清单，由服务端按新模式重新校验/创建。
+      const keepGrants = mode === "bounded" || mode === "delegated";
+      const grants = keepGrants
+        ? (autonomy?.profile?.standing_grants || []).map(grantForApi)
+        : [];
+      const res = await api.setTaskAutonomy(tid, { mode, standing_grants: grants, note: "operator ui: mode" });
       push("ok", `任务自治级别已切换为：${mode}`);
       if (taskIdRef.current !== tid) return;
       setAutonomy(res);
+      setStandingEdit(null);
+      setStandingSaved("");
+      setStandingErr("");
+      setStandingForm(EMPTY_GRANT_FORM);
       void loadSafety(tid, true);
     } catch (e) {
       const msg = errorText(e);
@@ -580,6 +673,8 @@ export default function Approvals() {
   ) ? autonomy : null;
   const autonomyMode = currentAutonomy?.profile?.mode || "guarded";
   const autonomyScore = currentAutonomy?.scorecard || {};
+  const savedGrants = currentAutonomy?.profile?.standing_grants || [];
+  const grantModeEditable = autonomyMode === "bounded" || autonomyMode === "delegated";
   const safetyEvents = currentSafety?.events ?? [];
   const decisions = currentSafety?.decisions ?? {};
   const blockedTotal = toNum(currentSafety?.blocked_total);
@@ -590,6 +685,98 @@ export default function Approvals() {
   const sameTargetLimit = writes.same_target_limit ?? currentSafety?.policy?.write_budget?.same_target_writes;
   const writePct = burstLimit && burstLimit > 0 ? Math.round((recentWrites / burstLimit) * 100) : 0;
   const eventCount = currentSafety?.event_count ?? safetyEvents.length;
+
+  /* ---- standing grants 编辑（保存即调用自治 API；服务端重建 scoped grant） ---- */
+  const patchStanding = (patch: Partial<GrantForm>) => {
+    setStandingForm((cur) => ({ ...cur, ...patch }));
+    setStandingSaved("");
+  };
+
+  const resetStandingDraft = () => {
+    setStandingForm(EMPTY_GRANT_FORM);
+    setStandingEdit(null);
+    setStandingErr("");
+  };
+
+  const persistStanding = async (next: AutonomyStandingGrant[], okText: string) => {
+    if (!taskId || standingBusy) return false;
+    const tid = taskId;
+    setStandingBusy(true);
+    setStandingErr("");
+    setStandingSaved("");
+    try {
+      const res = await api.setTaskAutonomy(tid, {
+        mode: autonomyMode,
+        standing_grants: next.map(grantForApi),
+        note: "operator ui: standing grants",
+      });
+      if (taskIdRef.current !== tid) return false;
+      setAutonomy(res);
+      setStandingSaved(okText);
+      push("ok", okText);
+      void loadSafety(tid, true);
+      return true;
+    } catch (e) {
+      const msg = errorText(e);
+      setStandingErr(msg);
+      push("err", `standing grants 保存失败：${msg}`);
+      return false;
+    } finally {
+      setStandingBusy(false);
+    }
+  };
+
+  const submitStandingGrant = async () => {
+    if (!taskId || standingBusy) return;
+    if (!grantModeEditable) {
+      setStandingErr("当前模式不允许 standing grants：请先切到 bounded 或 delegated");
+      return;
+    }
+    if (savedGrants.length >= 10 && standingEdit === null) {
+      setStandingErr("standing grants 最多 10 条；请先移除不用的条目");
+      return;
+    }
+    const built = formToStandingGrant(standingForm, autonomyMode);
+    if (!built.grant) {
+      setStandingErr(built.error || "standing grant 校验失败");
+      return;
+    }
+    const next = savedGrants.map(grantForApi);
+    let okText = "standing grant 已添加并保存";
+    if (standingEdit !== null) {
+      if (standingEdit < 0 || standingEdit >= next.length) {
+        setStandingErr("待编辑的 standing grant 已不存在（可能刚被移除）；请重置后重新添加");
+        return;
+      }
+      next[standingEdit] = built.grant;
+      okText = `standing grant #${standingEdit + 1} 已更新并保存`;
+    } else {
+      next.push(built.grant);
+    }
+    const ok = await persistStanding(next, okText);
+    if (ok) resetStandingDraft();
+  };
+
+  const removeStandingGrant = async (idx: number) => {
+    if (!taskId || standingBusy) return;
+    const next = savedGrants.map(grantForApi);
+    if (idx < 0 || idx >= next.length) return;
+    next.splice(idx, 1);
+    const ok = await persistStanding(next, `standing grant #${idx + 1} 已移除并保存`);
+    if (ok) {
+      // 编辑中的行被移除/前移时重置草稿，避免把旧内容写回错误条目
+      if (standingEdit !== null && (standingEdit === idx || standingEdit > idx)) resetStandingDraft();
+    }
+  };
+
+  const beginEditStanding = (idx: number) => {
+    const g = savedGrants[idx];
+    if (!g) return;
+    setStandingForm(standingToForm(g));
+    setStandingEdit(idx);
+    setStandingErr("");
+    setStandingSaved("");
+  };
 
   const badgeStyle: CSSProperties = { fontSize: 10.5, padding: "0 7px", lineHeight: "17px" };
   const safetyBadge: ReactNode = currentSafety
@@ -843,7 +1030,7 @@ export default function Approvals() {
                           type="button"
                           className={autonomyMode === m.key ? "primary" : "ghost"}
                           onClick={() => void saveAutonomy(m.key)}
-                          disabled={autonomyBusy !== "" || autonomyMode === m.key}
+                          disabled={autonomyBusy !== "" || standingBusy || autonomyMode === m.key}
                           title={m.hint}
                         >
                           {autonomyBusy === m.key ? "切换中…" : m.label}
@@ -857,13 +1044,268 @@ export default function Approvals() {
                         <span>人工介入 <b className="mono">{toNum(autonomyScore.human_interventions)}</b></span>
                         <span>自动决策 <b className="mono">{toNum(autonomyScore.auto_decisions)}</b></span>
                         <span>已证明 finding <b className="mono">{toNum(autonomyScore.verified_proof)}</b></span>
-                        <span>策略记忆 <b className="mono">{toNum(autonomyScore.strategy_memories)}</b></span>
+                        <span>策略记忆 <b className="mono">{toNum(autonomyScore.strategy_memories)}</b>{autonomyScore.strategy_memories ? <>（成功 {toNum(autonomyScore.strategy_positive)} / 失败 {toNum(autonomyScore.strategy_negative)}）</> : null}</span>
                         <span>自治后续链 <b className="mono">{toNum(autonomyScore.chain_followups)}</b></span>
                       </div>
                     )}
                     <div className="muted" style={{ fontSize: 11, marginTop: 7 }}>
                       当前提示：{AUTONOMY_MODES.find((m) => m.key === autonomyMode)?.hint || "默认受护"}。
                       planner 会收到同一份自治边界与“行动前/行动后自检”协议；观察/审计记录仍进入行动日志与 safety 事件。
+                    </div>
+
+                    {/* ---- standing grants 细粒度预授权清单（操作员显式配置） ---- */}
+                    <div style={{ marginTop: 12, paddingTop: 11, borderTop: "1px solid var(--line)" }}>
+                      <div className="row wrap" style={{ justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
+                        <div className="row" style={{ gap: 8 }}>
+                          <Icon name="lock" size={14} />
+                          <b style={{ fontSize: 13 }}>Standing grants（预授权清单，{savedGrants.length}/10）</b>
+                        </div>
+                        <span className="muted" style={{ fontSize: 11.5 }}>
+                          仅 bounded / delegated 可配置 · 明确 tool/action/target/object_ids，禁用 * 通配
+                        </span>
+                      </div>
+                      {savedGrants.length === 0 ? (
+                        <div className="muted" style={{ fontSize: 12, padding: "8px 10px", border: "1px dashed var(--line)", borderRadius: 10, marginBottom: 10 }}>
+                          当前没有 standing grants。
+                          {grantModeEditable
+                            ? "在下方填写并添加；保存后立即生效，额度/有效期按当前模式校验。"
+                            : "先切到「预授权」或「委托推进」，再添加。"}
+                        </div>
+                      ) : (
+                        <div className="stack" style={{ gap: 8, marginBottom: 10 }}>
+                          {savedGrants.map((g, idx) => (
+                            <div key={`${g.tool}-${g.action}-${g.target}-${idx}`} style={{ border: "1px solid var(--line)", borderRadius: 10, padding: "9px 11px", background: "var(--surface)" }}>
+                              <div className="row wrap" style={{ justifyContent: "space-between", gap: 8 }}>
+                                <div className="row wrap" style={{ gap: 6 }}>
+                                  <span className="chip mono">{g.tool} / {g.action}</span>
+                                  {g.method ? <span className="chip mono">{g.method}</span> : null}
+                                  {g.allow_mass ? <span className="chip bad">allow_mass</span> : <span className="chip">单对象</span>}
+                                  <span className="chip">额度 {toNum(g.max_actions, 1)}</span>
+                                  <span className="chip">TTL {toNum(g.ttl_s, 600)}s</span>
+                                </div>
+                                <div className="row wrap" style={{ gap: 6 }}>
+                                  <button type="button" className="ghost" style={{ padding: "4px 9px", height: "auto", fontSize: 11.5 }} onClick={() => beginEditStanding(idx)} disabled={standingBusy}>
+                                    编辑
+                                  </button>
+                                  <button type="button" className="danger" style={{ padding: "4px 9px", height: "auto", fontSize: 11.5 }} onClick={() => void removeStandingGrant(idx)} disabled={standingBusy}>
+                                    {standingBusy ? "保存中…" : "移除"}
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="mono" style={{ marginTop: 6, fontSize: 12, wordBreak: "break-word" }}>{g.target}</div>
+                              {(g.object_ids || []).length > 0 && (
+                                <div className="row wrap" style={{ gap: 6, marginTop: 6 }}>
+                                  <span className="muted" style={{ fontSize: 11.5 }}>对象 ID</span>
+                                  {(g.object_ids || []).map((oid) => <span key={oid} className="chip mono" style={{ fontSize: 10.5 }}>{oid}</span>)}
+                                </div>
+                              )}
+                              {g.note ? <div className="muted" style={{ marginTop: 6, fontSize: 11.5 }}>备注：{g.note}</div> : null}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {standingErr && (
+                        <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+                          <Icon name="x" size={15} /> <span>{standingErr}</span>
+                        </div>
+                      )}
+                      {standingSaved && (
+                        <div className="muted" style={{ fontSize: 11.5, marginBottom: 8 }}>
+                          <Icon name="check" size={13} /> {standingSaved}
+                        </div>
+                      )}
+
+                      {!grantModeEditable ? (
+                        <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.6 }}>
+                          当前为 <span className="mono">{autonomyMode}</span>，不能配置 standing grants；切到「预授权」或「委托推进」后可添加。
+                          切回「默认受护」/「只读观察」会自动撤销 autonomy 创建的 grant（手动创建的单次授权不受影响）。
+                        </div>
+                      ) : (
+                        <form onSubmit={(e) => { e.preventDefault(); void submitStandingGrant(); }} noValidate>
+                          <div className="muted" style={{ fontSize: 11.5, marginBottom: 8, lineHeight: 1.55 }}>
+                            {standingEdit !== null ? `正在编辑 standing grant #${standingEdit + 1}；` : "新增 standing grant："}
+                            每条都必须点名 tool / action / target，不允许通配；保存后立即生效，可随时编辑或移除。
+                          </div>
+
+                          <Field
+                            label="工具（必填）"
+                            hint="明确工具名，如 http_request / bash / run_oracle；不能是 *。"
+                          >
+                            <input
+                              id="autonomy-grant-tool"
+                              value={standingForm.tool}
+                              onChange={(e) => patchStanding({ tool: e.target.value })}
+                              placeholder="例如 http_request"
+                              spellCheck={false}
+                              autoComplete="off"
+                              required
+                              aria-required="true"
+                              aria-label="standing grant tool"
+                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+                            />
+                          </Field>
+
+                          <Field
+                            label="动作（必填）"
+                            hint="安全动作分类，如 http_delete / mass_write / credential_change / bash_destructive；不能是 *。"
+                          >
+                            <input
+                              id="autonomy-grant-action"
+                              value={standingForm.action}
+                              onChange={(e) => patchStanding({ action: e.target.value })}
+                              placeholder="例如 http_delete"
+                              spellCheck={false}
+                              autoComplete="off"
+                              required
+                              aria-required="true"
+                              aria-label="standing grant action"
+                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+                            />
+                          </Field>
+
+                          <Field
+                            label="目标（必填）"
+                            hint="明确目标：METHOD URL（如 DELETE http://host/path）、http://host/path 或 bash:<hash>；不能是 *。"
+                          >
+                            <input
+                              id="autonomy-grant-target"
+                              value={standingForm.target}
+                              onChange={(e) => patchStanding({ target: e.target.value })}
+                              placeholder="DELETE http://host/api/items/1"
+                              spellCheck={false}
+                              autoComplete="off"
+                              required
+                              aria-required="true"
+                              aria-label="standing grant target"
+                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+                            />
+                          </Field>
+
+                          <Field
+                            label="方法（可选）"
+                            hint="可选方法（DELETE / POST / PATCH / bash 等）；填写时须与动作匹配，留空不限制方法。"
+                          >
+                            <input
+                              id="autonomy-grant-method"
+                              value={standingForm.method}
+                              onChange={(e) => patchStanding({ method: e.target.value })}
+                              placeholder="例如 DELETE（可留空）"
+                              spellCheck={false}
+                              autoComplete="off"
+                              aria-label="standing grant method"
+                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+                            />
+                          </Field>
+
+                          <Field
+                            label="对象 ID"
+                            hint="逗号/空格/中文逗号分隔，自动去重，最多 60 个。单对象动作必须点名对象；勾选 allow_mass 时必填。"
+                          >
+                            <input
+                              id="autonomy-grant-objects"
+                              value={standingForm.object_ids}
+                              onChange={(e) => patchStanding({ object_ids: e.target.value })}
+                              placeholder="例如 1, 2（允许批量时必须列出）"
+                              spellCheck={false}
+                              autoComplete="off"
+                              aria-label="standing grant object_ids"
+                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+                            />
+                          </Field>
+
+                          <Field
+                            label="最大动作数"
+                            hint={`本 grant 最多可消耗的动作/对象次数（1–200）。bounded 单条 ≤20；delegated 单条 ≤200；当前模式 ${autonomyMode}。`}
+                          >
+                            <input
+                              id="autonomy-grant-max"
+                              type="number"
+                              min={1}
+                              max={autonomyMode === "bounded" ? 20 : 200}
+                              step={1}
+                              value={standingForm.max_actions}
+                              onChange={(e) => patchStanding({ max_actions: e.target.value })}
+                              inputMode="numeric"
+                              aria-label="standing grant max_actions"
+                              style={{ maxWidth: 220 }}
+                            />
+                          </Field>
+
+                          <Field
+                            label="有效期(秒)"
+                            hint={`过期自动失效（1–86400 秒）。bounded 单条 ≤3600；delegated 单条 ≤86400；当前模式 ${autonomyMode}。`}
+                          >
+                            <input
+                              id="autonomy-grant-ttl"
+                              type="number"
+                              min={1}
+                              max={autonomyMode === "bounded" ? 3600 : 86400}
+                              step={1}
+                              value={standingForm.ttl_s}
+                              onChange={(e) => patchStanding({ ttl_s: e.target.value })}
+                              inputMode="numeric"
+                              aria-label="standing grant ttl_s"
+                              style={{ maxWidth: 220 }}
+                            />
+                          </Field>
+
+                          <Field
+                            label="批量授权"
+                            hint="默认关闭。仅当确需批量动作时勾选，且必须列 object_ids；批量仍受安全围栏绝对上限约束。"
+                          >
+                            <label htmlFor="autonomy-grant-mass" className="row" style={{ gap: 8, cursor: "pointer", padding: "2px 0", userSelect: "none", width: "fit-content" }}>
+                              <input
+                                id="autonomy-grant-mass"
+                                type="checkbox"
+                                checked={standingForm.allow_mass}
+                                onChange={(e) => patchStanding({ allow_mass: e.target.checked })}
+                                style={CHECKBOX_STYLE}
+                                aria-label="standing grant allow_mass"
+                              />
+                              <span style={{ fontSize: 12.5 }}>允许批量/大规模动作（<span className="mono">allow_mass</span>）</span>
+                            </label>
+                          </Field>
+
+                          <Field
+                            label="备注"
+                            hint="给审计/排查看的说明（最多 200 个字符）；建议写明授权原因与验证计划。"
+                          >
+                            <input
+                              id="autonomy-grant-note"
+                              value={standingForm.note}
+                              onChange={(e) => patchStanding({ note: e.target.value })}
+                              placeholder="例如：仅自建 canary 对象，验证后立即移除"
+                              spellCheck={false}
+                              autoComplete="off"
+                              aria-label="standing grant note"
+                            />
+                          </Field>
+
+                          <div className="form-actions" style={{ gap: 8 }}>
+                            {standingEdit !== null && (
+                              <button type="button" className="ghost" onClick={resetStandingDraft} disabled={standingBusy}>
+                                <Icon name="x" size={14} /> 取消编辑
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="ghost"
+                              onClick={() => { setStandingForm(EMPTY_GRANT_FORM); setStandingEdit(null); setStandingErr(""); setStandingSaved(""); }}
+                              disabled={standingBusy}
+                            >
+                              <Icon name="refresh" size={14} /> 清空表单
+                            </button>
+                            <button type="submit" className="primary" disabled={standingBusy || (standingEdit === null && savedGrants.length >= 10)}>
+                              <Icon name={standingBusy ? "clock" : "check"} size={14} /> {standingBusy ? "保存中…" : standingEdit !== null ? "保存修改" : "添加并保存"}
+                            </button>
+                          </div>
+                          <div className="muted" style={{ fontSize: 11, marginTop: 6, lineHeight: 1.55 }}>
+                            保存会重建本任务所有 autonomy grant（已有额度/计时重置），手动单次授权不受影响；
+                            切回 guarded/observe 会撤销这些 grant。grant 仍来自你的显式配置，系统不会自动授予破坏性动作。
+                          </div>
+                        </form>
+                      )}
                     </div>
                   </Card>
 

@@ -92,6 +92,8 @@ TASK_KEYS = {
     "longhorizon_state": "task.longhorizon_state.{task_id}",
     # 任务级自治级别与 standing grants（autonomy.py 写/读；safety_fence observe 强制只读）
     "autonomy_profile": "task.autonomy.profile.{task_id}",
+    # 上一轮独立 Critic 复核结论（task.py 写；autonomy.strategy_brief 下轮读）
+    "last_critique": "task.last_critique.{task_id}",
 }
 
 #: 全局键（不带 task_id）

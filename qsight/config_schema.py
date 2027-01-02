@@ -811,6 +811,11 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         effect="hot",
     ),
     _spec(
+        "autonomy_critic_enabled", group="frontier", label="独立 LLM Critic 复核", type="bool",
+        description="每轮候选意图派发前用独立 critic 角色复核（可删除/改写候选）；模型失败或解析失败时 fail-open；默认开，每轮增加一次 LLM 调用。",
+        effect="hot",
+    ),
+    _spec(
         "run_artifact_auto", group="frontier", label="自动导出 Run Artifact", type="bool",
         description="任务结束后自动写可复现 manifest（默认关；手动导出始终可用）。", effect="hot",
     ),

@@ -662,3 +662,32 @@
   - `strategy_brief` 是**确定性决策输入**，不是独立的 LLM 自我批评；它把当前主线、自治边界、自检问题交给 planner，是否遵循仍取决于模型。策略记忆召回是类/关键词启发式，非语义向量检索；只记录 verified+proof 成功任务，失败/否定策略暂未写入（避免把未证实教训扩散）。
   - observe 模式会阻断所有状态变更（包括原本自动放行的可逆写），这是有意的只读档；切回 guarded 后恢复。自治 grant 与手动 grant 的撤销边界按 note 前缀 `autonomy:` 区分；若旧数据/外部脚本手写相同前缀需注意。
   - 全量本地回归 **254 passed**（新增 5 项 `tests_local/test_autonomy_kernel.py`，不入 Git）；`tsc --noEmit`、`next build` 通过；`web/out` 已重建；实时 API 验证 `GET/POST /api/tasks/{id}/autonomy`、`safety.autonomy_mode`、审批页 200 与新 UI chunk。仍未跑公开/盲测基准，也不能据此宣称“最强”；“全部落地”在本轮落地的是自治内核 v1，而非完整的在线策略学习/外部调度器/全自主长程闭环。
+
+### D73. 自治内核 v2：standing grants 完整 UI、结果加权策略记忆（含失败/否定）与独立 LLM Critic
+
+- **决定**：
+  - **Standing grants 完整表单（审批中心）**：在安全授权 tab 的自治卡片内增加完整编辑器：
+    - 字段 `tool / action / target / method / object_ids / max_actions / ttl_s / allow_mass / note`；列表展示每条的额度/TTL/对象/备注；支持新增、编辑、移除（保存即 `POST /api/tasks/{id}/autonomy`）。
+    - 前端校验与核心 `_clean_grant` 对齐：tool/action/target 非空且禁用 `*`；object_ids 去重 ≤60；max_actions 1–200；ttl 1–86400；bounded 单条 ≤20 动作/≤3600s；allow_mass 必填 object_ids；最多 10 条。
+    - 只有 bounded/delegated 展示表单；切 observe/guarded 时发送 `standing_grants: []`，服务端撤销 autonomy grant；bounded↔delegated 保留清单并重建；服务端仍是最终校验/授权边界。保存会重建本任务所有 autonomy grant（已消耗额度/计时重置），手动单次 grant 不受影响。
+    - 计分卡增加策略记忆成功/失败计数（`strategy_positive / strategy_negative`）。
+  - **策略记忆 v2（失败/否定 + 结果加权在线召回）**：
+    - 独立 `strategy_memory` 表（`task_id, outcome, vuln_classes, body, knowledge_id, verified_count, episode_count, created_at`），与 `knowledge(kind='strategy')` 并行写；negative 即使被 RAG governance（如 `rag_verified_only`）拦截也会进表，同时仍尝试写知识库。
+    - Positive 仍只取 `verified + proof_level>=3 + evidence_quotes`；negative 来自 `not_reproduced/discarded/refuted` findings、`dead_ends`（idle/hard/unreachable）与 `blocked/expired` 意图；同一 task+outcome 幂等；一个任务可同时有 positive 和 negative。negative body 明确标“不是成功证据”，包含失败/无效方向、避免模式、证据边界；benchmark/eval 仍闭卷（不写不召回）。
+    - `render_advice` 优先读 `strategy_memory`：按当前任务漏洞类/关键词匹配并排除当前任务；按类别统计历史 positive/negative，用 Laplace 成功率 `(pos+1)/(pos+neg+2)` 加权排序，输出“推荐（按同类任务历史成功率排序）”与“避免（失败/否定样本）”；无结构化记忆时回退旧 `knowledge(kind='strategy')`。
+    - 这是每次任务收尾更新的**在线结果加权记忆/检索**，不是模型权重梯度训练，也不是 PPO 等在线策略优化。
+    - 计分卡优先统计 `strategy_memory`（`strategy_memories / positive / negative`），缺表/异常时回退旧 knowledge 统计。
+  - **独立 LLM Critic**：
+    - 新增 `qsight.core.plan_critic`：`critique_plan` 以独立 `role="critic"` 调用一次模型（复用 `reviewer_model`；无则回退 planner 模型），输入 task goal、自治级别边界、`strategy_brief`、上一轮 critic 结论与候选意图列表；要求严格 JSON `{approve, issues, drop[], revised[{index,summary}], note}`。
+    - `apply_critique` 纯函数：按 drop 删除、按 revised 改写 summary；若建议全删则保留原候选（防停滞）；越界/非法下标忽略。
+    - 在 `task.py plan` 的候选意图合成后、派发循环前调用；仅当 `autonomy_critic_enabled`（默认开）时启用；任何模型异常/解析失败 fail-open 保留 planner 候选；成功结果写 activity “独立 Critic 复核”（含 before/after、删除/改写、issues/note）与 `task.last_critique.<task_id>`；下一轮 `strategy_brief` 会把上一轮 critic 结论作为“独立视角，仅参考”注入 planner。
+    - Critic 只能过滤/改写候选 summary，不能改目标、自治级别、权限或证据判定，不绕过安全围栏/proof gate。每轮有候选意图时会多一次 LLM 调用（成本/延迟）。
+    - 边界：独立模型复核仍是概率性判断，不等于形式化验证，可能漏掉错误或误删（全删有保护）；不保证 planner 遵循其建议（但其删除/改写会应用到候选，结论会回灌下一轮）。
+- **替代方案**：把 standing grants 留在 API/脚本（操作员易误配、难审计）；只记成功策略（失败教训被丢弃）；把负样本当成功证据召回（误导）；只做关键词/向量召回不做结果加权（无法体现同类任务历史成败）；只用确定性自检不调用独立模型（无法发现 planner 同源盲点）；Critic 失败时中断规划（外部抖动导致任务停摆）；允许 Critic 任删全部候选（可能每轮无动作停滞）；把 Critic 输出当最终结论/证据（应由 proof gate 收口）。
+- **理由**：D72 留下的三条边界都是“操作面/学习面/独立审查面”的缺口；本轮把 UI 操作面补齐、把失败样本纳入并做结果加权、把独立 LLM 复核落地，同时保持安全围栏、证据门禁与 benchmark 闭卷不变。
+- **风险/边界**：
+  - UI 表单只负责配置/校验提示，真正的 scoped grant 仍由 `safety_fence.grant_approval` 创建、服务端 `_clean_grant` 强制；切回 guarded/observe 会撤销所有 note 以 `autonomy:` 开头的 grant——外部脚本若手写该前缀会被一起撤销。
+  - standing grants 保存是“全量重建”：已消耗额度/计时重置，操作员编辑需重新确认；delegated→bounded 若原 TTL>3600，服务端返回 400，UI 显示错误并保持原模式。
+  - 策略记忆召回是漏洞类/关键词启发式 + Laplace 结果加权，不是语义向量检索/模型训练；统计窗口为最近 200 条 memory，可能受小样本与漏洞类归类误差影响；negative 只表示“当前条件下失败/未证明”，不证明目标无漏洞；positive/negative 均按任务收尾时点写入。
+  - 独立 Critic 是额外 LLM 调用，成本/延迟随候选轮次增加；默认开，可通过设置 `autonomy_critic_enabled=false`（或 env `QS_AUTONOMY_CRITIC_ENABLED=false`）关闭。fail-open 意味着模型不可用时回退到原 planner 候选（可用性优先）；不保证捕获所有重复/越界/无效候选，也不是独立“黄金标准”；`last_critique` 是上一轮结论，不是当前事实。
+  - 仍未跑公开/盲测基准或真实长程靶场；全量本地回归 **263 passed**（新增 `tests_local/test_strategy_memory_v2.py` 3 项、`test_plan_critic.py` 5 项、`test_critic_plan_integration.py` 1 项，均不入 Git；`test_autonomy_kernel.py` 仍 5 项）；`tsc --noEmit`、`next build` 通过，`web/out` 已重建。实时验证了 autonomy API 的 bounded+grant 创建、safety `active_grants/autonomy_mode`、编辑额度、guarded+grant 400、guarded 撤销、审批页 200 与新 UI chunk。对“最强/全自主”不作营销性断言。
