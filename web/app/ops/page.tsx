@@ -6,5 +6,5 @@ import { useRouter } from "next/navigation";
 export default function Page() {
   const router = useRouter();
   useEffect(() => { router.replace("/llm"); }, [router]);
-  return <div className="muted" style={{ padding: 24 }}>正在跳转到「模型调用」…</div>;
+  return <div className="muted u-padding-24px" >正在跳转到「模型调用」…</div>;
 }

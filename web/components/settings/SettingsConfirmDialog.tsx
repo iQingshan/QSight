@@ -51,33 +51,26 @@ export function SettingsConfirmDialog({ data, busy = false, onCancel, onConfirm 
 
   if (!data) return null;
   return (
-    <div
-      style={{
-        position: "fixed", inset: 0, zIndex: 500, padding: 18,
-        background: "rgba(8, 18, 34, 0.46)",
-        display: "flex", alignItems: "center", justifyContent: "center",
-      }}
+    <div className="u-position-fixed u-inset-0px u-z-index-500 u-padding-18px u-background-rgba-8-18-34-0-46 flex items-center justify-center"
+
       onClick={() => { if (!busy) onCancel(); }}
     >
       <div
-        className="card"
+        className="card u-width-min-620px-96vw u-max-height-84vh u-overflow-y-auto u-padding-18px u-box-shadow-0-24px-60px-rgba-8-18-34-32 u-cursor-default"
         role="dialog"
         aria-modal="true"
         aria-label={data.title}
-        style={{
-          width: "min(620px, 96vw)", maxHeight: "84vh", overflowY: "auto",
-          padding: 18, boxShadow: "0 24px 60px rgba(8, 18, 34, .32)", cursor: "default",
-        }}
+
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
-          <div style={{ minWidth: 0 }}>
-            <div className="row" style={{ gap: 7, alignItems: "center" }}>
-              {data.danger ? <span style={{ color: "var(--bad)", display: "inline-flex" }}><Icon name="shield" size={16} /></span> : null}
-              <span style={{ fontSize: 15, fontWeight: 650 }}>{data.title}</span>
+        <div className="row justify-between items-start u-gap-12px" >
+          <div className="u-min-width-0px" >
+            <div className="row u-gap-7px items-center" >
+              {data.danger ? <span className="text-bad inline-flex" ><Icon name="shield" size={16} /></span> : null}
+              <span className="text-lg fw-650" >{data.title}</span>
             </div>
             {data.description ? (
-              <div className="muted" style={{ fontSize: 12, marginTop: 6, lineHeight: 1.65, whiteSpace: "pre-wrap" }}>
+              <div className="muted text-sm u-margin-top-6px u-line-height-1-65 pre-wrap" >
                 {data.description}
               </div>
             ) : null}
@@ -88,27 +81,21 @@ export function SettingsConfirmDialog({ data, busy = false, onCancel, onConfirm 
         </div>
 
         {data.changes.length > 0 ? (
-          <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
+          <div className="u-display-grid u-gap-8px u-margin-top-12px" >
             {data.changes.map((c, i) => (
-              <div key={`${c.key}-${i}`} style={{
-                border: "1px solid var(--line)", borderRadius: 9,
-                padding: "9px 10px", background: "var(--surface-2)",
-              }}>
-                <div className="row wrap" style={{ gap: 6, alignItems: "center" }}>
-                  <span style={{ fontSize: 13, fontWeight: 550 }}>{c.label}</span>
-                  <span className="mono muted" style={{ fontSize: 11 }}>{c.key}</span>
+              <div className="u-border-1px-solid-var-line u-border-radius-9px u-padding-9px-10px u-background-var-surface-2" key={`${c.key}-${i}`} >
+                <div className="row wrap u-gap-6px items-center" >
+                  <span className="text-base u-font-weight-550" >{c.label}</span>
+                  <span className="mono muted text-xs" >{c.key}</span>
                 </div>
-                <div className="row wrap" style={{ gap: "4px 8px", marginTop: 6, alignItems: "flex-start", fontSize: 12 }}>
-                  <span className="mono" style={{ color: "var(--text-2)", wordBreak: "break-all", whiteSpace: "pre-wrap" }}>
+                <div className="row wrap u-gap-4px-8px u-margin-top-6px items-start text-sm" >
+                  <span className="mono text-dim u-word-break-break-all pre-wrap" >
                     {c.oldText}
                   </span>
                   <span className="muted" aria-hidden="true">→</span>
                   <span
-                    className="mono"
-                    style={{
-                      color: data.danger ? "var(--bad)" : "var(--accent)",
-                      fontWeight: 600, wordBreak: "break-all", whiteSpace: "pre-wrap",
-                    }}
+                    className="mono fw-600 u-word-break-break-all pre-wrap"
+                    style={{ color: data.danger ? "var(--bad)" : "var(--accent)" }}
                   >
                     {c.newText}
                   </span>
@@ -119,16 +106,12 @@ export function SettingsConfirmDialog({ data, busy = false, onCancel, onConfirm 
         ) : null}
 
         {data.note ? (
-          <div style={{
-            marginTop: 10, padding: "8px 10px", borderRadius: 8,
-            border: "1px solid var(--line)", background: "var(--warn-soft)",
-            color: "var(--text-2)", fontSize: 11.5, lineHeight: 1.65,
-          }}>
+          <div className="u-margin-top-10px u-padding-8px-10px u-border-radius-8px u-border-1px-solid-var-line u-background-var-warn-soft text-dim text-sm u-line-height-1-65" >
             {data.note}
           </div>
         ) : null}
 
-        <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
+        <div className="row justify-end u-gap-8px u-margin-top-14px" >
           <button type="button" ref={cancelRef} className="ghost" onClick={onCancel} disabled={busy}>
             取消
           </button>

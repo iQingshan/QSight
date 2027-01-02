@@ -285,7 +285,6 @@ const PRE_ROW_STYLE: CSSProperties = {
   border: "1px solid var(--line)",
   background: "var(--surface)",
   fontFamily: "var(--mono)",
-  fontSize: 11.5,
   lineHeight: 1.55,
   whiteSpace: "pre-wrap",
   overflowWrap: "anywhere",
@@ -347,54 +346,45 @@ export default function ProposalCard({ proposal, readOnly = false, onConfirm, on
   const appliedRef = proposal.applied_ref;
 
   return (
-    <div
+    <div className="u-border-radius-11px u-padding-10px-12px u-display-grid u-gap-8px u-min-width-0px"
       data-proposal-id={String(proposal.id ?? "")}
       data-proposal-kind={proposal.kind || ""}
       data-proposal-status={status}
-      style={{
-        border: `1px solid ${pending ? "var(--accent)" : "var(--line)"}`,
-        borderRadius: 11,
-        background: pending ? "var(--surface-2)" : "var(--surface)",
-        padding: "10px 12px",
-        display: "grid",
-        gap: 8,
-        minWidth: 0,
-        opacity: status === "rejected" || status === "cancelled" || status === "expired" ? 0.82 : 1,
-      }}
+      style={{ border: `1px solid ${pending ? "var(--accent)" : "var(--line)"}`, background: pending ? "var(--surface-2)" : "var(--surface)", opacity: status === "rejected" || status === "cancelled" || status === "expired" ? 0.82 : 1 }}
     >
-      <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0 }}>
-        <span style={{ display: "inline-flex", color: pending ? "var(--accent)" : "var(--muted)", flexShrink: 0 }}>
+      <div className="flex items-center u-gap-7px flex-wrap u-min-width-0px" >
+        <span className="inline-flex flex-shrink-0" style={{ color: pending ? "var(--accent)" : "var(--muted)" }}>
           <Icon name={proposalKindIcon(proposal.kind)} size={14} />
         </span>
-        <span style={{ fontWeight: 650, fontSize: 13, overflowWrap: "anywhere", minWidth: 0 }}>{title}</span>
-        <span className="chip" style={{ fontSize: 10.5, padding: "1px 7px", flexShrink: 0 }}>
+        <span className="text-base fw-650 u-overflow-wrap-anywhere u-min-width-0px" >{title}</span>
+        <span className="chip text-2xs u-padding-1px-7px flex-shrink-0" >
           {kindLabel}
         </span>
-        <span className={meta.cls} style={{ fontSize: 10.5, padding: "1px 7px", flexShrink: 0 }}>
+        <span className={`${meta.cls} text-2xs u-padding-1px-7px flex-shrink-0`} >
           {meta.label}
         </span>
         {proposal.created_at ? (
-          <span className="muted" style={{ fontSize: 10.5, marginLeft: "auto", flexShrink: 0 }} title={absTime(proposal.created_at)}>
+          <span className="muted text-2xs u-margin-left-auto flex-shrink-0"  title={absTime(proposal.created_at)}>
             {relTime(proposal.created_at)}
           </span>
         ) : null}
       </div>
 
       {summary && summary !== title ? (
-        <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--text-2)", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{summary}</div>
+        <div className="text-base text-dim u-line-height-1-6 pre-wrap u-overflow-wrap-anywhere" >{summary}</div>
       ) : null}
 
       {rows.length > 0 ? (
-        <div style={{ display: "grid", gap: 5, minWidth: 0 }}>
+        <div className="u-display-grid u-gap-5px u-min-width-0px" >
           {rows.map((r, i) => (
-            <div key={`${r.k}-${i}`} style={{ display: "grid", gridTemplateColumns: "78px minmax(0, 1fr)", gap: 8, alignItems: "start", fontSize: 12 }}>
-              <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.6 }}>
+            <div key={`${r.k}-${i}`} className="text-sm u-display-grid u-grid-template-columns-78px-minmax-0-1fr u-gap-8px u-align-items-start" >
+              <div className="muted text-sm u-line-height-1-6" >
                 {r.k}
               </div>
               {r.pre ? (
-                <pre style={PRE_ROW_STYLE}>{r.v}</pre>
+                <pre className="text-sm" style={PRE_ROW_STYLE}>{r.v}</pre>
               ) : (
-                <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.6 }}>{r.v}</div>
+                <div className="pre-wrap u-overflow-wrap-anywhere u-line-height-1-6" >{r.v}</div>
               )}
             </div>
           ))}
@@ -402,18 +392,18 @@ export default function ProposalCard({ proposal, readOnly = false, onConfirm, on
       ) : null}
 
       {!pending && status !== "pending" ? (
-        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 11.5 }} className="muted">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <div  className="muted text-sm flex u-gap-10px items-center flex-wrap">
+          <span className="inline-flex items-center u-gap-4px" >
             <Icon name={status === "rejected" || status === "cancelled" || status === "expired" ? "x" : "check"} size={12} />
             {status === "rejected" ? "已拒绝，未写回主任务" : status === "applied" || status === "confirmed" ? "已写回主任务" : meta.label}
           </span>
           {appliedRef ? (
-            <span className="mono" style={{ fontSize: 11, overflowWrap: "anywhere" }}>
+            <span className="mono text-xs u-overflow-wrap-anywhere" >
               写回引用：{appliedRef}
             </span>
           ) : null}
           {proposal.decided_at ? (
-            <span title={absTime(proposal.decided_at)} style={{ fontSize: 11 }}>
+            <span title={absTime(proposal.decided_at)} className="text-xs">
               处理于 {relTime(proposal.decided_at)}
             </span>
           ) : null}
@@ -421,8 +411,8 @@ export default function ProposalCard({ proposal, readOnly = false, onConfirm, on
       ) : null}
 
       {pending && readOnly ? (
-        <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.6, display: "flex", alignItems: "flex-start", gap: 5 }}>
-          <span style={{ marginTop: 1, display: "inline-flex" }}>
+        <div className="muted text-sm u-line-height-1-6 flex items-start u-gap-5px" >
+          <span className="u-margin-top-1px inline-flex" >
             <Icon name="lock" size={12} />
           </span>
           <span>
@@ -432,28 +422,20 @@ export default function ProposalCard({ proposal, readOnly = false, onConfirm, on
       ) : null}
 
       {canAct && confirming ? (
-        <div
-          style={{
-            border: "1px solid var(--warn)",
-            background: "var(--warn-soft)",
-            borderRadius: 9,
-            padding: "9px 10px",
-            display: "grid",
-            gap: 7,
-            minWidth: 0,
-          }}
+        <div className="u-border-1px-solid-var-warn u-background-var-warn-soft u-border-radius-9px u-padding-9px-10px u-display-grid u-gap-7px u-min-width-0px"
+
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: 12.5, color: "var(--warn)" }}>
+          <div className="text-base fw-650 text-warn flex items-center gap-6">
             <Icon name="shield" size={13} /> {impact.target}，请再次确认
           </div>
-          <div style={{ fontSize: 12, lineHeight: 1.65, color: "var(--text)", overflowWrap: "anywhere" }}>{impact.detail}</div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <div className="text-sm text-default u-line-height-1-65 u-overflow-wrap-anywhere" >{impact.detail}</div>
+          <div className="flex u-gap-8px flex-wrap items-center" >
             {hasConfirm ? (
-              <button type="button" className="primary" onClick={doConfirm} disabled={!!busy} style={{ padding: "6px 11px", fontSize: 12 }}>
+              <button type="button" className="primary text-sm u-padding-6px-11px" onClick={doConfirm} disabled={!!busy} >
                 {busy === "confirm" ? "写回中…" : "确认写回主任务"}
               </button>
             ) : null}
-            <button type="button" className="ghost" onClick={() => { setConfirming(false); setErr(""); }} disabled={!!busy} style={{ padding: "6px 11px", fontSize: 12 }}>
+            <button type="button" className="ghost text-sm u-padding-6px-11px" onClick={() => { setConfirming(false); setErr(""); }} disabled={!!busy} >
               取消
             </button>
           </div>
@@ -461,18 +443,18 @@ export default function ProposalCard({ proposal, readOnly = false, onConfirm, on
       ) : null}
 
       {canAct && !confirming ? (
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <span className="muted" style={{ fontSize: 11.5, display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <div className="flex u-gap-8px items-center flex-wrap" >
+          <span className="muted text-sm inline-flex items-center gap-4">
             <Icon name="shield" size={12} /> 写回主任务前需二次确认，不会静默执行
           </span>
-          <span style={{ flex: 1 }} />
+          <span className="flex-1"  />
           {hasReject ? (
-            <button type="button" className="ghost" onClick={doReject} disabled={!!busy} style={{ padding: "6px 11px", fontSize: 12 }}>
+            <button type="button" className="ghost text-sm u-padding-6px-11px" onClick={doReject} disabled={!!busy} >
               {busy === "reject" ? "拒绝中…" : "拒绝"}
             </button>
           ) : null}
           {hasConfirm ? (
-            <button type="button" className="primary" onClick={() => { setErr(""); setConfirming(true); }} disabled={!!busy} style={{ padding: "6px 11px", fontSize: 12 }}>
+            <button type="button" className="primary text-sm u-padding-6px-11px" onClick={() => { setErr(""); setConfirming(true); }} disabled={!!busy} >
               确认写回…
             </button>
           ) : null}
@@ -480,7 +462,7 @@ export default function ProposalCard({ proposal, readOnly = false, onConfirm, on
       ) : null}
 
       {err ? (
-        <div role="alert" style={{ color: "var(--bad)", fontSize: 11.5, lineHeight: 1.55, overflowWrap: "anywhere" }}>
+        <div role="alert" className="text-sm text-bad u-line-height-1-55 u-overflow-wrap-anywhere" >
           {err}
         </div>
       ) : null}

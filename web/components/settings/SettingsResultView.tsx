@@ -60,39 +60,36 @@ export function SaveOutcomeView({ outcome, labelFor }: {
   const warning = skipped.length > 0 || Boolean(outcome.stale);
 
   return (
-    <div style={{
-      border: `1px solid ${warning ? "var(--warn)" : "var(--line)"}`,
-      borderRadius: 10, padding: "10px 12px", background: "var(--surface-2)", marginBottom: 10,
-    }}>
-      <div className="row wrap" style={{ justifyContent: "space-between", gap: 8 }}>
-        <div className="row wrap" style={{ gap: 6 }}>
-          <span style={{ color: "var(--ok)", display: "inline-flex" }}><Icon name="check" size={15} /></span>
-          <strong style={{ fontSize: 13 }}>{title}</strong>
+    <div className="u-border-radius-10px u-padding-10px-12px u-background-var-surface-2 u-margin-bottom-10px" style={{ border: `1px solid ${warning ? "var(--warn)" : "var(--line)"}` }}>
+      <div className="row wrap justify-between u-gap-8px" >
+        <div className="row wrap u-gap-6px" >
+          <span className="text-ok inline-flex" ><Icon name="check" size={15} /></span>
+          <strong className="text-base" >{title}</strong>
           {appliedCount > 0 ? (
-            <span className="muted" style={{ fontSize: 12 }}>· 生效 {appliedCount} 项</span>
+            <span className="muted text-sm" >· 生效 {appliedCount} 项</span>
           ) : (
-            <span className="muted" style={{ fontSize: 12 }}>· 已提交 {outcome.sent.length} 项</span>
+            <span className="muted text-sm" >· 已提交 {outcome.sent.length} 项</span>
           )}
         </div>
-        <span className="muted" style={{ fontSize: 11 }}>完成时间 {time}</span>
+        <span className="muted text-xs" >完成时间 {time}</span>
       </div>
 
       {buckets.length > 0 ? (
-        <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
+        <div className="u-display-grid u-gap-6px u-margin-top-8px" >
           {buckets.map((b) => (
-            <div key={b.key} className="row" style={{ alignItems: "flex-start", gap: 8 }}>
+            <div key={b.key} className="row items-start u-gap-8px" >
               <span className={b.cls} style={{ flex: "0 0 auto" }}>{b.label} · {b.keys.length}</span>
-              <span style={{ fontSize: 12, color: "var(--text-2)", lineHeight: 1.75, minWidth: 0, wordBreak: "break-word" }}>
+              <span className="text-sm text-dim u-line-height-1-75 u-min-width-0px u-word-break-break-word" >
                 {b.keys.map((k) => (
-                  <span key={k} title={k} style={{ marginRight: 8, display: "inline-block" }}>{labelFor(k)}</span>
+                  <span className="u-margin-right-8px u-display-inline-block" key={k} title={k} >{labelFor(k)}</span>
                 ))}
-                {b.hint ? <span className="muted" style={{ fontSize: 11 }}>（{b.hint}）</span> : null}
+                {b.hint ? <span className="muted text-xs" >（{b.hint}）</span> : null}
               </span>
             </div>
           ))}
         </div>
       ) : (
-        <div className="muted" style={{ fontSize: 12, marginTop: 6, lineHeight: 1.65 }}>
+        <div className="muted text-sm u-margin-top-6px u-line-height-1-65" >
           {ch.flag === false
             ? "服务端未检测到配置变化（值可能本来就是默认值）。"
             : ch.keys.length > 0
@@ -102,27 +99,19 @@ export function SaveOutcomeView({ outcome, labelFor }: {
       )}
 
       {skipped.length > 0 ? (
-        <div style={{
-          marginTop: 8, padding: "7px 9px", borderRadius: 8,
-          background: "var(--warn-soft)", border: "1px solid var(--line)",
-          fontSize: 11.5, lineHeight: 1.65, color: "var(--text-2)",
-        }}>
-          <strong style={{ color: "var(--text)" }}>未应用（{skipped.length} 项）：</strong>
+        <div className="u-margin-top-8px u-padding-7px-9px u-border-radius-8px u-background-var-warn-soft u-border-1px-solid-var-line text-sm u-line-height-1-65 text-dim" >
+          <strong className="text-default" >未应用（{skipped.length} 项）：</strong>
           {skipped.map((k) => (
-            <span key={k} title={k} style={{ marginRight: 8 }}>{labelFor(k)}</span>
+            <span className="u-margin-right-8px" key={k} title={k} >{labelFor(k)}</span>
           ))}
-          <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+          <div className="muted text-xs u-margin-top-2px" >
             这些字段的草稿已保留，可修正后重新保存。
           </div>
         </div>
       ) : null}
 
       {outcome.stale ? (
-        <div style={{
-          marginTop: 8, padding: "7px 9px", borderRadius: 8,
-          background: "var(--warn-soft)", border: "1px solid var(--line)",
-          fontSize: 11.5, lineHeight: 1.65, color: "var(--text-2)",
-        }}>
+        <div className="u-margin-top-8px u-padding-7px-9px u-border-radius-8px u-background-var-warn-soft u-border-1px-solid-var-line text-sm u-line-height-1-65 text-dim" >
           保存已生效，但重新读取配置失败，页面显示可能不是最新值；请刷新页面确认。
         </div>
       ) : null}

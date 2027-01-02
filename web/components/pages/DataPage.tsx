@@ -1,6 +1,6 @@
 "use client";
 import { ReactNode, useCallback, useEffect, useState } from "react";
-import { Card, Empty, Icon, Mark, relTime } from "@/components/ui";
+import { Card, Empty, Icon, Mark, Notice, PageHeader, TableWrap, relTime } from "@/components/ui";
 import { useGlobalActivity } from "@/lib/useGlobalActivity";
 
 /**
@@ -53,6 +53,11 @@ export default function DataPage<T>({
   }, [loader]);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const onRefresh = () => load();
+    window.addEventListener("qsight:refresh", onRefresh);
+    return () => window.removeEventListener("qsight:refresh", onRefresh);
+  }, [load]);
   useGlobalActivity(load, Math.max(1200, intervalMs || 1500), intervalMs > 0);
 
   const filtered = q && searchKeys
@@ -82,15 +87,11 @@ export default function DataPage<T>({
 
   return (
     <div className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">{title}</h1>
-          {subtitle ? <div className="page-sub">{subtitle}</div> : null}
-        </div>
-        <div style={{ display: "flex", gap: 8, alignItems: "center", marginLeft: "auto" }}>
+      <PageHeader title={title} subtitle={subtitle} actions={
+        <>
           {searchKeys ? (
-            <input className="input" placeholder="搜索…" value={q}
-                   onChange={(e) => { setQ(e.target.value); setPage(1); }} style={{ width: 200 }} />
+            <input className="u-width-200px" placeholder="搜索…" value={q}
+                   onChange={(e) => { setQ(e.target.value); setPage(1); }}  />
           ) : null}
           {actions}
           {renderCreate ? (
@@ -98,18 +99,19 @@ export default function DataPage<T>({
               <Icon name="plus" size={14} /> {createLabel || "新建"}
             </button>
           ) : null}
-          <button type="button" className="btn ghost" onClick={load}>
+          <button type="button" className="ghost" onClick={load}>
             <Icon name="refresh" size={14} /> 刷新
           </button>
-        </div>
-      </div>
+        </>
+      } />
 
-      {err ? <div className="banner err">{err}</div> : null}
+      {err ? <Notice>{err}</Notice> : null}
 
       <Card title={`${title}（${filtered.length}）`}>
-        {loading ? <div className="skeleton" style={{ height: 120 }} />
+        {loading ? <div className="skeleton u-height-120px"  />
           : shown.length === 0 ? <Empty title={emptyText} />
           : (
+            <TableWrap label={`${title}列表`}>
             <table className="table">
               <thead>
                 <tr>
@@ -122,7 +124,7 @@ export default function DataPage<T>({
                       style={{ cursor: detail ? "pointer" : "default" }}
                       className={mode === "detail" && sel && rowKey(sel) === rowKey(r) ? "row-active" : ""}>
                     {columns.map((c) => (
-                      <td key={c.key} className="mono" style={{ fontSize: 12 }}>
+                      <td key={c.key} className="mono text-sm" >
                         {c.render ? c.render(r) : <Mark text={String((r as any)[c.key] ?? "-").slice(0, 200)} />}
                       </td>
                     ))}
@@ -130,17 +132,18 @@ export default function DataPage<T>({
                 ))}
               </tbody>
             </table>
+            </TableWrap>
           )}
       </Card>
 
       {filtered.length > PER ? (
-        <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 10 }}>
-          <button type="button" className="btn ghost" disabled={cur <= 1}
+        <div className="flex u-gap-8px items-center u-margin-top-10px" >
+          <button type="button" className="ghost" disabled={cur <= 1}
                   onClick={() => setPage(cur - 1)}>上一页</button>
-          <span className="muted" style={{ fontSize: 12 }}>第 {cur} / {pages} 页</span>
-          <button type="button" className="btn ghost" disabled={cur >= pages}
+          <span className="muted text-sm" >第 {cur} / {pages} 页</span>
+          <button type="button" className="ghost" disabled={cur >= pages}
                   onClick={() => setPage(cur + 1)}>下一页</button>
-          <span className="muted" style={{ fontSize: 12 }}>每页 {PER} 条</span>
+          <span className="muted text-sm" >每页 {PER} 条</span>
         </div>
       ) : null}
 
@@ -171,7 +174,7 @@ export default function DataPage<T>({
             </div>
 
             <div className="drawer-foot">
-              <button type="button" className="btn ghost" onClick={close}>关闭</button>
+              <button type="button" className="ghost" onClick={close}>关闭</button>
             </div>
           </aside>
         </>
@@ -188,9 +191,8 @@ export const col = {
   }),
   text: <T,>(key: string, label: string, width?: number) => ({
     key, label, width,
-    render: (r: T) => <span title={String((r as any)[key] ?? "")}
-      style={{ display: "inline-block", maxWidth: width || 320, overflow: "hidden",
-               textOverflow: "ellipsis", whiteSpace: "nowrap", verticalAlign: "bottom" }}>
+    render: (r: T) => <span className="u-display-inline-block u-overflow-hidden u-text-overflow-ellipsis nowrap u-vertical-align-bottom" title={String((r as any)[key] ?? "")}
+      style={{ maxWidth: width || 320 }}>
       {String((r as any)[key] ?? "-")}</span>,
   }),
   chip: <T,>(key: string, label: string) => ({

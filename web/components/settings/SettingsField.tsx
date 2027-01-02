@@ -62,8 +62,8 @@ export function SettingsFieldRow({
   if (field.type === "bool") {
     const on = typeof value === "boolean" ? value : Boolean(value);
     control = (
-      <div
-        style={{ pointerEvents: saving ? "none" : undefined, opacity: saving ? 0.65 : 1, alignSelf: "flex-start" }}
+      <div className="u-align-self-flex-start"
+        style={{ pointerEvents: saving ? "none" : undefined, opacity: saving ? 0.65 : 1 }}
         aria-disabled={saving || undefined}
       >
         <Toggle on={on} onChange={(v) => onChange(field.key, v)} label={on ? "已开启" : "已关闭"} />
@@ -89,11 +89,11 @@ export function SettingsFieldRow({
         {field.configured && onReset ? (
           <button
             type="button"
-            className="btn ghost"
+            className="button ghost u-align-self-flex-start text-sm u-padding-4px-8px"
             disabled={saving}
             onClick={() => onReset(field)}
             title="恢复默认：提交 reset 清除已配置的密钥（删除 .env 中对应项；若进程环境变量仍提供该值则继续生效）"
-            style={{ alignSelf: "flex-start", fontSize: 11.5, padding: "4px 8px" }}
+
           >
             恢复默认
           </button>
@@ -103,8 +103,8 @@ export function SettingsFieldRow({
   } else if (field.type === "int" || field.type === "float") {
     const text = typeof value === "string" ? value : "";
     control = (
-      <div className="row" style={{ gap: 6, alignItems: "center", width: "100%" }}>
-        <input
+      <div className="row u-gap-6px items-center u-width-100" >
+        <input className="u-flex-1-1-auto u-min-width-0px u-width-auto"
           {...commonAria}
           type="number"
           value={text}
@@ -115,11 +115,11 @@ export function SettingsFieldRow({
           placeholder={field.type === "int" ? "整数" : "数值"}
           disabled={saving}
           onChange={(e) => onChange(field.key, e.target.value)}
-          style={{ flex: "1 1 auto", minWidth: 0, width: "auto" }}
+
           data-setting-control={field.key}
         />
         {field.unit ? (
-          <span className="muted" style={{ fontSize: 12, whiteSpace: "nowrap", flex: "0 0 auto" }}>{field.unit}</span>
+          <span className="muted text-sm nowrap u-flex-0-0-auto" >{field.unit}</span>
         ) : null}
       </div>
     );
@@ -154,7 +154,7 @@ export function SettingsFieldRow({
         spellCheck={isUrl ? false : undefined}
         disabled={saving}
         onChange={(e) => onChange(field.key, e.target.value)}
-        style={isUrl ? { fontFamily: "var(--mono)", fontSize: 12.5 } : undefined}
+        style={isUrl ? { fontFamily: "var(--mono)", fontSize: "var(--fs-base)" } : undefined}
         data-setting-control={field.key}
       />
     );
@@ -162,25 +162,19 @@ export function SettingsFieldRow({
 
   return (
     <div
-      className="row-line"
+      className="row-line items-start flex-wrap"
       id={`settings-field-${field.key}`}
       data-setting-key={field.key}
-      style={{
-        alignItems: "flex-start",
-        flexWrap: "wrap",
-        gap: compact ? "6px 14px" : "10px 16px",
-        padding: compact ? "7px 0" : undefined,
-        ...(error ? {
+      style={{ gap: compact ? "6px 14px" : "10px 16px", padding: compact ? "7px 0" : undefined, ...(error ? {
           background: "var(--bad-soft)",
           borderBottomColor: "transparent",
           borderRadius: 10,
           padding: "10px 10px",
-        } : null),
-      }}
+        } : null) }}
     >
-      <div style={{ flex: "1 1 300px", minWidth: 0 }}>
-        <div className="row wrap" style={{ gap: 5, alignItems: "center" }}>
-          <span style={{ fontSize: 13, fontWeight: 550 }}>{field.label}</span>
+      <div className="u-flex-1-1-300px u-min-width-0px" >
+        <div className="row wrap u-gap-5px items-center" >
+          <span className="text-base u-font-weight-550" >{field.label}</span>
           {!compact ? (
             <>
               <span className={src.cls} style={src.style} title={src.title}>{src.label}</span>
@@ -203,10 +197,10 @@ export function SettingsFieldRow({
             className="muted"
             title={compact ? field.description : undefined}
             style={compact ? {
-              fontSize: 11.5, marginTop: 3, lineHeight: 1.55,
+              fontSize: "var(--fs-sm)", marginTop: 3, lineHeight: 1.55,
               whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
             } : {
-              fontSize: 11.5, marginTop: 4, lineHeight: 1.65,
+              fontSize: "var(--fs-sm)", marginTop: 4, lineHeight: 1.65,
               whiteSpace: "pre-wrap", wordBreak: "break-word",
             }}
           >
@@ -216,18 +210,15 @@ export function SettingsFieldRow({
 
         {!compact ? (
           <>
-            <div className="muted" style={{
-              fontSize: 11, marginTop: 4, display: "flex", flexWrap: "wrap",
-              gap: "2px 10px", alignItems: "center", lineHeight: 1.6,
-            }}>
-              <span className="mono" style={{ fontSize: 11 }}>{field.key}</span>
+            <div className="muted text-xs u-margin-top-4px flex flex-wrap u-gap-2px-10px items-center u-line-height-1-6" >
+              <span className="mono text-xs" >{field.key}</span>
               <span>当前默认值：{formatDefault(field)}</span>
               {range ? <span>允许范围：{range}</span> : null}
               {field.unit ? <span>单位：{field.unit}</span> : null}
             </div>
 
             {field.effect_note ? (
-              <div className="muted" style={{ fontSize: 11, marginTop: 3, lineHeight: 1.6, color: "var(--text-2)" }}>
+              <div className="muted text-xs u-margin-top-3px u-line-height-1-6 text-dim" >
                 生效说明：{field.effect_note}
               </div>
             ) : null}
@@ -235,17 +226,17 @@ export function SettingsFieldRow({
         ) : null}
 
         {error ? (
-          <div
+          <div className="text-bad text-sm u-margin-top-5px u-font-weight-550 u-line-height-1-55 u-word-break-break-word"
             id={errorId}
             role="alert"
-            style={{ color: "var(--bad)", fontSize: 11.5, marginTop: 5, fontWeight: 550, lineHeight: 1.55, wordBreak: "break-word" }}
+
           >
             {error}
           </div>
         ) : null}
       </div>
 
-      <div style={{ flex: "0 1 260px", minWidth: 190, maxWidth: "100%", display: "flex", flexDirection: "column", gap: 6 }}>
+      <div className="u-flex-0-1-260px u-min-width-190px u-max-width-100 flex flex-col u-gap-6px" >
         {control}
       </div>
     </div>

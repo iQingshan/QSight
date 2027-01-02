@@ -36,7 +36,6 @@ const BOTTOM_THRESHOLD = 80;
 
 const SMALL_BTN_STYLE: CSSProperties = {
   padding: "3px 8px",
-  fontSize: 11,
   height: "auto",
   borderRadius: 7,
   gap: 4,
@@ -148,34 +147,23 @@ export default function ChatThread({
 
       <div
         ref={feedRef}
-        className="chat-feed"
+        className="chat-feed u-padding-6px-4px-10px u-gap-14px u-scrollbar-gutter-stable u-overscroll-behavior-contain"
         role="log"
         aria-label={ariaLabel}
         aria-busy={busy || undefined}
         onScroll={onScroll}
-        style={{ padding: "6px 4px 10px", gap: 14, scrollbarGutter: "stable", overscrollBehavior: "contain" }}
+
       >
         {streamError ? (
           <div
             role="alert"
-            style={{
-              border: "1px solid var(--bad)",
-              background: "var(--bad-soft)",
-              color: "var(--bad)",
-              borderRadius: 10,
-              padding: "8px 10px",
-              fontSize: 12,
-              lineHeight: 1.55,
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              flexWrap: "wrap",
-            }}
+            className="text-sm u-border-1px-solid-var-bad u-background-var-bad-soft text-bad u-border-radius-10px u-padding-8px-10px u-line-height-1-55 flex items-center u-gap-8px flex-wrap"
+
           >
             <Icon name="x" size={13} />
-            <span style={{ flex: 1, minWidth: 160, overflowWrap: "anywhere" }}>{streamError}</span>
+            <span className="flex-1 u-min-width-160px u-overflow-wrap-anywhere" >{streamError}</span>
             {onRetryStream ? (
-              <button type="button" className="ghost qs-chat-action" onClick={onRetryStream} style={SMALL_BTN_STYLE}>
+              <button type="button" className="ghost qs-chat-action text-xs" onClick={onRetryStream} style={SMALL_BTN_STYLE}>
                 <Icon name="refresh" size={11} /> 重试
               </button>
             ) : null}
@@ -184,18 +172,18 @@ export default function ChatThread({
 
         {messages.length === 0 ? (
           busy ? (
-            <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
-              <div className="bubble assistant" style={{ whiteSpace: "normal", maxWidth: "100%" }}>
-                <span className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <div className="flex flex-col items-start" >
+              <div className="bubble assistant u-white-space-normal u-max-width-100" >
+                <span className="muted inline-flex items-center u-gap-6px" >
                   <Icon name="refresh" size={13} className="qs-chat-spin" /> {phase || "处理中…"}
                   <span className="qs-chat-cursor">▍</span>
                 </span>
               </div>
             </div>
           ) : (
-            <div style={{ margin: "auto 0", width: "100%" }}>
+            <div className="u-margin-auto-0 u-width-100" >
               {emptyState ?? (
-                <div className="muted" style={{ textAlign: "center", padding: "36px 12px", fontSize: 12.5 }}>
+                <div className="muted text-base u-text-align-center u-padding-36px-12px" >
                   还没有消息，说说你想做什么。
                 </div>
               )}
@@ -205,16 +193,10 @@ export default function ChatThread({
           messages.map((m, i) => {
             if (m.role === "user") {
               return (
-                <div key={`${String(m.id)}-${i}`} style={{ display: "flex", justifyContent: "flex-end", minWidth: 0 }}>
+                <div className="flex justify-end u-min-width-0px" key={`${String(m.id)}-${i}`} >
                   <div
-                    className="bubble user"
-                    style={{
-                      maxWidth: "82%",
-                      whiteSpace: "pre-wrap",
-                      overflowWrap: "anywhere",
-                      wordBreak: "break-word",
-                      opacity: m.local ? 0.92 : 1,
-                    }}
+                    className="bubble user u-max-width-82 pre-wrap u-overflow-wrap-anywhere u-word-break-break-word"
+                    style={{ opacity: m.local ? 0.92 : 1 }}
                   >
                     {m.content}
                   </div>
@@ -233,14 +215,14 @@ export default function ChatThread({
             const showError = m.status === "error" && !!m.error;
 
             return (
-              <div
+              <div className="flex flex-col items-start u-gap-6px u-max-width-94 u-min-width-0px"
                 key={`${String(m.id)}-${i}`}
                 data-message-id={String(m.id)}
                 data-message-status={m.status || ""}
-                style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 6, maxWidth: "94%", minWidth: 0 }}
+
               >
                 {toolEvents.length > 0 ? (
-                  <div style={{ display: "grid", gap: 6, width: "100%", minWidth: 0, maxWidth: 560 }}>
+                  <div className="u-display-grid u-gap-6px u-width-100 u-min-width-0px u-max-width-560px" >
                     {toolEvents.map((te, ti) => (
                       <ChatToolCard key={`${te.call_id || "tool"}-${ti}`} event={te} onCitation={onCitation} />
                     ))}
@@ -248,27 +230,21 @@ export default function ChatThread({
                 ) : null}
 
                 <div
-                  className="bubble assistant"
-                  style={{
-                    maxWidth: "100%",
-                    whiteSpace: "normal",
-                    overflowWrap: "anywhere",
-                    opacity: streaming ? 0.98 : 1,
-                    minWidth: 0,
-                  }}
+                  className="bubble assistant u-max-width-100 u-white-space-normal u-overflow-wrap-anywhere u-min-width-0px"
+                  style={{ opacity: streaming ? 0.98 : 1 }}
                 >
                   {m.content ? (
                     <ChatMarkdown content={m.content} />
                   ) : streaming ? (
-                    <span className="muted" style={{ fontSize: 12.5 }}>
+                    <span className="muted text-base">
                       正在{toolEvents.length ? "调用工具" : "思考"}…
                     </span>
                   ) : showStopped ? (
-                    <span className="muted" style={{ fontSize: 12.5 }}>
+                    <span className="muted text-base">
                       （未生成内容）
                     </span>
                   ) : showError ? (
-                    <span className="muted" style={{ fontSize: 12.5 }}>
+                    <span className="muted text-base">
                       （生成失败）
                     </span>
                   ) : null}
@@ -282,32 +258,19 @@ export default function ChatThread({
                 {showError ? (
                   <div
                     role="alert"
-                    style={{
-                      display: "flex",
-                      alignItems: "flex-start",
-                      gap: 7,
-                      border: "1px solid var(--bad)",
-                      background: "var(--bad-soft)",
-                      color: "var(--bad)",
-                      borderRadius: 9,
-                      padding: "6px 9px",
-                      fontSize: 11.5,
-                      lineHeight: 1.55,
-                      maxWidth: "100%",
-                      minWidth: 0,
-                      flexWrap: "wrap",
-                    }}
+                    className="text-sm flex items-start u-gap-7px u-border-1px-solid-var-bad u-background-var-bad-soft text-bad u-border-radius-9px u-padding-6px-9px u-line-height-1-55 u-max-width-100 u-min-width-0px flex-wrap"
+
                   >
-                    <span style={{ marginTop: 1, display: "inline-flex", flexShrink: 0 }}>
+                    <span className="u-margin-top-1px inline-flex flex-shrink-0" >
                       <Icon name="x" size={12} />
                     </span>
-                    <span style={{ flex: 1, minWidth: 140, overflowWrap: "anywhere" }}>生成失败：{m.error}</span>
+                    <span className="flex-1 u-min-width-140px u-overflow-wrap-anywhere" >生成失败：{m.error}</span>
                     {canRetry ? (
                       <button
                         type="button"
-                        className="ghost qs-chat-action"
+                        className="ghost qs-chat-action text-xs text-bad u-border-color-var-bad u-background-transparent"
                         onClick={() => retryHandler?.(m, i)}
-                        style={{ ...SMALL_BTN_STYLE, color: "var(--bad)", borderColor: "var(--bad)", background: "transparent" }}
+                        style={{ ...SMALL_BTN_STYLE }}
                         title="重试这条回复"
                       >
                         <Icon name="refresh" size={11} /> 重试
@@ -317,7 +280,7 @@ export default function ChatThread({
                 ) : null}
 
                 {citations.length > 0 ? (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 5, alignItems: "center", minWidth: 0 }}>
+                  <div className="flex flex-wrap u-gap-5px items-center u-min-width-0px" >
                     {citations.map((c, ci) => (
                       <CitationChip key={`${c.kind}-${c.ref}-${ci}`} citation={c} onCitation={onCitation} />
                     ))}
@@ -325,28 +288,28 @@ export default function ChatThread({
                 ) : null}
 
                 <div
-                  className="muted"
-                  style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 10.5, lineHeight: 1.5, paddingLeft: 2 }}
+                  className="muted text-2xs flex items-center gap-8 flex-wrap u-line-height-1-5 u-padding-left-2px"
+
                 >
                   {m.created_at ? (
                     <span title={absTime(m.created_at)}>{relTime(m.created_at)}</span>
                   ) : null}
                   {typeof m.tokens === "number" && m.tokens > 0 ? <span>{m.tokens} tokens</span> : null}
-                  {model ? <span className="mono" style={{ fontSize: 10.5 }}>{model}</span> : null}
+                  {model ? <span className="mono text-2xs">{model}</span> : null}
                   {showStopped ? (
-                    <span style={{ color: "var(--warn)", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <span className="text-warn inline-flex items-center u-gap-4px" >
                       <Icon name="stop" size={10} /> 已停止{!streaming && prettyStopReason(m.stop_reason) ? `：${prettyStopReason(m.stop_reason)}` : ""}
                     </span>
                   ) : null}
                   {m.status === "error" && !showError ? (
-                    <span style={{ color: "var(--bad)", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <span className="text-bad inline-flex items-center u-gap-4px" >
                       <Icon name="x" size={10} /> 生成失败
                     </span>
                   ) : null}
                   {canRegenerate ? (
                     <button
                       type="button"
-                      className="ghost qs-chat-action"
+                      className="ghost qs-chat-action text-xs"
                       onClick={() => onRegenerate?.(m, i)}
                       style={SMALL_BTN_STYLE}
                       title="重新生成这条回复"
@@ -361,9 +324,9 @@ export default function ChatThread({
         )}
 
         {busy && messages.length > 0 && !hasStreaming ? (
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
-            <div className="bubble assistant" style={{ whiteSpace: "normal", maxWidth: "100%" }}>
-              <span className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <div className="flex flex-col items-start" >
+            <div className="bubble assistant u-white-space-normal u-max-width-100" >
+              <span className="muted inline-flex items-center u-gap-6px" >
                 <Icon name="refresh" size={13} className="qs-chat-spin" /> {phase || (stopping ? "正在停止…" : "处理中…")}
                 <span className="qs-chat-cursor">▍</span>
               </span>
@@ -372,7 +335,7 @@ export default function ChatThread({
         ) : null}
 
         {busy && phase && hasStreaming ? (
-          <div className="muted" style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, paddingLeft: 4 }}>
+          <div className="muted text-xs flex items-center gap-4 u-padding-left-4px" >
             <Icon name="refresh" size={11} className="qs-chat-spin" /> {phase}
           </div>
         ) : null}
@@ -381,24 +344,10 @@ export default function ChatThread({
       {showJump ? (
         <button
           type="button"
+          className="text-sm u-position-absolute u-left-50 u-bottom-10px u-transform-translateX-50 u-z-index-5 u-padding-5px-12px u-border-radius-999px u-border-1px-solid-var-line u-background-var-surface text-dim u-box-shadow-var-shadow u-height-auto u-gap-4px"
           onClick={() => doScrollToBottom(true)}
           title="回到底部"
-          style={{
-            position: "absolute",
-            left: "50%",
-            bottom: 10,
-            transform: "translateX(-50%)",
-            zIndex: 5,
-            padding: "5px 12px",
-            fontSize: 11.5,
-            borderRadius: 999,
-            border: "1px solid var(--line)",
-            background: "var(--surface)",
-            color: "var(--text-2)",
-            boxShadow: "var(--shadow)",
-            height: "auto",
-            gap: 4,
-          }}
+
         >
           回到底部 <Icon name="chevron" size={11} />
         </button>

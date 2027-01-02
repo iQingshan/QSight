@@ -35,8 +35,8 @@ const SUGGESTIONS = [
   "我接下来应该让主任务优先验证什么？",
 ];
 
-const BAR_BTN: CSSProperties = { padding: "5px 8px", fontSize: 11.5, height: 30, gap: 4, borderRadius: 8, flexShrink: 0 };
-const SMALL_BTN: CSSProperties = { padding: "5px 9px", fontSize: 11.5, height: 28, gap: 4, borderRadius: 8 };
+const BAR_BTN: CSSProperties = { padding: "5px 8px", height: 30, gap: 4, borderRadius: 8, flexShrink: 0 };
+const SMALL_BTN: CSSProperties = { padding: "5px 9px", height: 28, gap: 4, borderRadius: 8 };
 const HINT_BANNER: CSSProperties = {
   display: "flex",
   alignItems: "center",
@@ -44,7 +44,6 @@ const HINT_BANNER: CSSProperties = {
   flexWrap: "wrap",
   borderRadius: 9,
   padding: "6px 9px",
-  fontSize: 11.5,
   lineHeight: 1.55,
   color: "var(--text-2)",
   minWidth: 0,
@@ -507,22 +506,22 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
       style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, gap: 8, height: "100%" }}
     >
       {/* 漏洞上下文 */}
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 11.5, minWidth: 0 }}>
-        <span className="chip" style={{ fontSize: 10.5, flexShrink: 0 }}>
+      <div className="flex items-center gap-8 flex-wrap text-sm u-min-width-0px" >
+        <span className="chip text-2xs flex-shrink-0" >
           <Icon name="bug" size={11} /> 漏洞 #{fidKey}
         </span>
         {findingTitle ? (
           <span
-            className="muted"
-            style={{ flex: 1, minWidth: 80, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+            className="muted flex-1 u-min-width-80px u-overflow-hidden u-text-overflow-ellipsis nowrap"
+
             title={findingTitle}
           >
             {findingTitle}
           </span>
         ) : (
-          <span style={{ flex: 1 }} />
+          <span className="flex-1"  />
         )}
-        <span className="muted" style={{ fontSize: 11, flexShrink: 0 }}>
+        <span className="muted text-xs flex-shrink-0" >
           旁路助手 · 证据追问 / 后续利用
         </span>
       </div>
@@ -530,45 +529,27 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
       {sessionsError && !sessions.length ? (
         <div
           role="alert"
-          style={{
-            border: "1px solid var(--bad)",
-            background: "var(--bad-soft)",
-            color: "var(--bad)",
-            borderRadius: 9,
-            padding: "7px 9px",
-            fontSize: 11.5,
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            flexWrap: "wrap",
-          }}
+          className="text-sm u-border-1px-solid-var-bad u-background-var-bad-soft text-bad u-border-radius-9px u-padding-7px-9px flex items-center u-gap-8px flex-wrap"
+
         >
           <Icon name="x" size={12} />
-          <span style={{ flex: 1, minWidth: 140 }}>读取旁路会话失败：{sessionsError}</span>
-          <button type="button" className="ghost" onClick={() => void loadInitial(true)} style={SMALL_BTN}>
+          <span className="flex-1 u-min-width-140px" >读取旁路会话失败：{sessionsError}</span>
+          <button type="button" className="ghost text-sm" onClick={() => void loadInitial(true)} style={SMALL_BTN}>
             <Icon name="refresh" size={11} /> 重试
           </button>
         </div>
       ) : null}
 
       {/* 会话切换 / 管理 + 模式开关 */}
-      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+      <div className="flex items-center u-gap-6px flex-wrap u-min-width-0px" >
         <select
           value={sid}
           onChange={(e) => selectSession(e.target.value)}
           aria-label="切换旁路会话"
           title="切换该漏洞的旁路会话"
           disabled={initialLoading}
-          style={{
-            flex: "1 1 180px",
-            minWidth: 120,
-            width: "auto",
-            maxWidth: 320,
-            padding: "5px 8px",
-            fontSize: 12,
-            height: 30,
-            borderRadius: 8,
-          }}
+          className="text-sm u-flex-1-1-180px u-min-width-120px u-width-auto u-max-width-320px u-padding-5px-8px u-height-30px u-border-radius-8px"
+
         >
           {!sid ? <option value="">新会话（首次发送时创建）</option> : null}
           {sessions.map((s) => (
@@ -577,16 +558,16 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
             </option>
           ))}
         </select>
-        <button type="button" className="ghost" onClick={startNew} title="新建旁路会话（默认只读）" style={BAR_BTN}>
+        <button type="button" className="ghost text-sm" onClick={startNew} title="新建旁路会话（默认只读）" style={BAR_BTN}>
           <Icon name="plus" size={12} /> 新会话
         </button>
-        <button type="button" className="ghost" onClick={beginRename} disabled={!sid || renameBusy} title="重命名当前会话" style={BAR_BTN}>
+        <button type="button" className="ghost text-sm" onClick={beginRename} disabled={!sid || renameBusy} title="重命名当前会话" style={BAR_BTN}>
           <Icon name="file" size={12} /> 重命名
         </button>
-        <button type="button" className="ghost" onClick={askDelete} disabled={!sid || deleteBusy} title="删除当前会话" style={BAR_BTN}>
+        <button type="button" className="ghost text-sm" onClick={askDelete} disabled={!sid || deleteBusy} title="删除当前会话" style={BAR_BTN}>
           <Icon name="x" size={12} /> 删除
         </button>
-        <div className="seg" role="group" aria-label="旁路模式" style={{ marginLeft: "auto" }}>
+        <div className="seg u-margin-left-auto" role="group" aria-label="旁路模式" >
           <button
             type="button"
             className={mode === "read" ? "on" : ""}
@@ -616,7 +597,7 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
 
       {/* 重命名 */}
       {renaming ? (
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div className="flex items-center u-gap-6px flex-wrap" >
           <input
             autoFocus
             value={renameVal}
@@ -633,12 +614,13 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
             maxLength={120}
             placeholder="会话标题"
             aria-label="会话标题"
-            style={{ flex: 1, minWidth: 140, width: "auto", padding: "5px 8px", fontSize: 12, height: 30, borderRadius: 8 }}
+            className="text-sm flex-1 u-min-width-140px u-width-auto u-padding-5px-8px u-height-30px u-border-radius-8px"
+
           />
-          <button type="button" className="primary" onClick={() => void saveRename()} disabled={renameBusy} style={SMALL_BTN}>
+          <button type="button" className="primary text-sm" onClick={() => void saveRename()} disabled={renameBusy} style={SMALL_BTN}>
             {renameBusy ? "保存中…" : "保存"}
           </button>
-          <button type="button" className="ghost" onClick={cancelRename} disabled={renameBusy} style={SMALL_BTN}>
+          <button type="button" className="ghost text-sm" onClick={cancelRename} disabled={renameBusy} style={SMALL_BTN}>
             取消
           </button>
         </div>
@@ -649,24 +631,15 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
         <div
           role="alertdialog"
           aria-label="确认删除会话"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            flexWrap: "wrap",
-            border: "1px solid var(--bad)",
-            background: "var(--bad-soft)",
-            borderRadius: 9,
-            padding: "6px 9px",
-            fontSize: 11.5,
-          }}
+          className="text-sm flex items-center u-gap-8px flex-wrap u-border-1px-solid-var-bad u-background-var-bad-soft u-border-radius-9px u-padding-6px-9px"
+
         >
-          <span style={{ color: "var(--bad)", fontWeight: 600 }}>删除会话「{truncateText(current?.title || "新对话", 24)}」？</span>
+          <span className="text-bad fw-600" >删除会话「{truncateText(current?.title || "新对话", 24)}」？</span>
           <span className="muted">消息记录将一并删除，不可恢复。进行中的生成会被停止。</span>
-          <button type="button" className="danger" onClick={() => void doDelete()} disabled={deleteBusy} style={SMALL_BTN}>
+          <button type="button" className="danger text-sm" onClick={() => void doDelete()} disabled={deleteBusy} style={SMALL_BTN}>
             {deleteBusy ? "删除中…" : "确认删除"}
           </button>
-          <button type="button" className="ghost" onClick={() => setConfirmDelete(false)} disabled={deleteBusy} style={SMALL_BTN}>
+          <button type="button" className="ghost text-sm" onClick={() => setConfirmDelete(false)} disabled={deleteBusy} style={SMALL_BTN}>
             取消
           </button>
         </div>
@@ -674,36 +647,28 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
 
       {/* 行动模式二次确认 / 模式说明横幅 */}
       {pendingActionConfirm ? (
-        <div
+        <div className="u-border-1px-solid-var-warn u-background-var-warn-soft u-border-radius-10px u-padding-10px-11px u-display-grid u-gap-8px u-min-width-0px"
           role="alertdialog"
           aria-label="开启行动模式确认"
-          style={{
-            border: "1px solid var(--warn)",
-            background: "var(--warn-soft)",
-            borderRadius: 10,
-            padding: "10px 11px",
-            display: "grid",
-            gap: 8,
-            minWidth: 0,
-          }}
+
         >
-          <div style={{ fontWeight: 650, fontSize: 12.5, color: "var(--warn)", display: "flex", alignItems: "center", gap: 6 }}>
+          <div className="text-base fw-650 text-warn flex items-center gap-6">
             <Icon name="shield" size={13} /> 开启行动模式前请确认
           </div>
-          <div style={{ fontSize: 12, lineHeight: 1.65, color: "var(--text)", overflowWrap: "anywhere" }}>
+          <div className="text-sm text-default u-line-height-1-65 u-overflow-wrap-anywhere" >
             行动模式下，旁路助手会沿用该任务的 <b>scope / 限流 / 安全围栏</b> 执行进一步探测与利用验证，不会绕过这些限制。所有写回主任务的操作（补充提示、子漏洞、新证据等）都会先生成提案，<b>只有你再次确认后才会写回主任务</b>；行动结果先进入旁路草稿，写回需要再次确认。
           </div>
-          <div style={{ fontSize: 11.5, color: "var(--muted)" }}>是否允许旁路探测？</div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <button type="button" className="primary" onClick={() => void confirmAction()} disabled={modeBusy} style={{ ...SMALL_BTN, height: 32 }}>
+          <div className="muted text-sm">是否允许旁路探测？</div>
+          <div className="flex u-gap-8px flex-wrap items-center" >
+            <button type="button" className="primary text-sm u-height-32px" onClick={() => void confirmAction()} disabled={modeBusy} style={{ ...SMALL_BTN }}>
               {modeBusy ? "开启中…" : "允许旁路探测"}
             </button>
-            <button type="button" className="ghost" onClick={cancelActionConfirm} disabled={modeBusy} style={{ ...SMALL_BTN, height: 32 }}>
+            <button type="button" className="ghost text-sm u-height-32px" onClick={cancelActionConfirm} disabled={modeBusy} style={{ ...SMALL_BTN }}>
               取消
             </button>
           </div>
           {modeError ? (
-            <div role="alert" style={{ color: "var(--bad)", fontSize: 11.5, lineHeight: 1.55, overflowWrap: "anywhere" }}>
+            <div role="alert" className="text-sm text-bad u-line-height-1-55 u-overflow-wrap-anywhere" >
               {modeError}
             </div>
           ) : null}
@@ -711,25 +676,25 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
       ) : (
         <>
           {modeError ? (
-            <div role="alert" style={{ color: "var(--bad)", fontSize: 11.5, lineHeight: 1.55, overflowWrap: "anywhere" }}>
+            <div role="alert" className="text-sm text-bad u-line-height-1-55 u-overflow-wrap-anywhere" >
               {modeError}
             </div>
           ) : null}
           {mode === "action" ? (
-            <div role="status" style={{ ...HINT_BANNER, border: "1px solid var(--warn)", background: "var(--warn-soft)" }}>
-              <span style={{ display: "inline-flex", color: "var(--warn)" }}>
+            <div role="status" className="text-sm u-border-1px-solid-var-warn u-background-var-warn-soft" style={{ ...HINT_BANNER }}>
+              <span className="inline-flex text-warn" >
                 <Icon name="bolt" size={13} />
               </span>
-              <span style={{ flex: 1, minWidth: 160 }}>
+              <span className="flex-1 u-min-width-160px" >
                 行动模式已开启：沿用任务 scope / 限流 / 安全围栏；行动结果先进入旁路草稿，写回主任务需在提案中再次确认。
               </span>
             </div>
           ) : (
-            <div role="status" style={{ ...HINT_BANNER, border: "1px solid var(--line)", background: "var(--surface-2)" }}>
-              <span style={{ display: "inline-flex", color: "var(--muted)" }}>
+            <div role="status" className="text-sm u-border-1px-solid-var-line u-background-var-surface-2" style={{ ...HINT_BANNER }}>
+              <span className="inline-flex text-muted" >
                 <Icon name="lock" size={13} />
               </span>
-              <span style={{ flex: 1, minWidth: 160 }}>
+              <span className="flex-1 u-min-width-160px" >
                 只读模式：只读取证据与任务信息，不会写入主任务；待确认提案在此模式下不显示写回按钮。需要旁路探测时请点击「行动」并二次确认。
               </span>
             </div>
@@ -739,22 +704,14 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
 
       {/* 引用详情（内联，不叠加抽屉） */}
       {citation ? (
-        <div
-          style={{
-            border: "1px solid var(--line)",
-            borderRadius: 10,
-            background: "var(--surface-2)",
-            padding: "8px 10px",
-            maxHeight: 240,
-            overflowY: "auto",
-            minWidth: 0,
-          }}
+        <div className="u-border-1px-solid-var-line u-border-radius-10px u-background-var-surface-2 u-padding-8px-10px u-max-height-240px u-overflow-y-auto u-min-width-0px"
+
         >
           <CitationDetailCard citation={citation} compact onClose={() => setCitation(null)} />
         </div>
       ) : null}
 
-      <ChatThread
+      <ChatThread className="flex-1 u-min-height-0px"
         messages={run.messages}
         busy={run.busy}
         stopping={run.stopping}
@@ -779,7 +736,7 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
         }
         emptyState={
           initialLoading ? (
-            <div className="muted" style={{ textAlign: "center", padding: "36px 12px", fontSize: 12.5 }}>
+            <div className="muted text-base u-text-align-center u-padding-36px-12px" >
               正在读取该漏洞的旁路会话…
             </div>
           ) : (
@@ -788,17 +745,17 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
               title="就这条漏洞继续追问"
               hint="只读模式下可以问证据、影响与下一步验证思路；需要旁路探测或写回时，请开启行动模式（需二次确认）。"
               action={
-                <div className="row wrap" style={{ gap: 8, justifyContent: "center" }}>
+                <div className="row wrap u-gap-8px justify-center" >
                   {SUGGESTIONS.map((q) => (
                     <button
                       key={q}
                       type="button"
-                      className="ghost"
+                      className="ghost text-sm u-padding-6px-10px u-height-auto u-text-align-left u-white-space-normal u-line-height-1-5"
                       disabled={run.busy || initialLoading}
                       onClick={() => {
                         void submit(q);
                       }}
-                      style={{ fontSize: 12, padding: "6px 10px", height: "auto", textAlign: "left", whiteSpace: "normal", lineHeight: 1.5 }}
+
                     >
                       {q}
                     </button>
@@ -808,7 +765,7 @@ export default function SidecarChat({ findingId, taskId, findingTitle, onApplied
             />
           )
         }
-        style={{ flex: 1, minHeight: 0 }}
+
         ariaLabel="旁路对话消息"
       />
 

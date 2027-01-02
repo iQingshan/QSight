@@ -10,7 +10,7 @@
  */
 import { Suspense, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useSearchParams } from "next/navigation";
-import { Card, Empty, Icon, absTime, relTime, useToast } from "@/components/ui";
+import { Card, Empty, Icon, Notice, PageHeader, absTime, relTime, useToast } from "@/components/ui";
 import { deleteSession, errorText, listSessions, renameSession } from "@/lib/chat-api";
 import { mergeSession, type ChatCitation, type ChatMessage, type ChatProposal, type ChatSession } from "@/lib/chat-types";
 import ChatComposer from "@/components/chat/ChatComposer";
@@ -32,7 +32,7 @@ const QUICK_TASK = [
   "帮我梳理还没闭环的漏洞和证据缺口",
 ];
 
-const SMALL_BTN = { padding: "4px 8px", fontSize: 11, height: 26, borderRadius: 7 } as const;
+const SMALL_BTN = { padding: "4px 8px", height: 26, borderRadius: 7 } as const;
 
 function truncate(s: string, max: number): string {
   return s.length > max ? s.slice(0, Math.max(0, max - 1)) + "…" : s;
@@ -385,19 +385,20 @@ function ChatPage({ taskId }: { taskId: string }) {
 
   return (
     <div className="chat-page">
-      <div className="page-head">
-        <div>
-          <h1>对话</h1>
-          <div className="sub">
+      <PageHeader
+        title="对话"
+        subtitle={
+          <>
             直接说需求就能建任务、查进度、暂停恢复；会写回主任务的动作先由你确认。
             {taskId ? `（当前聚焦任务 ${taskId}）` : ""}
-          </div>
-        </div>
-        <div className="spacer" />
-        <button type="button" className="primary" onClick={startNew} title="新对话（发送首条消息时自动创建会话）">
-          <Icon name="plus" size={15} /> 新对话
-        </button>
-      </div>
+          </>
+        }
+        actions={
+          <button type="button" className="primary" onClick={startNew} title="新对话（发送首条消息时自动创建会话）">
+            <Icon name="plus" size={15} /> 新对话
+          </button>
+        }
+      />
 
       <div className="chat-wrap">
         {/* ---------- 左侧：会话列表 ---------- */}
@@ -407,21 +408,21 @@ function ChatPage({ taskId }: { taskId: string }) {
           extra={
             <button
               type="button"
-              className="ghost"
+              className="ghost text-sm u-padding-4px-8px u-height-auto u-border-radius-8px"
               onClick={startNew}
               title="新对话（发送首条消息时自动创建会话）"
-              style={{ padding: "4px 8px", fontSize: 11.5, height: "auto", borderRadius: 8 }}
+
             >
               <Icon name="plus" size={12} /> 新建
             </button>
           }
         >
           {taskId ? (
-            <div className="muted" style={{ fontSize: 11, marginBottom: 8, lineHeight: 1.55, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <div className="muted text-xs mb-8 flex items-center gap-6 flex-wrap u-line-height-1-55" >
               <span>
                 仅显示任务 <span className="mono">{taskId}</span> 的会话
               </span>
-              <a href="/chat/" style={{ color: "var(--accent)", textDecoration: "underline" }}>
+              <a href="/chat/" className="text-accent u-text-decoration-underline" >
                 查看全部
               </a>
             </div>
@@ -430,22 +431,12 @@ function ChatPage({ taskId }: { taskId: string }) {
           {sessionsError ? (
             <div
               role="alert"
-              style={{
-                border: "1px solid var(--bad)",
-                background: "var(--bad-soft)",
-                color: "var(--bad)",
-                borderRadius: 9,
-                padding: "7px 9px",
-                fontSize: 11.5,
-                lineHeight: 1.55,
-                marginBottom: 8,
-                display: "grid",
-                gap: 6,
-              }}
+              className="text-sm u-border-1px-solid-var-bad u-background-var-bad-soft text-bad u-border-radius-9px u-padding-7px-9px u-line-height-1-55 u-margin-bottom-8px u-display-grid u-gap-6px"
+
             >
-              <span style={{ overflowWrap: "anywhere" }}>{sessionsError}</span>
+              <span className="u-overflow-wrap-anywhere" >{sessionsError}</span>
               <div>
-                <button type="button" className="ghost" onClick={() => void loadInitial()} style={{ ...SMALL_BTN }}>
+                <button type="button" className="ghost text-xs" onClick={() => void loadInitial()} style={{ ...SMALL_BTN }}>
                   <Icon name="refresh" size={11} /> 重试
                 </button>
               </div>
@@ -453,20 +444,20 @@ function ChatPage({ taskId }: { taskId: string }) {
           ) : null}
 
           {sessionsLoading && sessions.length === 0 ? (
-            <div style={{ display: "grid", gap: 8 }}>
-              <div className="skeleton" style={{ height: 46 }} />
-              <div className="skeleton" style={{ height: 46 }} />
-              <div className="skeleton" style={{ height: 46 }} />
+            <div className="u-display-grid u-gap-8px" >
+              <div className="skeleton u-height-46px"  />
+              <div className="skeleton u-height-46px"  />
+              <div className="skeleton u-height-46px"  />
             </div>
           ) : null}
 
           {!sessionsLoading && sessions.length === 0 ? (
-            <div className="muted" style={{ fontSize: 12, lineHeight: 1.65 }}>
+            <div className="muted text-sm u-line-height-1-65" >
               {taskId ? "该任务还没有会话。点「新建」开始，发送首条消息时自动创建。" : "还没有会话。点「新建」开始，发送首条消息时自动创建。"}
             </div>
           ) : null}
 
-          <div className="chat-sessions" style={{ marginTop: 2 }}>
+          <div className="chat-sessions u-margin-top-2px" >
             {sessions.map((s) => {
               const active = s.id === sid;
               const badge = sessionBadge(s);
@@ -474,11 +465,11 @@ function ChatPage({ taskId }: { taskId: string }) {
               return (
                 <div
                   key={s.id}
-                  className={`chat-session ${active ? "active" : ""}`}
-                  style={{ padding: "7px 9px", display: "grid", gap: 4, minWidth: 0 }}
+                  className={`chat-session ${active ? "active" : ""} u-padding-7px-9px u-display-grid u-gap-4px u-min-width-0px`}
+
                 >
                   {editingSid === s.id ? (
-                    <div style={{ display: "grid", gap: 5, minWidth: 0 }}>
+                    <div className="u-display-grid u-gap-5px u-min-width-0px" >
                       <input
                         autoFocus
                         value={editTitle}
@@ -495,20 +486,21 @@ function ChatPage({ taskId }: { taskId: string }) {
                         maxLength={120}
                         placeholder="会话标题"
                         aria-label="会话标题"
-                        style={{ padding: "5px 7px", fontSize: 12, height: 30, borderRadius: 7 }}
+                        className="text-sm u-padding-5px-7px u-height-30px u-border-radius-7px"
+
                       />
-                      <div style={{ display: "flex", gap: 5 }}>
-                        <button type="button" className="primary" onClick={() => void saveRename(s)} disabled={renameBusy} style={SMALL_BTN}>
+                      <div className="flex u-gap-5px" >
+                        <button type="button" className="primary text-xs" onClick={() => void saveRename(s)} disabled={renameBusy} style={SMALL_BTN}>
                           {renameBusy ? "保存中…" : "保存"}
                         </button>
-                        <button type="button" className="ghost" onClick={cancelRename} disabled={renameBusy} style={SMALL_BTN}>
+                        <button type="button" className="ghost text-xs" onClick={cancelRename} disabled={renameBusy} style={SMALL_BTN}>
                           取消
                         </button>
                       </div>
                     </div>
                   ) : (
-                    <div style={{ display: "flex", alignItems: "flex-start", gap: 3, minWidth: 0 }}>
-                      <div
+                    <div className="flex items-start u-gap-3px u-min-width-0px" >
+                      <div className="flex-1 u-min-width-0px u-cursor-pointer u-outline-none u-padding-1px-0"
                         role="button"
                         tabIndex={0}
                         aria-current={active ? "true" : undefined}
@@ -520,36 +512,29 @@ function ChatPage({ taskId }: { taskId: string }) {
                             selectSession(s.id);
                           }
                         }}
-                        style={{ flex: 1, minWidth: 0, cursor: "pointer", outline: "none", padding: "1px 0" }}
+
                       >
-                        <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                        <div className="flex items-center u-gap-5px u-min-width-0px" >
                           <span
-                            style={{
-                              fontWeight: 550,
-                              fontSize: 12.5,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                              minWidth: 0,
-                              flex: 0,
-                            }}
+                            className="text-base u-font-weight-550 u-overflow-hidden u-text-overflow-ellipsis nowrap u-min-width-0px u-flex-0"
+
                           >
                             {s.title || "新对话"}
                           </span>
                           {pending > 0 ? (
-                            <span className="chip chip-warn" style={{ fontSize: 9.5, padding: "0 5px", flexShrink: 0 }} title="有提案等待你确认">
+                            <span className="chip chip-warn text-2xs u-padding-0-5px flex-shrink-0"  title="有提案等待你确认">
                               {pending} 待确认
                             </span>
                           ) : null}
                         </div>
                         <div
-                          className="muted"
-                          style={{ fontSize: 10.5, display: "flex", gap: 6, flexWrap: "wrap", marginTop: 2, alignItems: "center", lineHeight: 1.5 }}
+                          className="muted text-2xs flex items-center gap-6 flex-wrap mt-2 u-line-height-1-5"
+
                         >
                           <span title={absTime(s.updated_at || s.created_at)}>{relTime(s.updated_at || s.created_at)}</span>
                           <span>{typeof s.messages === "number" ? `${s.messages} 条` : "— 条"}</span>
                           {s.finding_id !== undefined && s.finding_id !== null && s.finding_id !== "" ? (
-                            <span style={{ color: "var(--brand-strong, var(--accent))" }} title="漏洞旁路会话">
+                            <span className="u-color-var-brand-strong-var-accent"  title="漏洞旁路会话">
                               旁路
                             </span>
                           ) : null}
@@ -560,30 +545,30 @@ function ChatPage({ taskId }: { taskId: string }) {
                           ) : null}
                         </div>
                       </div>
-                      <div style={{ display: "flex", gap: 1, flexShrink: 0 }}>
+                      <div className="flex u-gap-1px flex-shrink-0" >
                         <button
                           type="button"
-                          className="ghost icon"
+                          className="ghost icon u-width-24px u-height-24px u-padding-0px u-border-radius-6px"
                           title="重命名会话"
                           aria-label={`重命名会话 ${s.title || "新对话"}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             beginRename(s);
                           }}
-                          style={{ width: 24, height: 24, padding: 0, borderRadius: 6 }}
+
                         >
                           <Icon name="file" size={12} />
                         </button>
                         <button
                           type="button"
-                          className="ghost icon"
+                          className="ghost icon u-width-24px u-height-24px u-padding-0px u-border-radius-6px"
                           title="删除会话"
                           aria-label={`删除会话 ${s.title || "新对话"}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             askDelete(s);
                           }}
-                          style={{ width: 24, height: 24, padding: 0, borderRadius: 6 }}
+
                         >
                           <Icon name="x" size={12} />
                         </button>
@@ -592,15 +577,15 @@ function ChatPage({ taskId }: { taskId: string }) {
                   )}
 
                   {confirmDeleteSid === s.id && editingSid !== s.id ? (
-                    <div style={{ display: "grid", gap: 5, borderTop: "1px dashed var(--line)", paddingTop: 5 }}>
-                      <div style={{ fontSize: 11, color: "var(--bad)", lineHeight: 1.5, overflowWrap: "anywhere" }}>
+                    <div className="u-display-grid u-gap-5px u-border-top-1px-dashed-var-line u-padding-top-5px" >
+                      <div className="text-xs text-bad u-line-height-1-5 u-overflow-wrap-anywhere" >
                         删除会话「{truncate(s.title || "新对话", 22)}」？消息将一并删除，不可恢复；进行中的生成会被停止。
                       </div>
-                      <div style={{ display: "flex", gap: 5 }}>
-                        <button type="button" className="danger" onClick={() => void doDelete(s)} disabled={deleteBusy} style={SMALL_BTN}>
+                      <div className="flex u-gap-5px" >
+                        <button type="button" className="danger text-xs" onClick={() => void doDelete(s)} disabled={deleteBusy} style={SMALL_BTN}>
                           {deleteBusy ? "删除中…" : "确认删除"}
                         </button>
-                        <button type="button" className="ghost" onClick={() => setConfirmDeleteSid("")} disabled={deleteBusy} style={SMALL_BTN}>
+                        <button type="button" className="ghost text-xs" onClick={() => setConfirmDeleteSid("")} disabled={deleteBusy} style={SMALL_BTN}>
                           取消
                         </button>
                       </div>
@@ -614,47 +599,40 @@ function ChatPage({ taskId }: { taskId: string }) {
 
         {/* ---------- 右侧：对话流 + 提案 + composer ---------- */}
         <Card className="chat-panel">
-          <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", marginBottom: 8, minWidth: 0 }}>
+          <div className="flex items-center gap-6 flex-wrap mb-8 u-min-width-0px" >
             <div
-              style={{
-                fontWeight: 650,
-                fontSize: 13.5,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-                maxWidth: 260,
-                minWidth: 0,
-              }}
+              className="text-base fw-650 u-overflow-hidden u-text-overflow-ellipsis nowrap u-max-width-260px u-min-width-0px"
+
               title={activeSession?.title || (sid ? sid : undefined)}
             >
               {sid ? activeSession?.title || "对话" : "新对话"}
             </div>
             {activeSession?.task_id || taskId ? (
-              <span className="chip" style={{ fontSize: 10.5 }} title="当前会话关联的任务">
+              <span className="chip text-2xs" title="当前会话关联的任务">
                 <Icon name="target" size={11} /> 任务 {activeSession?.task_id || taskId}
               </span>
             ) : null}
             {activeSession?.finding_id !== undefined && activeSession?.finding_id !== null && activeSession?.finding_id !== "" ? (
-              <span className="chip" style={{ fontSize: 10.5 }} title="该会话来自漏洞详情的旁路助手">
+              <span className="chip text-2xs" title="该会话来自漏洞详情的旁路助手">
                 <Icon name="bug" size={11} /> 旁路 · 漏洞 #{String(activeSession.finding_id)}
               </span>
             ) : null}
             {activeSession?.mode === "read" ? (
-              <span className="chip chip-warn" style={{ fontSize: 10.5 }} title="只读旁路会话：不会写入主任务">
+              <span className="chip chip-warn text-2xs" title="只读旁路会话：不会写入主任务">
                 <Icon name="lock" size={11} /> 只读
               </span>
             ) : activeSession?.mode === "action" ? (
-              <span className="chip chip-warn" style={{ fontSize: 10.5 }} title="行动旁路会话：写回主任务需在提案中再次确认">
+              <span className="chip chip-warn text-2xs" title="行动旁路会话：写回主任务需在提案中再次确认">
                 <Icon name="bolt" size={11} /> 行动
               </span>
             ) : null}
-            <span style={{ flex: 1 }} />
+            <span className="flex-1"  />
             {sid && activeSession?.title ? (
               <button
                 type="button"
-                className="ghost"
+                className="ghost text-sm u-padding-4px-8px u-height-auto u-border-radius-8px"
                 onClick={() => beginRename(activeSession)}
-                style={{ padding: "4px 8px", fontSize: 11.5, height: "auto", borderRadius: 8 }}
+
                 title="重命名当前会话"
               >
                 <Icon name="file" size={12} /> 重命名
@@ -663,31 +641,12 @@ function ChatPage({ taskId }: { taskId: string }) {
           </div>
 
           {readOnlyProposals ? (
-            <div
-              role="status"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 7,
-                flexWrap: "wrap",
-                border: "1px solid var(--line)",
-                background: "var(--surface-2)",
-                borderRadius: 9,
-                padding: "6px 9px",
-                fontSize: 11.5,
-                lineHeight: 1.55,
-                color: "var(--text-2)",
-                marginBottom: 6,
-              }}
-            >
-              <Icon name="lock" size={13} />
-              <span style={{ flex: 1, minWidth: 160 }}>
-                只读旁路会话：不会写入主任务，提案区不显示写回按钮；如需行动，请在漏洞详情里开启行动模式并二次确认。
-              </span>
-            </div>
+            <Notice tone="info" icon="lock">
+              只读旁路会话：不会写入主任务，提案区不显示写回按钮；如需行动，请在漏洞详情里开启行动模式并二次确认。
+            </Notice>
           ) : null}
 
-          <ChatThread
+          <ChatThread className="flex-1 u-min-height-0px"
             messages={run.messages}
             busy={run.busy}
             stopping={run.stopping}
@@ -720,17 +679,17 @@ function ChatPage({ taskId }: { taskId: string }) {
                     : "例如：帮我测一下某个站点；或者问现在有什么任务在跑。给「目标 + 授权范围」我就会建任务；会写回主任务的动作都会先让你确认。"
                 }
                 action={
-                  <div className="row wrap" style={{ gap: 8, justifyContent: "center" }}>
+                  <div className="row wrap u-gap-8px justify-center" >
                     {quick.map((q) => (
                       <button
                         key={q}
                         type="button"
-                        className="ghost"
+                        className="ghost text-sm u-padding-6px-10px u-height-auto u-text-align-left u-white-space-normal u-line-height-1-5"
                         disabled={run.busy}
                         onClick={() => {
                           void submit(q);
                         }}
-                        style={{ fontSize: 12, padding: "6px 10px", height: "auto", textAlign: "left", whiteSpace: "normal", lineHeight: 1.5 }}
+
                       >
                         {q}
                       </button>
@@ -739,7 +698,7 @@ function ChatPage({ taskId }: { taskId: string }) {
                 }
               />
             }
-            style={{ flex: 1, minHeight: 0 }}
+
             ariaLabel="对话消息"
           />
 
@@ -781,7 +740,7 @@ function ChatPage({ taskId }: { taskId: string }) {
       {citation ? (
         <>
           <div className="drawer-mask" onClick={() => setCitation(null)} />
-          <aside className="drawer" role="dialog" aria-modal="true" aria-label="引用详情" style={{ width: "min(560px, 96vw)" }}>
+          <aside className="drawer u-width-min-560px-96vw" role="dialog" aria-modal="true" aria-label="引用详情" >
             <div className="drawer-head">
               <div>
                 <div className="drawer-title">引用详情</div>
@@ -809,7 +768,7 @@ function Inner() {
 
 export default function ChatPageWrapper() {
   return (
-    <Suspense fallback={<div className="skeleton" style={{ height: 200 }} />}>
+    <Suspense fallback={<div className="skeleton u-height-200px"  />}>
       <Inner />
     </Suspense>
   );

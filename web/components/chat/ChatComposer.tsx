@@ -80,28 +80,21 @@ export default function ChatComposer({
   }, [stopping, onStop]);
 
   return (
-    <div style={{ display: "grid", gap: 6, minWidth: 0 }}>
+    <div className="u-display-grid u-gap-6px u-min-width-0px" >
       {notice ? (
         <div
           role="status"
-          style={{
-            fontSize: 11.5,
-            lineHeight: 1.55,
-            color: "var(--warn)",
-            display: "flex",
-            alignItems: "flex-start",
-            gap: 5,
-            overflowWrap: "anywhere",
-          }}
+          className="text-sm u-line-height-1-55 text-warn flex items-start u-gap-5px u-overflow-wrap-anywhere"
+
         >
-          <span style={{ marginTop: 1, display: "inline-flex", flexShrink: 0 }}>
+          <span className="u-margin-top-1px inline-flex flex-shrink-0" >
             <Icon name="bolt" size={12} />
           </span>
           <span>{notice}</span>
         </div>
       ) : null}
-      <div className="composer" style={{ alignItems: "flex-end", gap: 8, paddingTop: 10 }}>
-        <textarea
+      <div className="composer items-end u-gap-8px u-padding-top-10px" >
+        <textarea className="flex-1 u-min-width-0px u-width-auto u-resize-none u-line-height-1-55 u-padding-10px-11px u-overflow-y-hidden u-box-sizing-border-box"
           ref={taRef}
           rows={1}
           value={value}
@@ -116,52 +109,40 @@ export default function ChatComposer({
           onCompositionEnd={() => {
             composingRef.current = false;
           }}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            width: "auto",
-            resize: "none",
-            minHeight: minH,
-            maxHeight: maxH,
-            height: minH,
-            lineHeight: 1.55,
-            padding: "10px 11px",
-            overflowY: "hidden",
-            boxSizing: "border-box",
-          }}
+          style={{ minHeight: minH, maxHeight: maxH, height: minH }}
         />
         {busy ? (
           <button
             type="button"
-            className="danger"
+            className="danger u-align-self-flex-end u-min-width-86px u-height-40px u-padding-0-12px flex-shrink-0"
             onClick={stop}
             disabled={stopping || !onStop}
             title="停止生成"
             aria-label="停止生成"
-            style={{ alignSelf: "flex-end", minWidth: 86, height: 40, padding: "0 12px", flexShrink: 0 }}
+
           >
             <Icon name="stop" size={13} /> {stopping ? "停止中…" : "停止"}
           </button>
         ) : (
           <button
             type="button"
-            className="primary"
+            className="primary u-align-self-flex-end u-min-width-86px u-height-40px u-padding-0-12px flex-shrink-0"
             onClick={submit}
             disabled={disabled || !value.trim()}
             title="发送（Enter）"
             aria-label="发送"
-            style={{ alignSelf: "flex-end", minWidth: 86, height: 40, padding: "0 12px", flexShrink: 0 }}
+
           >
             <Icon name="arrow" size={15} /> 发送
           </button>
         )}
       </div>
       <div
-        className="muted"
-        style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 11, lineHeight: 1.5 }}
+        className="muted text-xs flex justify-between gap-8 flex-wrap u-line-height-1-5"
+
       >
         <span>{hint ?? "Enter 发送 · Shift+Enter 换行"}</span>
-        <span style={{ opacity: 0.85 }}>草稿自动保留</span>
+        <span className="u-opacity-0-85" >草稿自动保留</span>
       </div>
     </div>
   );

@@ -62,29 +62,20 @@ export default function CitationChip({ citation, onCitation, style }: CitationCh
   return (
     <button
       type="button"
-      className="chip"
+      className="chip text-xs u-padding-2px-8px u-gap-4px u-max-width-100 u-min-width-0px u-background-var-surface-2"
       title={title}
       onClick={() => onCitation?.(citation)}
-      style={{
-        fontSize: 11,
-        padding: "2px 8px",
-        gap: 4,
-        cursor: clickable ? "pointer" : "default",
-        maxWidth: "100%",
-        minWidth: 0,
-        background: "var(--surface-2)",
-        ...style,
-      }}
+      style={{ cursor: clickable ? "pointer" : "default", ...style }}
     >
       <Icon name={citationKindIcon(kind)} size={11} />
-      <span style={{ fontWeight: 600, flexShrink: 0 }}>{kindLabel}</span>
+      <span className="fw-600 flex-shrink-0" >{kindLabel}</span>
       {ref ? (
-        <span className="mono" style={{ fontSize: 10.5, opacity: 0.78, flexShrink: 0, maxWidth: 120, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        <span className="mono text-2xs u-opacity-0-78 flex-shrink-0 u-max-width-120px u-overflow-hidden u-text-overflow-ellipsis nowrap" >
           {truncate(ref, 22)}
         </span>
       ) : null}
       {label && label !== ref ? (
-        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 180, opacity: 0.9 }}>
+        <span className="u-overflow-hidden u-text-overflow-ellipsis nowrap u-max-width-180px u-opacity-0-9" >
           · {truncate(label, 30)}
         </span>
       ) : null}

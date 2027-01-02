@@ -355,7 +355,7 @@ function Pager({ label, page, pageCount, total, onPage }: {
       <div className="qb-pager-controls">
         <button
           type="button"
-          className="btn ghost qb-pager-btn"
+          className="ghost qb-pager-btn"
           onClick={() => onPage(page - 1)}
           disabled={atStart}
           aria-label={`${label}：上一页`}
@@ -365,7 +365,7 @@ function Pager({ label, page, pageCount, total, onPage }: {
         </button>
         <button
           type="button"
-          className="btn ghost qb-pager-btn"
+          className="ghost qb-pager-btn"
           onClick={() => onPage(page + 1)}
           disabled={atEnd}
           aria-label={`${label}：下一页`}
@@ -739,14 +739,14 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
       <div className="stack">
         <Card title="调度看板">
           <div className="stack">
-            <div className="skeleton" style={{ height: 14, width: "58%" }} />
+            <div className="skeleton u-height-14px u-width-58"  />
             <div className="qb-stats">
               {[0, 1, 2, 3, 4, 5, 6].map((i) => (
-                <div key={i} className="skeleton" style={{ height: 62 }} />
+                <div key={i} className="skeleton u-height-62px"  />
               ))}
             </div>
-            <div className="skeleton" style={{ height: 104 }} />
-            <div className="skeleton" style={{ height: 140 }} />
+            <div className="skeleton u-height-104px"  />
+            <div className="skeleton u-height-140px"  />
           </div>
         </Card>
       </div>
@@ -758,7 +758,7 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
       <Card
         title="调度看板"
         extra={
-          <button type="button" className="btn ghost qb-refresh" onClick={refreshNow} disabled={refreshing}>
+          <button type="button" className="ghost qb-refresh" onClick={refreshNow} disabled={refreshing}>
             <Icon name="refresh" size={13} className={refreshing ? "qb-spin" : ""} /> 重试
           </button>
         }
@@ -768,7 +768,7 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
           title="调度看板加载失败"
           hint={error}
           action={
-            <button type="button" className="btn ghost" onClick={refreshNow} disabled={refreshing}>
+            <button type="button" className="ghost" onClick={refreshNow} disabled={refreshing}>
               <Icon name="refresh" size={13} /> 重新加载
             </button>
           }
@@ -804,7 +804,7 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
       <Card
         title="调度看板"
         extra={
-          <div className="row wrap" style={{ gap: 8 }}>
+          <div className="row wrap u-gap-8px" >
             {taskEnded ? (
               <span className="chip chip-muted" title="任务已结束：显示只读历史，不再每 8 秒兜底轮询">
                 任务已结束 · 只读历史
@@ -818,7 +818,7 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
             </span>
             <button
               type="button"
-              className="btn ghost qb-refresh"
+              className="ghost qb-refresh"
               onClick={refreshNow}
               disabled={refreshing}
               aria-label="刷新问题与尝试"
@@ -881,7 +881,7 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
         </div>
 
         {unavailable ? (
-          <div className="banner info" role="status" style={{ marginTop: 12 }}>
+          <div className="banner info u-margin-top-12px" role="status" >
             <Icon name="shield" size={15} />
             <span>
               控制面数据暂不可用或读取不完整（旧库可能还没有调度表）。下面显示已读取到的部分；
@@ -891,10 +891,10 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
         ) : null}
 
         {error ? (
-          <div className="banner" role="alert" style={{ marginTop: 12 }}>
+          <div className="banner u-margin-top-12px" role="alert" >
             <Icon name="x" size={15} />
-            <span style={{ flex: 1 }}>刷新失败：{error}{data ? "（显示上次成功数据）" : ""}</span>
-            <button type="button" className="btn ghost" onClick={refreshNow} disabled={refreshing}>重试</button>
+            <span className="flex-1" >刷新失败：{error}{data ? "（显示上次成功数据）" : ""}</span>
+            <button type="button" className="ghost" onClick={refreshNow} disabled={refreshing}>重试</button>
           </div>
         ) : null}
       </Card>
@@ -907,7 +907,7 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
               title="控制面数据暂不可用"
               hint="该任务暂时读不到调度表；稍后重试，或确认后端已完成 control-plane 初始化。"
               action={
-                <button type="button" className="btn ghost" onClick={refreshNow} disabled={refreshing}>
+                <button type="button" className="ghost" onClick={refreshNow} disabled={refreshing}>
                   <Icon name="refresh" size={13} /> 重试
                 </button>
               }
@@ -924,7 +924,7 @@ export default function QuestionBoard({ taskId, taskUpdatedAt = "" }: {
         <Card
           title={`${listTitle}（${total}）`}
           extra={
-            <div className="row wrap" style={{ gap: 6 }}>
+            <div className="row wrap u-gap-6px" >
               {filter !== "resolved" ? (
                 <span className="chip" title="当前仍需证据回答的问题数">
                   <Icon name="activity" size={12} /> {counts.open} 待解决

@@ -13,7 +13,7 @@ function Inner() {
 
 export default function TaskPage() {
   return (
-    <Suspense fallback={<div className="skeleton" style={{ height: 160 }} />}>
+    <Suspense fallback={<div className="skeleton u-height-160px"  />}>
       <Inner />
     </Suspense>
   );

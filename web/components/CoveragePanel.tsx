@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
-import { Card, Icon } from "@/components/ui";
+import { Card, Icon, Stat, StatGrid, TableWrap } from "@/components/ui";
 
 const DIM_ORDER = ["params", "identity", "method", "encoding", "inject", "file", "business"];
 const HEAT_DIMS = ["baseline", "params", "identity", "method", "encoding", "inject", "file", "business"];
@@ -33,7 +33,7 @@ export default function CoveragePanel({ id }: { id: string }) {
     };
   }, [id]);
 
-  if (!cov) return <div className="skeleton" style={{ height: 180 }} />;
+  if (!cov) return <div className="skeleton u-height-180px"  />;
   const dims = cov.dims || {};
   const tested = Math.max(1, Number(cov.tested || 0));
   const semantic = cov.semantic || {};
@@ -47,7 +47,7 @@ export default function CoveragePanel({ id }: { id: string }) {
   return (
     <div className="stack">
       <Card title="覆盖概览" extra={<span className="chip"><Icon name="graph" size={13} /> 通用覆盖门禁</span>}>
-        <div className="cov-stats">
+        <StatGrid>
           {[
             ["已知入口", cov.known ?? 0, "server"],
             ["已测入口", cov.tested ?? 0, "target"],
@@ -55,31 +55,28 @@ export default function CoveragePanel({ id }: { id: string }) {
             ["维度覆盖", `${Math.round(Number(cov.dim_coverage || 0) * 100)}%`, "activity"],
             ["重复率", `${Number(cov.repeat_ratio || 0).toFixed(1)}×`, "refresh"],
           ].map(([k, v, icon]) => (
-            <div key={String(k)} className="cov-stat">
-              <span className="cov-k"><Icon name={String(icon)} size={13} /> {k}</span>
-              <b>{v as any}</b>
-            </div>
+            <Stat key={String(k)} label={String(k)} value={v as any} icon={String(icon)} />
           ))}
-        </div>
+        </StatGrid>
         <div className={`cov-gate ${ready ? "ok" : "warn"}`}>
           <div className="cov-gate-title">
             <Icon name={ready ? "check" : "bolt"} size={14} />
             {ready ? "覆盖门禁已满足" : `覆盖门禁未满足：${missing.map((x: string) => SEM_LABEL[x] || x).join("、")}`}
           </div>
-          <div className="muted" style={{ fontSize: 12 }}>
+          <div className="muted text-sm">
             workflow：{cov.workflow || "—"} · 重复请求 / 已知入口
           </div>
         </div>
       </Card>
 
       <Card title="端点 × 维度热力矩阵"
-            extra={<span className="muted" style={{ fontSize: 12 }}>
+            extra={<span className="muted text-sm">
               {cov.matrix_total ?? heatRows.length} 个已测入口 · 显示前 {heatRows.length} 行
             </span>}>
         {heatRows.length === 0 ? (
-          <div className="muted" style={{ fontSize: 12 }}>暂无逐端点矩阵（尚未产生 exchanges）</div>
+          <div className="muted text-sm">暂无逐端点矩阵（尚未产生 exchanges）</div>
         ) : (
-          <div className="cov-heat-wrap">
+          <TableWrap className="cov-heat-wrap" label="端点维度热力矩阵">
             <table className="cov-heat">
               <thead>
                 <tr>
@@ -104,7 +101,7 @@ export default function CoveragePanel({ id }: { id: string }) {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableWrap>
         )}
         <div className="cov-heat-legend muted">
           <span><i className="cov-cell on" /> 已测该维度</span>
@@ -114,7 +111,7 @@ export default function CoveragePanel({ id }: { id: string }) {
       </Card>
 
       <div className="grid-2">
-        <Card title="HTTP 维度" extra={<span className="muted" style={{ fontSize: 12 }}>按已测入口统计</span>}>
+        <Card title="HTTP 维度" extra={<span className="muted text-sm">按已测入口统计</span>}>
           <div className="cov-dims">
             {DIM_ORDER.map((d) => {
               const n = Number(dims[d] || 0);
@@ -129,7 +126,7 @@ export default function CoveragePanel({ id }: { id: string }) {
             })}
           </div>
         </Card>
-        <Card title="语义工具覆盖" extra={<span className="muted" style={{ fontSize: 12 }}>实际 tool_runs 计数</span>}>
+        <Card title="语义工具覆盖" extra={<span className="muted text-sm">实际 tool_runs 计数</span>}>
           <div className="cov-sem">
             {Object.entries(SEM_LABEL).map(([k, label]) => (
               <div key={k} className={`cov-sem-item ${Number(semantic[k] || 0) > 0 ? "used" : ""}`}>

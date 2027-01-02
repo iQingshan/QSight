@@ -23,6 +23,7 @@ const COLOR: Record<string, string> = {
   context: "#5f7690", host: "#b3a6ff", service: "#7aa7ff", endpoint: "#5cc8ff",
   parameter: "#8aa7c7", object: "#ffb86b", identity: "#59e0b0",
 };
+const COLOR_FALLBACK = COLOR.evidence;
 const LABEL: Record<string, string> = {
   goal: "目标", hypothesis: "假设", intent: "意图", fact: "事实", finding: "发现",
   proof: "证明", proof_gap: "证明缺口", impact: "影响", evidence: "证据", context: "上下文",
@@ -52,27 +53,27 @@ function Layout({ data, lens, onPick, zoom = 1, query = "" }: { data: AnyObj; le
     <div className="tg-canvas-scroll">
       <svg className="tg-canvas" viewBox={`0 0 ${width / zoom} ${height / zoom}`} style={{ minWidth: width * zoom, height: height * zoom }}>
         <defs>
-          <radialGradient id="tgGlow"><stop offset="0%" stopColor="#5cc8ff" stopOpacity=".28" /><stop offset="100%" stopColor="#5cc8ff" stopOpacity="0" /></radialGradient>
+          <radialGradient id="tgGlow"><stop offset="0%" stopColor="var(--accent)" stopOpacity=".28" /><stop offset="100%" stopColor="var(--accent)" stopOpacity="0" /></radialGradient>
         </defs>
-        {Array.from({ length: Math.ceil(width / 46) }).map((_, i) => <line key={`v${i}`} x1={i * 46} y1="0" x2={i * 46} y2={height} stroke="rgba(125,160,200,.055)" strokeWidth="1" />)}
-        {Array.from({ length: Math.ceil(height / 46) }).map((_, i) => <line key={`h${i}`} x1="0" y1={i * 46} x2={width} y2={i * 46} stroke="rgba(125,160,200,.055)" strokeWidth="1" />)}
-        {cols.map((k, i) => <text key={k} x={padX + i * colW + 8} y="22" className="tg-col-label" fill={COLOR[k] || "#8aa7c7"}>{LABEL[k] || k} · {groups[k].length}</text>)}
+        {Array.from({ length: Math.ceil(width / 46) }).map((_, i) => <line key={`v${i}`} x1={i * 46} y1="0" x2={i * 46} y2={height} stroke="var(--tg-grid)" strokeWidth="1" />)}
+        {Array.from({ length: Math.ceil(height / 46) }).map((_, i) => <line key={`h${i}`} x1="0" y1={i * 46} x2={width} y2={i * 46} stroke="var(--tg-grid)" strokeWidth="1" />)}
+        {cols.map((k, i) => <text key={k} x={padX + i * colW + 8} y="22" className="tg-col-label" fill={COLOR[k] || COLOR_FALLBACK}>{LABEL[k] || k} · {groups[k].length}</text>)}
         {edges.map((e, i) => {
           const a = pos[e.source], b = pos[e.target];
           if (!a || !b) return null;
           const mx = (a[0] + b[0]) / 2;
           return <path key={i} d={`M ${a[0]} ${a[1]} C ${mx} ${a[1]}, ${mx} ${b[1]}, ${b[0]} ${b[1]}`}
-            fill="none" stroke="rgba(125,175,225,.23)" strokeWidth="1" />;
+            fill="none" stroke="var(--tg-edge)" strokeWidth="1" />;
         })}
         {cols.map((k) => groups[k].map((n) => {
-          const p = pos[n.id]; const c = COLOR[n.kind] || "#8aa7c7";
+          const p = pos[n.id]; const c = COLOR[n.kind] || COLOR_FALLBACK;
           const hit = !!query && String(n.label || "").toLowerCase().includes(query.toLowerCase());
           const dim = !!query && !hit;
           return (
             <g key={n.id} transform={`translate(${p[0]},${p[1]})`} className="tg-node" style={{ opacity: dim ? .2 : 1 }} onClick={() => onPick(n)}>
-              <rect x="-84" y="-15" width="168" height="30" rx="8" fill="rgba(10,17,29,.94)" stroke={hit ? "#5cc8ff" : c + "55"} strokeWidth={hit ? 1.8 : 1} />
+              <rect x="-84" y="-15" width="168" height="30" rx="8" fill="var(--tg-node-bg)" stroke={hit ? "var(--accent)" : c + "55"} strokeWidth={hit ? 1.8 : 1} />
               <circle cx="-72" cy="0" r="3.5" fill={c} />
-              <text x="-62" y="4" fill="#dce8f8" fontSize="10.5" className="tg-node-text">{String(n.label || "").slice(0, 25)}</text>
+              <text x="-62" y="4" fill="var(--tg-text)" className="tg-node-text text-2xs">{String(n.label || "").slice(0, 25)}</text>
             </g>
           );
         }))}
@@ -123,7 +124,7 @@ export default function ThreeGraphWorkspace({ taskId, onOpenTab }: { taskId: str
       </div>
       <div className="tg-legend">
         {Object.entries(kinds).map(([k, v]) => (
-          <span key={k}><i style={{ background: COLOR[k] || "#8aa7c7" }} />{LABEL[k] || k} <b>{v}</b></span>
+          <span key={k}><i style={{ background: COLOR[k] || COLOR_FALLBACK }} />{LABEL[k] || k} <b>{v}</b></span>
         ))}
         {lens === "evidence" && <span className="tg-hint">悬停/点击节点查看证据 · 证据图回答“证明了什么、影响什么”</span>}
       </div>
@@ -135,7 +136,7 @@ export default function ThreeGraphWorkspace({ taskId, onOpenTab }: { taskId: str
         <aside className={`tg-side ${pick ? "open" : ""}`}>
           {pick ? (
             <>
-              <div className="tg-side-kind" style={{ color: COLOR[pick.kind] || "#8aa7c7" }}>{LABEL[pick.kind] || pick.kind} · {String(pick.id)}</div>
+              <div className="tg-side-kind" style={{ color: COLOR[pick.kind] || COLOR_FALLBACK }}>{LABEL[pick.kind] || pick.kind} · {String(pick.id)}</div>
               <h3>{pick.label}</h3>
               <div className="tg-side-meta">
                 {pick.state && <span>{INTENT_STATE_LABEL[String(pick.state)] || pick.state}</span>}

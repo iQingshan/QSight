@@ -21,12 +21,11 @@ export default function VirtualList<T>({ items, rowHeight = 38, height = 520, ov
   useEffect(() => { setScrollTop(0); if (ref.current) ref.current.scrollTop = 0; }, [items.length]);
 
   return (
-    <div ref={ref} className={`vlist ${className}`} style={{ height, overflowY: "auto" }}
+    <div ref={ref} className={`vlist ${className} u-overflow-y-auto`} style={{ height }}
          onScroll={(e) => setScrollTop((e.target as HTMLDivElement).scrollTop)}>
-      <div style={{ height: total, position: "relative" }}>
+      <div className="u-position-relative" style={{ height: total }}>
         {items.slice(start, end).map((item, j) => (
-          <div key={start + j} style={{ position: "absolute", top: (start + j) * rowHeight,
-            left: 0, right: 0, height: rowHeight }}>
+          <div className="u-position-absolute u-left-0px u-right-0px" key={start + j} style={{ top: (start + j) * rowHeight, height: rowHeight }}>
             {render(item, start + j)}
           </div>
         ))}

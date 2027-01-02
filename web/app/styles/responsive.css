@@ -1,0 +1,222 @@
+/* Responsive overrides (width breakpoints 1220 / 1024 / 860 / 640). */
+@media (max-width: 860px) {
+
+}
+@media (max-width: 1024px) {
+  .grid-3 { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 860px) {
+  .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  .layout { grid-template-columns: 1fr; }
+  .sidebar { display: none; }
+}
+@media (max-width: 640px) {
+  .grid2 { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .graph-peek { width: calc(100% - 24px); max-height: 46%; }
+}
+@media (max-width: 640px) {
+  .kv2-row { grid-template-columns: 1fr; gap: 2px; }
+}
+@media (max-width: 860px) {
+  .hero2 { grid-template-columns: 1fr; gap: 18px; padding: 20px; }
+}
+@media (max-width: 1220px) {
+  .kpi-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 860px) {
+  .dash-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 1024px) {
+  .goalbar { flex-direction: column; }
+  .goalbar-side { grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
+  .cov-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; }
+  .sidebar { display: none; }
+  .main { padding: 0 14px 36px; }
+  .topbar { margin: 0 -14px 14px; padding: 0 14px; height: 52px; }
+  .topbar-tag { display: none; }
+  .goalbar-side, .cov-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cov-sem { grid-template-columns: 1fr; }
+  .card { border-radius: 13px; padding: 14px; }
+  .task-toolbar { align-items: stretch; }
+  .task-search { min-width: 100%; }
+  .task-count { margin-left: 0; }
+}
+@media (max-width: 860px) {
+  .task-toolbar .task-count { margin-left: 0; }
+  .task-pager { margin-left: auto; }
+}
+@media (max-width: 860px) {
+  .cov-heat-path { max-width: 150px; }
+}
+@media (max-width: 860px) {
+  .nav-toggle { display: inline-flex; }
+  .sidebar {
+    display: flex; position: fixed; z-index: 80; left: 0; top: 0; bottom: 0;
+    width: 264px; height: 100vh; transform: translateX(-105%);
+    transition: transform .2s ease; box-shadow: 20px 0 50px -22px rgba(2, 8, 20, .55);
+  }
+  .sidebar.open { transform: translateX(0); }
+  .sidebar-mask {
+    display: block; position: fixed; inset: 0; z-index: 70;
+    background: rgba(3, 10, 22, .46); backdrop-filter: blur(2px);
+  }
+  .topbar-left strong {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 42vw;
+  }
+  .goalbar { padding: 14px; }
+}
+@media (max-width: 1024px) {
+  .main { padding-left: 18px; padding-right: 18px; }
+  .topbar { margin-left: -18px; margin-right: -18px; padding-left: 18px; padding-right: 18px; }
+  .chat-wrap { grid-template-columns: 200px minmax(0, 1fr); gap: 12px; }
+}
+@media (max-height: 860px) and (min-width: 1025px) {
+  .sidebar { padding-top: 14px; padding-bottom: 10px; gap: 2px; }
+  .brand { padding-bottom: 10px; }
+  .nav-group { margin-top: 4px; }
+  .nav-group-title { padding-bottom: 3px; }
+  .nav-item { padding-top: 7px; padding-bottom: 7px; }
+  .sidebar-foot { gap: 6px; padding-top: 8px; }
+  .sidebar-foot .agent-card { padding: 8px 10px; }
+  .sidebar-foot .agent-card .row { margin-top: 3px; }
+  .main-content { padding-top: 16px; }
+  .topbar { height: 52px; margin-bottom: 12px; }
+  .page-head { margin-bottom: 12px; }
+  .chat-wrap { height: calc(100dvh - 150px); }
+}
+@media (max-height: 700px) and (min-width: 1025px) {
+  .chat-wrap { height: calc(100dvh - 140px); min-height: 320px; }
+  .page-head .sub { display: none; }
+  .sidebar-foot .agent-card { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
+}
+@media (max-width: 1024px) {
+  .sight-grid { grid-template-columns: 1fr; }
+  .sight-finding-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .sight-hero { padding: 22px 20px; }
+  .sight-metrics { gap: 20px; }
+  .sight-finding-grid { grid-template-columns: 1fr; }
+  .sight-feed-row div { display: block; }
+  .sight-feed-row small { display: block; }
+}
+@media (max-width: 860px) {
+  .tg-body { grid-template-columns: 1fr; }
+  .tg-side { order: 2; min-height: 0; }
+  .tg-hint { display: none; }
+}
+@media (max-width: 860px) {
+  .workspace-shell { grid-template-columns: minmax(0, 1fr); row-gap: 14px; }
+  .workspace-resizer { display: none; }
+  .workspace-shell > .card:first-child { min-height: 0; max-height: 360px; }
+  .workspace-shell > .card:last-child { min-height: 420px; }
+  .workspace-shell > .card:last-child pre { min-height: 300px; }
+}
+@media (max-width: 860px) {
+  .main.main-chat { padding-left: 12px; padding-right: 12px; }
+  .main.main-chat .chat-page > .page-head .sub { display: none; }
+}
+@media (max-width: 640px) {
+  .main.main-chat .chat-wrap {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 8px;
+  }
+  .main.main-chat .chat-sessions-card {
+    max-height: 128px;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    padding: 10px 12px;
+  }
+  .main.main-chat .chat-sessions-card .card-head { flex: 0 0 auto; margin-bottom: 6px; }
+  .main.main-chat .chat-sessions-card .chat-sessions { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  .main.main-chat .chat-panel { height: 100%; min-height: 0; }
+}
+@media (max-width: 640px) {
+  .settings-layout { grid-template-columns: minmax(0, 1fr); min-width: 0; }
+  .settings-layout > * { min-width: 0; max-width: 100%; }
+  .settings-layout .stack { min-width: 0; width: 100%; }
+  .settings-nav {
+    position: static;
+    flex-direction: row;
+    overflow-x: auto;
+    gap: 4px;
+    padding-bottom: 4px;
+    scrollbar-width: none;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .settings-nav::-webkit-scrollbar { display: none; }
+  .settings-nav .item { flex: 0 0 auto; white-space: nowrap; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .qb-spin { animation: none; }
+}
+@media (max-width: 1024px) {
+  .qb-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .qb-q-head { flex-wrap: wrap; }
+  .qb-q-side { flex-direction: row; align-items: center; }
+  .qb-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .qb-filter { flex-wrap: wrap; }
+}
+@media (max-width: 860px) {
+  .vc-row { flex-direction: column; }
+  .vc-row-side {
+    width: 100%; max-width: none; min-width: 0;
+    flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    padding: 8px 0 0; border-left: none; border-top: 1px dashed var(--line);
+  }
+  .vc-search { flex: 1 1 100%; min-width: 0; }
+  .vc-filters { width: 100%; }
+  .vc-filters select { flex: 1 1 auto; max-width: none; }
+  .vc-filters .vc-task-select { max-width: none; }
+  .vc-card-extra { display: none; }
+}
+@media (max-width: 640px) {
+  .vc-auto-chip { display: none; }
+  .vc-pager { justify-content: center; }
+  .vc-page-info { width: 100%; text-align: center; }
+}
+@media (max-width: 860px) {
+  .page-head-main { flex-basis: 100%; }
+  .page-head-actions { width: 100%; margin-left: 0; }
+}
+@media (max-width: 640px) {
+  .page-head { align-items: flex-start; }
+  .page-head-title { gap: 8px; }
+  .dialog { padding: 16px; }
+  .hero2 { padding: 22px 20px; gap: 16px; }
+  .hero2-lead { margin-bottom: 16px; }
+}
+@media (max-width: 1024px) {
+  .sight-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 860px) {
+  .main.main-chat .topbar { margin-left: -12px; margin-right: -12px; }
+}
+@media (max-width: 640px) {
+  .task-steer-row, .task-continue-row { width: 100%; }
+  .task-continue-row { flex-wrap: wrap; }
+  .task-steer-row > input, .task-continue-row > input {
+    flex: 1 1 100%; width: 100%; max-width: 100%; min-width: 0;
+  }
+  .stat-grid, .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .stat { padding: 12px 13px; }
+  .stat .v { font-size: var(--fs-lg); }
+}

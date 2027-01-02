@@ -1,8 +1,19 @@
 "use client";
 import { useEffect, useState } from "react";
 import DataPage from "@/components/pages/DataPage";
-import { Field, KV, useToast } from "@/components/ui";
+import { Field, KV, useConfirm, useToast } from "@/components/ui";
 import { api } from "@/lib/api";
+
+/** 通知 DataPage 重新调用 loader，替代整页 reload。 */
+function refreshSkills() {
+  window.dispatchEvent(new Event("qsight:refresh"));
+}
+
+/** 关闭 DataPage 详情抽屉（它监听 Esc）并刷新列表，用于删除后。 */
+function closeDrawerAndRefresh() {
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  refreshSkills();
+}
 
 /** 技能包：列表 → 抽屉显示 SKILL.md 全文（原始数据）→ 可直接编辑保存。 */
 export default function Page() {
@@ -50,7 +61,7 @@ function SkillCreate({ onDone }: { onDone: () => void }) {
       push("ok", `已创建 skills/${r.name}`);
       onDone();
       setForm({ name: "", description: "", body: "" });
-      window.location.reload();
+      refreshSkills();
     } catch (e) { push("err", String(e)); }
     finally { setBusy(false); }
   };
@@ -69,7 +80,7 @@ function SkillCreate({ onDone }: { onDone: () => void }) {
 
       <div className="form-section">内容</div>
       <Field label="正文（可选，默认给骨架）">
-        <textarea style={{ minHeight: 280, fontFamily: "monospace", fontSize: 12 }}
+        <textarea className="text-sm u-min-height-280px u-font-family-monospace"
                   value={form.body} placeholder="# 适用场景&#10;&#10;## 步骤"
                   onChange={(e) => setForm({ ...form, body: e.target.value })} />
       </Field>
@@ -92,6 +103,7 @@ function SkillDetail({ row }: { row: any }) {
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState("");
   const { push } = useToast();
+  const { ask: askConfirm, dialog: confirmDialog } = useConfirm();
 
   useEffect(() => {
     api.skillFiles(row.name).then((r) => setFiles(r.items || [])).catch(() => {});
@@ -113,13 +125,19 @@ function SkillDetail({ row }: { row: any }) {
     } catch (e) { push("err", String(e)); }
   };
 
-  const del = async () => {
-    if (!confirm(`删除技能 ${row.name}？该目录会被移除`)) return;
-    try {
-      await api.deleteSkill(row.name);
-      push("ok", "已删除");
-      window.location.reload();
-    } catch (e) { push("err", String(e)); }
+  const del = () => {
+    askConfirm({
+      title: `删除技能 ${row.name}？`,
+      body: "该技能目录会被整体移除，不可恢复。",
+      confirmLabel: "删除",
+      onConfirm: async () => {
+        try {
+          await api.deleteSkill(row.name);
+          push("ok", "已删除");
+          closeDrawerAndRefresh();
+        } catch (e) { push("err", String(e)); }
+      },
+    });
   };
 
   const save = async () => {
@@ -151,7 +169,7 @@ function SkillDetail({ row }: { row: any }) {
         <div className="chip-grid">
           {files.map((f) => (
             <button key={f.path} type="button"
-                    className={`btn ghost ${curFile === f.path ? "active" : ""}`}
+                    className={`button ghost ${curFile === f.path ? "active" : ""}`}
                     onClick={() => openFile(f.path)}
                     title={`${f.size} 字节`}>
               {f.path}
@@ -163,29 +181,30 @@ function SkillDetail({ row }: { row: any }) {
       <div className="card">
         <div className="card-title">
           {curFile} 原文
-          <span className="muted" style={{ fontSize: 11, marginLeft: 8 }}>
+          <span className="muted text-xs u-margin-left-8px" >
             {meta?.size ? `${meta.size} 字节` : ""}{saved ? ` · 上次保存 ${saved}` : ""}
           </span>
         </div>
         <textarea
-          className="input"
-          style={{ width: "100%", minHeight: 460, fontFamily: "monospace", fontSize: 12 }}
+          className="text-sm u-width-100 u-min-height-460px u-font-family-monospace"
+
           value={text}
           onChange={(e) => setText(e.target.value)}
         />
-        <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+        <div className="flex gap-8 mt-10">
           <button type="button" className="primary" onClick={save} disabled={busy}>
             {busy ? "保存中…" : `保存 ${curFile}`}
           </button>
-          <button type="button" className="btn ghost" onClick={async () => {
+          <button type="button" className="ghost" onClick={async () => {
             try {
               await api.saveSkillMeta(row.name, { always: true });
               push("ok", "已标记为常驻（每个意图都会注入）");
             } catch (e) { push("err", String(e)); }
           }}>标记为常驻</button>
-          <button type="button" className="btn ghost" onClick={del}>删除整个技能</button>
+          <button type="button" className="ghost" onClick={del}>删除整个技能</button>
         </div>
       </div>
+      {confirmDialog}
     </>
   );
 }

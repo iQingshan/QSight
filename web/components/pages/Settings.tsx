@@ -5,7 +5,7 @@ import { api } from "@/lib/api";
 import type { Agent, Knowledge } from "@/lib/api";
 import type { SettingsTab } from "@/lib/settings-api";
 import SettingsSchemaPanel from "@/components/settings/SettingsSchemaPanel";
-import { Card, Empty, Icon, absTime, useToast } from "@/components/ui";
+import { Card, CodeBlock, Empty, Icon, PageHeader, TableWrap, absTime, useToast } from "@/components/ui";
 
 type Tab = "models" | SettingsTab | "update" | "system";
 /** security / runtime / oast 三个 tab 由 schema 驱动（SettingsSchemaPanel）。 */
@@ -69,30 +69,27 @@ export default function Settings() {
 
   return (
     <div>
-      <div className="page-head">
-        <div>
-          <h1>设置</h1>
-          <div className="sub">默认只显示常用项；高级项按需展开。保存后热加载并写回 .env。</div>
-        </div>
-      </div>
+      <PageHeader title="设置"
+        subtitle="默认只显示常用项；高级项按需展开。保存后热加载并写回 .env。" />
 
       <div className="settings-layout">
-        <div className="settings-nav">
+        <nav className="settings-nav" aria-label="设置分组">
           {TABS.map((t) => (
-            <div key={t.key} className={`item ${tab === t.key ? "active" : ""}`} onClick={() => selectTab(t.key)}>
-              <span className="row" style={{ gap: 6, justifyContent: "space-between" }}>
+            <button key={t.key} type="button" aria-current={tab === t.key ? "page" : undefined}
+                    className={`item ${tab === t.key ? "active" : ""}`} onClick={() => selectTab(t.key)}>
+              <span className="row u-gap-6px justify-between" >
                 <span>{t.label}</span>
                 {isSchemaTab(t.key) && dirtyTabs[t.key] ? (
-                  <span
+                  <span className="u-width-7px u-height-7px u-border-radius-50 u-background-var-warn u-display-inline-block u-flex-0-0-auto"
                     title="有未保存的修改"
                     aria-label="有未保存的修改"
-                    style={{ width: 7, height: 7, borderRadius: "50%", background: "var(--warn)", display: "inline-block", flex: "0 0 auto" }}
+
                   />
                 ) : null}
               </span>
-            </div>
+            </button>
           ))}
-        </div>
+        </nav>
 
         <div className="stack">
           {tab === "models" && <ModelsPanel profiles={profiles} onSaved={load} />}
@@ -111,13 +108,13 @@ export default function Settings() {
                 ))}
               </div>
               <div className="divider" />
-              <div className="row" style={{ justifyContent: "space-between" }}>
-                <span className="muted" style={{ fontSize: 12 }}>最近审计</span>
-                <a className="btn ghost" href="/api/audit" target="_blank" rel="noreferrer">导出 JSON</a>
+              <div className="row justify-between" >
+                <span className="muted text-sm" >最近审计</span>
+                <a className="button ghost" href="/api/audit" target="_blank" rel="noreferrer">导出 JSON</a>
               </div>
-              <div style={{ marginTop: 8 }}>
+              <div className="u-margin-top-8px" >
                 {audit.map((a) => (
-                  <div key={a.id} className="row" style={{ justifyContent: "space-between", padding: "5px 0", borderBottom: "1px solid var(--line)" }}>
+                  <div key={a.id} className="row justify-between u-padding-5px-0 u-border-bottom-1px-solid-var-line" >
                     <span className="mono muted">{absTime(a.ts)}</span>
                     <span className="mono">{a.action}</span>
                   </div>
@@ -160,16 +157,16 @@ function AgentsPanel({ agents, profiles, onSaved }: { agents: Agent[]; profiles:
   };
 
   return (
-    <div className="grid-2" style={{ alignItems: "start" }}>
+    <div className="grid-2 u-align-items-start" >
       <Card title="角色">
         <div className="stack">
           {agents.map((a) => (
             <div key={a.key} className={`chat-session ${sel === a.key ? "active" : ""}`} onClick={() => setSel(a.key)}>
-              <div className="row" style={{ justifyContent: "space-between" }}>
-                <span style={{ fontWeight: 600 }}>{a.name}</span>
+              <div className="row justify-between" >
+                <span className="fw-600" >{a.name}</span>
                 <span className="chip">{a.key}</span>
               </div>
-              <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>
+              <div className="muted text-sm u-margin-top-3px" >
                 {a.tools.length} 个工具 · 最多 {a.max_steps} 步 · {a.enabled ? "启用" : "停用"}
               </div>
             </div>
@@ -178,24 +175,24 @@ function AgentsPanel({ agents, profiles, onSaved }: { agents: Agent[]; profiles:
       </Card>
 
       {draft ? (
-        <Card title={`编辑：${draft.name}`} extra={<div className="row" style={{ gap: 8 }}>
+        <Card title={`编辑：${draft.name}`} extra={<div className="row u-gap-8px" >
           <button className="ghost" onClick={reset}>恢复默认</button>
           <button className="primary" onClick={save}><Icon name="check" size={14} /> 保存</button>
         </div>}>
           <div className="stack">
             <label className="field">
               <span className="label">系统提示词（留空则用内置模板）</span>
-              <textarea value={draft.prompt} style={{ minHeight: 170 }} onChange={(e) => setDraft({ ...draft, prompt: e.target.value })} />
+              <textarea className="u-min-height-170px" value={draft.prompt}  onChange={(e) => setDraft({ ...draft, prompt: e.target.value })} />
             </label>
             {draft.builtin_prompt && (
-              <details className="card" style={{ padding: 10 }}>
-                <summary style={{ cursor: "pointer", fontSize: 12.5 }}>查看内置提示词（当前留空时生效）</summary>
-                <pre className="mono" style={{ whiteSpace: "pre-wrap", maxHeight: 240, overflow: "auto", marginTop: 8, fontSize: 11.5, color: "var(--text-dim)" }}>{draft.builtin_prompt}</pre>
+              <details className="card u-padding-10px" >
+                <summary className="u-cursor-pointer text-base" >查看内置提示词（当前留空时生效）</summary>
+                <CodeBlock code={draft.builtin_prompt} copyable={false} />
               </details>
             )}
             <div className="field">
               <span className="label">可用工具（点选）</span>
-              <div className="row wrap" style={{ gap: 6 }}>
+              <div className="row wrap u-gap-6px" >
                 {TOOL_NAMES.map((t) => {
                   const on = draft.tools.includes(t);
                   return (
@@ -220,10 +217,10 @@ function AgentsPanel({ agents, profiles, onSaved }: { agents: Agent[]; profiles:
                 <input type="number" value={draft.max_steps} onChange={(e) => setDraft({ ...draft, max_steps: Number(e.target.value) })} />
               </label>
             </div>
-            <div className="row" style={{ justifyContent: "space-between" }}>
-              <span className="muted" style={{ fontSize: 12 }}>温度 {draft.temperature}</span>
-              <input type="range" min={0} max={1} step={0.1} value={draft.temperature}
-                onChange={(e) => setDraft({ ...draft, temperature: Number(e.target.value) })} style={{ width: 180 }} />
+            <div className="row justify-between" >
+              <span className="muted text-sm" >温度 {draft.temperature}</span>
+              <input className="u-width-180px" type="range" min={0} max={1} step={0.1} value={draft.temperature}
+                onChange={(e) => setDraft({ ...draft, temperature: Number(e.target.value) })}  />
             </div>
           </div>
         </Card>
@@ -253,7 +250,7 @@ function UpdatePanel() {
 
   return (
     <>
-      <Card title="系统更新" extra={<button type="button" className="btn ghost" onClick={check} disabled={busy}>
+      <Card title="系统更新" extra={<button type="button" className="ghost" onClick={check} disabled={busy}>
         {busy ? "检查中…" : "检查更新"}</button>}>
         {info ? (
           <div className="kv">
@@ -262,20 +259,18 @@ function UpdatePanel() {
             <span>状态</span><b>{info.update_available ? "有可用更新" : "已是最新"}</b>
             {info.channel ? <><span>通道</span><b>{info.channel}</b></> : null}
           </div>
-        ) : <div className="muted" style={{ fontSize: 13 }}>{msg || "检查中…"}</div>}
+        ) : <div className="muted text-base" >{msg || "检查中…"}</div>}
         {info?.notes ? (
-          <pre className="scroll-y" style={{ maxHeight: 260, whiteSpace: "pre-wrap", fontSize: 12, marginTop: 10 }}>
-{String(info.notes).slice(0, 4000)}
-          </pre>
+          <CodeBlock code={String(info.notes).slice(0, 4000)} copyable={false} />
         ) : null}
       </Card>
 
       <Card title="更新设置">
-        <div className="muted" style={{ fontSize: 13, lineHeight: 1.8 }}>
+        <div className="muted text-base u-line-height-1-8" >
           更新会拉取最新代码并重启服务，正在跑的任务会被中断；建议在评测空档执行。
         </div>
-        <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-          <button type="button" className="btn ghost" onClick={async () => {
+        <div className="flex u-gap-8px u-margin-top-10px" >
+          <button type="button" className="ghost" onClick={async () => {
             try { const r = await api.updateSettings(); push("ok", "已读取更新配置"); setInfo(r); }
             catch (e) { push("err", String(e)); }
           }}>读取更新配置</button>
@@ -330,7 +325,7 @@ function ModelsPanel({ profiles, onSaved }: { profiles: Record<string, unknown>[
   return (
     <>
       <Card title="当前生效"
-            extra={<button type="button" className="btn ghost" onClick={runTest} disabled={busy}>
+            extra={<button type="button" className="ghost" onClick={runTest} disabled={busy}>
               {busy ? "测试中…" : "测试连通"}</button>}>
         {info?.current ? (
           <div className="kv">
@@ -342,9 +337,9 @@ function ModelsPanel({ profiles, onSaved }: { profiles: Record<string, unknown>[
             <span>API Key</span><b>{info.current.has_key ? "已配置" : "未配置"}</b>
             <span>来源</span><b>{eff?.source || "-"}</b>
           </div>
-        ) : <div className="muted" style={{ fontSize: 13 }}>读取中…</div>}
+        ) : <div className="muted text-base" >读取中…</div>}
         {test ? (
-          <div className={`banner ${test.ok ? "" : "err"}`} style={{ marginTop: 10 }}>
+          <div className={`banner ${test.ok ? "" : "err"} u-margin-top-10px`} >
             {test.ok ? `连通正常 · ${test.latency_ms}ms · 回复：${(test.reply || "").slice(0, 60)}`
                      : `失败：${test.error || "未知错误"}`}
           </div>
@@ -353,26 +348,28 @@ function ModelsPanel({ profiles, onSaved }: { profiles: Record<string, unknown>[
 
       <Card title={`已配置模型（${(info?.profiles || profiles || []).length}）`}>
         {(info?.profiles || profiles || []).length === 0 ? (
-          <div className="muted" style={{ fontSize: 13 }}>还没有档案，只有环境变量里的默认模型。在下面添加。</div>
+          <div className="muted text-base" >还没有档案，只有环境变量里的默认模型。在下面添加。</div>
         ) : (
+          <TableWrap label="已配置模型">
           <table className="table">
             <thead><tr><th>名称</th><th>Provider</th><th>模型</th><th>角色</th><th>启用</th><th /></tr></thead>
             <tbody>
               {(info?.profiles || profiles || []).map((p: any) => (
                 <tr key={String(p.id ?? p.name)}>
                   <td className="cell-main">{p.name}</td>
-                  <td className="mono" style={{ fontSize: 12 }}>{p.provider}</td>
-                  <td className="mono" style={{ fontSize: 12 }}>{p.model}</td>
+                  <td className="mono text-sm" >{p.provider}</td>
+                  <td className="mono text-sm" >{p.model}</td>
                   <td><span className="chip">{p.role || "main"}</span></td>
                   <td><span className={`chip ${p.enabled ? "chip-ok" : "chip-muted"}`}>{p.enabled ? "是" : "否"}</span></td>
                   <td>
-                    <button type="button" className="btn ghost" disabled={busy}
+                    <button type="button" className="ghost" disabled={busy}
                             onClick={() => setDefault(p)}>设为默认</button>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+          </TableWrap>
         )}
       </Card>
 
@@ -381,7 +378,7 @@ function ModelsPanel({ profiles, onSaved }: { profiles: Record<string, unknown>[
           <label className="field"><span className="label">名称</span>
             <input value={form.name} placeholder="deepseek-flash" onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>
           <label className="field"><span className="label">Provider</span>
-            <select className="input" value={form.provider}
+            <select value={form.provider}
                     onChange={(e) => setForm({ ...form, provider: e.target.value })}>
               {["openai-compatible", "openai", "anthropic", "deepseek", "ollama", "azure"].map((x) => (
                 <option key={x} value={x}>{x}</option>
@@ -400,7 +397,7 @@ function ModelsPanel({ profiles, onSaved }: { profiles: Record<string, unknown>[
             <input type="password" value={form.api_key} placeholder="留空则沿用已有"
                    onChange={(e) => setForm({ ...form, api_key: e.target.value })} /></label>
         </div>
-        <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+        <div className="flex u-gap-8px u-margin-top-10px" >
           <button type="button" className="primary" onClick={save} disabled={busy}>
             <Icon name="plus" size={14} /> 添加
           </button>
@@ -438,11 +435,11 @@ function KnowledgePanel({ items, onChanged }: { items: Knowledge[]; onChanged: (
           <button onClick={search}><Icon name="search" size={14} /> 检索</button>
         </div>
         {hits && (
-          <div className="stack" style={{ marginTop: 10 }}>
+          <div className="stack u-margin-top-10px" >
             {hits.length === 0 ? <div className="muted">无命中</div> : hits.map((h) => (
               <div key={h.id} className="insight info">
-                <strong style={{ fontSize: 13 }}>{h.title}</strong>
-                <div className="muted" style={{ fontSize: 12, marginTop: 4, whiteSpace: "pre-wrap" }}>{(h.body || "").slice(0, 300)}</div>
+                <strong className="text-base" >{h.title}</strong>
+                <div className="muted text-sm u-margin-top-4px pre-wrap" >{(h.body || "").slice(0, 300)}</div>
               </div>
             ))}
           </div>
@@ -453,7 +450,7 @@ function KnowledgePanel({ items, onChanged }: { items: Knowledge[]; onChanged: (
         <div className="stack">
           <input value={title} placeholder="标题：一句话结论" onChange={(e) => setTitle(e.target.value)} />
           <textarea value={body} placeholder="什么有效 / 什么无效 / 下次怎么做" onChange={(e) => setBody(e.target.value)} />
-          <div className="row" style={{ justifyContent: "flex-end" }}>
+          <div className="row justify-end" >
             <button className="primary" onClick={add}><Icon name="plus" size={14} /> 入库</button>
           </div>
         </div>
@@ -463,13 +460,13 @@ function KnowledgePanel({ items, onChanged }: { items: Knowledge[]; onChanged: (
         {items.length === 0 ? <Empty icon="search" title="还是空的" hint="任务结束会自动沉淀经验；也可以手动加。" /> : (
           <div className="stack">
             {items.map((k) => (
-              <div key={k.id} className="row" style={{ justifyContent: "space-between", alignItems: "flex-start", gap: 12, padding: "8px 0", borderBottom: "1px solid var(--line)" }}>
-                <div style={{ minWidth: 0 }}>
-                  <div className="row" style={{ gap: 8 }}>
+              <div key={k.id} className="row justify-between items-start u-gap-12px u-padding-8px-0 u-border-bottom-1px-solid-var-line" >
+                <div className="u-min-width-0px" >
+                  <div className="row u-gap-8px" >
                     <span className="chip">{k.kind}</span>
-                    <strong style={{ fontSize: 13 }}>{k.title}</strong>
+                    <strong className="text-base" >{k.title}</strong>
                   </div>
-                  <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>{(k.body || "").slice(0, 160)}</div>
+                  <div className="muted text-sm u-margin-top-4px" >{(k.body || "").slice(0, 160)}</div>
                 </div>
                 <button className="ghost icon" onClick={async () => { await api.deleteKnowledge(k.id); onChanged(); }} title="删除">
                   <Icon name="x" size={14} />

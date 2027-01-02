@@ -20,7 +20,20 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type { Finding, Task } from "@/lib/types";
-import { Card, Empty, Icon, StatusPill, absTime, parseTime, relTime } from "@/components/ui";
+import {
+  Card,
+  Empty,
+  Icon,
+  PageHeader,
+  SeverityBadge,
+  Stat,
+  StatGrid,
+  StatusPill,
+  Tabs,
+  absTime,
+  parseTime,
+  relTime,
+} from "@/components/ui";
 import { FindingDetail } from "@/components/Findings";
 import SidecarChat from "@/components/chat/SidecarChat";
 import {
@@ -449,47 +462,45 @@ export default function VulnCenter() {
 
   return (
     <div>
-      <div className="page-head">
-        <div>
-          <h1>漏洞</h1>
-          <div className="sub">
-            跨全部任务聚合漏洞：按严重级从高到低、同级最新优先。点开任意一行查看证据、复现步骤与原始数据包；
-            点「追问」直接进入该漏洞的旁路会话。
-          </div>
-        </div>
-        <div className="spacer" />
-        <span
-          className="chip chip-muted vc-auto-chip"
-          title={`页面可见时每 ${AUTO_REFRESH_MS / 1000} 秒自动刷新；切回标签页时也会补一次`}
-        >
-          <Icon name="activity" size={12} /> 自动刷新
-        </span>
-        <span className="muted vc-updated">
-          {lastLoaded ? `更新于 ${new Date(lastLoaded).toLocaleTimeString("zh-CN", { hour12: false })}` : ""}
-        </span>
-        <button
-          type="button"
-          className="ghost vc-refresh"
-          onClick={manualRefresh}
-          disabled={loading || refreshing}
-          aria-label="刷新漏洞列表"
-          title="立即刷新漏洞列表"
-        >
-          <Icon name="refresh" size={14} className={refreshing ? "vc-spin" : ""} />
-          {refreshing ? "刷新中…" : "刷新"}
-        </button>
-      </div>
+      <PageHeader
+        title="漏洞"
+        subtitle="跨全部任务聚合漏洞：按严重级从高到低、同级最新优先。点开任意一行查看证据、复现步骤与原始数据包；点「追问」直接进入该漏洞的旁路会话。"
+        actions={
+          <>
+            <span
+              className="chip chip-muted vc-auto-chip"
+              title={`页面可见时每 ${AUTO_REFRESH_MS / 1000} 秒自动刷新；切回标签页时也会补一次`}
+            >
+              <Icon name="activity" size={12} /> 自动刷新
+            </span>
+            <span className="muted vc-updated">
+              {lastLoaded ? `更新于 ${new Date(lastLoaded).toLocaleTimeString("zh-CN", { hour12: false })}` : ""}
+            </span>
+            <button
+              type="button"
+              className="ghost vc-refresh"
+              onClick={manualRefresh}
+              disabled={loading || refreshing}
+              aria-label="刷新漏洞列表"
+              title="立即刷新漏洞列表"
+            >
+              <Icon name="refresh" size={14} className={refreshing ? "vc-spin" : ""} />
+              {refreshing ? "刷新中…" : "刷新"}
+            </button>
+          </>
+        }
+      />
 
       {err && loadedOnce ? (
-        <div className="banner" role="alert" style={{ alignItems: "center", flexWrap: "wrap" }}>
+        <div className="banner items-center flex-wrap" role="alert" >
           <Icon name="x" size={15} />
-          <span style={{ flex: 1, minWidth: 180 }}>刷新失败，当前显示上次加载的结果：{err}</span>
+          <span className="flex-1 u-min-width-180px" >刷新失败，当前显示上次加载的结果：{err}</span>
           <button
             type="button"
-            className="ghost"
+            className="ghost flex-shrink-0"
             onClick={retry}
             disabled={loading || refreshing}
-            style={{ flexShrink: 0 }}
+
           >
             <Icon name="refresh" size={13} /> 重试
           </button>
@@ -497,17 +508,17 @@ export default function VulnCenter() {
       ) : null}
 
       {taskErr ? (
-        <div className="banner info" role="status" style={{ alignItems: "center", flexWrap: "wrap" }}>
+        <div className="banner info items-center flex-wrap" role="status" >
           <Icon name="tasks" size={15} />
-          <span style={{ flex: 1, minWidth: 180 }}>
+          <span className="flex-1 u-min-width-180px" >
             任务标题 / 状态暂时读取失败，当前仅按任务 ID 展示：{taskErr}
           </span>
           <button
             type="button"
-            className="ghost"
+            className="ghost flex-shrink-0"
             onClick={retry}
             disabled={loading || refreshing}
-            style={{ flexShrink: 0 }}
+
           >
             <Icon name="refresh" size={13} /> 重试
           </button>
@@ -519,34 +530,31 @@ export default function VulnCenter() {
           <div className="cards vc-cards" aria-hidden="true">
             {[0, 1, 2, 3].map((i) => (
               <Card key={i} className="stat">
-                <div className="skeleton" style={{ height: 12, width: "42%" }} />
-                <div className="skeleton" style={{ height: 26, width: "32%", marginTop: 12 }} />
-                <div className="skeleton" style={{ height: 10, width: "58%", marginTop: 10 }} />
+                <div className="skeleton u-height-12px u-width-42"  />
+                <div className="skeleton u-height-26px u-width-32 u-margin-top-12px"  />
+                <div className="skeleton u-height-10px u-width-58 u-margin-top-10px"  />
               </Card>
             ))}
           </div>
         ) : (
-          <div className="cards vc-cards" role="group" aria-label="漏洞统计">
-            <Card className="stat">
-              <div className="k"><Icon name="bug" size={15} /> 全部漏洞</div>
-              <div className="v num">{stats.total}</div>
-              <div className="d">已排除同根因合并项 · 跨 {stats.tasks} 个任务</div>
-            </Card>
-            <Card className="stat vc-stat-risk">
-              <div className="k"><Icon name="bolt" size={15} /> 严重 / 高危</div>
-              <div className="v num">{stats.criticalHigh}</div>
-              <div className="d">优先处置的高风险漏洞</div>
-            </Card>
-            <Card className="stat vc-stat-ok">
-              <div className="k"><Icon name="shield" size={15} /> 已确认</div>
-              <div className="v num">{stats.verified}</div>
-              <div className="d">独立复核通过</div>
-            </Card>
-            <Card className="stat">
-              <div className="k"><Icon name="tasks" size={15} /> 涉及任务</div>
-              <div className="v num">{stats.tasks}</div>
-              <div className="d">至少产出 1 条漏洞的任务</div>
-            </Card>
+          <div role="group" aria-label="漏洞统计">
+            <StatGrid className="mb-16">
+              <Stat
+                label="全部漏洞"
+                value={stats.total}
+                icon="bug"
+                hint={`已排除同根因合并项 · 跨 ${stats.tasks} 个任务`}
+              />
+              <Stat
+                label="严重 / 高危"
+                value={stats.criticalHigh}
+                icon="bolt"
+                tone="bad"
+                hint="优先处置的高风险漏洞"
+              />
+              <Stat label="已确认" value={stats.verified} icon="shield" tone="ok" hint="独立复核通过" />
+              <Stat label="涉及任务" value={stats.tasks} icon="tasks" hint="至少产出 1 条漏洞的任务" />
+            </StatGrid>
           </div>
         )
       ) : null}
@@ -677,7 +685,7 @@ export default function VulnCenter() {
                 title="暂无漏洞记录"
                 hint="worker 确证漏洞后会写入这里（含证据与数据包）；任务运行后刷新即可看到。"
                 action={
-                  <Link href="/tasks" className="btn">
+                  <Link href="/tasks" className="button">
                     <Icon name="tasks" size={13} /> 查看任务
                   </Link>
                 }
@@ -714,7 +722,7 @@ export default function VulnCenter() {
                             aria-controls={isOpen ? "vuln-drawer" : undefined}
                             aria-haspopup="dialog"
                           >
-                            <span className={`sev sev-${sev}`}>{SEV_LABEL[sev] || sev}</span>
+                            <SeverityBadge severity={sev}>{SEV_LABEL[sev] || sev}</SeverityBadge>
                             <span className="vc-row-body">
                               <span className="vc-row-head">
                                 <span className="fd-row-title" title={f.title}>{f.title || "（未命名漏洞）"}</span>
@@ -850,30 +858,18 @@ export default function VulnCenter() {
             aria-label={tab === "sidecar" ? "漏洞追问与后续利用" : "漏洞证据详情"}
           >
             <div className="drawer-head">
-              <div style={{ minWidth: 0 }}>
-                <div className="drawer-title" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <div className="u-min-width-0px" >
+                <div className="drawer-title flex items-center u-gap-10px flex-wrap" >
                   <span>{tab === "sidecar" ? "追问 / 后续利用" : "证据详情"}</span>
-                  <div className="tabs" role="tablist" aria-label="漏洞详情视图">
-                    {(["detail", "sidecar"] as const).map((t) => (
-                      <button
-                        key={t}
-                        type="button"
-                        role="tab"
-                        aria-selected={tab === t}
-                        className={`tab ${tab === t ? "active" : ""}`}
-                        onClick={() => setTab(t)}
-                        style={{
-                          border: "none",
-                          boxShadow: "none",
-                          background: tab === t ? "var(--surface)" : "transparent",
-                          height: "auto",
-                          cursor: "pointer",
-                        }}
-                      >
-                        {t === "detail" ? "证据详情" : "追问 / 后续利用"}
-                      </button>
-                    ))}
-                  </div>
+                  <Tabs
+                    ariaLabel="漏洞详情视图"
+                    value={tab}
+                    onChange={(k) => setTab(k as DrawerTab)}
+                    items={[
+                      { key: "detail", label: "证据详情" },
+                      { key: "sidecar", label: "追问 / 后续利用" },
+                    ]}
+                  />
                 </div>
                 <div className="drawer-sub">
                   {tab === "sidecar"

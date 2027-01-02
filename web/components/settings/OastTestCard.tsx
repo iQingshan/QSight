@@ -29,16 +29,11 @@ function Notice({ tone, children }: { tone: "info" | "warn" | "bad"; children: R
       ? { border: "var(--line)", background: "var(--warn-soft)", color: "var(--text-2)" }
       : { border: "var(--bad)", background: "var(--bad-soft)", color: "var(--bad)" };
   return (
-    <div style={{
-      marginTop: 8, padding: "8px 10px", borderRadius: 9,
-      border: `1px solid ${palette.border}`, background: palette.background,
-      color: palette.color, fontSize: 11.5, lineHeight: 1.65,
-      display: "flex", alignItems: "flex-start", gap: 7,
-    }}>
-      <span style={{ display: "inline-flex", marginTop: 2, flex: "0 0 auto" }}>
+    <div className="u-margin-top-8px u-padding-8px-10px u-border-radius-9px text-sm u-line-height-1-65 flex items-start u-gap-7px" style={{ border: `1px solid ${palette.border}`, background: palette.background, color: palette.color }}>
+      <span className="inline-flex u-margin-top-2px u-flex-0-0-auto" >
         <Icon name={tone === "info" ? "bolt" : tone === "warn" ? "refresh" : "x"} size={13} />
       </span>
-      <div style={{ minWidth: 0 }}>{children}</div>
+      <div className="u-min-width-0px" >{children}</div>
     </div>
   );
 }
@@ -105,7 +100,7 @@ export function OastTestCard({
       extra={(
         <button
           type="button"
-          className="btn ghost"
+          className="button ghost"
           onClick={run}
           disabled={busy || disabled}
           title="调用 POST /api/oast/test，测试当前已保存的 OAST 配置（不会保存草稿）"
@@ -114,24 +109,24 @@ export function OastTestCard({
         </button>
       )}
     >
-      <div style={{ fontSize: 12.5, color: "var(--text-2)", lineHeight: 1.7 }}>
+      <div className="text-base text-dim u-line-height-1-7" >
         测试当前<strong>已保存</strong>的 OAST 配置（不改动配置）：local 检查公网 preflight；
         relay 检查公网 preflight 与 relay API Key 鉴权；interactsh 检查依赖与注册。
       </div>
 
-      <div className="row wrap" style={{ gap: "4px 10px", marginTop: 8, alignItems: "center" }}>
-        <span className="muted" style={{ fontSize: 11.5 }}>当前生效 provider：</span>
+      <div className="row wrap u-gap-4px-10px u-margin-top-8px items-center" >
+        <span className="muted text-sm" >当前生效 provider：</span>
         <span className="chip">{savedProvider || "（未设置）"}</span>
         {providerSwitched ? (
           <>
-            <span className="muted" style={{ fontSize: 11.5 }}>草稿中已切换为：</span>
+            <span className="muted text-sm" >草稿中已切换为：</span>
             <span className="chip chip-warn">{draftProvider || "（未设置）"}</span>
-            <span className="muted" style={{ fontSize: 11.5 }}>（尚未保存）</span>
+            <span className="muted text-sm" >（尚未保存）</span>
           </>
         ) : null}
       </div>
 
-      <div className="hint" style={{ fontSize: 11.5, marginTop: 6, lineHeight: 1.65 }}>
+      <div className="hint text-sm u-margin-top-6px u-line-height-1-65" >
         切换 provider 或改动任何 OAST 字段后，请先保存、再重新测试连接；不同 provider 的检查项不同，
         切换 provider 后旧的测试结论不再适用。
       </div>
@@ -151,7 +146,7 @@ export function OastTestCard({
       {error ? (
         <Notice tone="bad">
           测试请求失败：{error}
-          <span className="muted" style={{ display: "block", marginTop: 2, fontSize: 11 }}>
+          <span className="muted u-display-block u-margin-top-2px text-xs" >
             请确认后端已提供 POST /api/oast/test（OAST 管理路由），或查看后端日志。
           </span>
         </Notice>
@@ -159,28 +154,21 @@ export function OastTestCard({
 
       {result ? (
         <>
-          <div style={{
-            display: "flex", alignItems: "flex-start", gap: 8, marginTop: 10,
-            padding: "10px 12px", borderRadius: 10,
-            border: `1px solid ${result.ok ? "var(--ok)" : "var(--bad)"}`,
-            background: result.ok ? "var(--ok-soft)" : "var(--bad-soft)",
-            color: result.ok ? "var(--ok)" : "var(--bad)",
-            fontSize: 12.5, lineHeight: 1.6,
-          }}>
-            <span style={{ display: "inline-flex", marginTop: 1, flex: "0 0 auto" }}>
+          <div className="flex items-start u-gap-8px u-margin-top-10px u-padding-10px-12px u-border-radius-10px text-base u-line-height-1-6" style={{ border: `1px solid ${result.ok ? "var(--ok)" : "var(--bad)"}`, background: result.ok ? "var(--ok-soft)" : "var(--bad-soft)", color: result.ok ? "var(--ok)" : "var(--bad)" }}>
+            <span className="inline-flex u-margin-top-1px u-flex-0-0-auto" >
               <Icon name={result.ok ? "check" : "x"} size={15} />
             </span>
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div className="row wrap" style={{ gap: 6, justifyContent: "space-between" }}>
-                <span style={{ fontWeight: 600 }}>
+            <div className="u-min-width-0px flex-1" >
+              <div className="row wrap u-gap-6px justify-between" >
+                <span className="fw-600" >
                   {result.ok ? "测试通过" : "测试失败"}
                   {result.provider ? ` · provider：${result.provider}` : ""}
                   {resultStale ? "（上次结果，可能已过期）" : ""}
                 </span>
-                {ranText ? <span className="muted" style={{ fontSize: 11, color: "var(--muted)" }}>测试于 {ranText}</span> : null}
+                {ranText ? <span className="muted text-xs text-muted" >测试于 {ranText}</span> : null}
               </div>
               {result.error ? (
-                <div style={{ marginTop: 4, fontSize: 12, color: "var(--bad)", wordBreak: "break-word", whiteSpace: "pre-wrap" }}>
+                <div className="u-margin-top-4px text-sm text-bad u-word-break-break-word pre-wrap" >
                   {result.error}
                 </div>
               ) : null}
@@ -188,35 +176,29 @@ export function OastTestCard({
           </div>
 
           {result.checks.length > 0 ? (
-            <div style={{ marginTop: 10 }}>
-              <div className="muted" style={{ fontSize: 11.5, marginBottom: 2 }}>
+            <div className="u-margin-top-10px" >
+              <div className="muted text-sm u-margin-bottom-2px" >
                 分项检查 · {passed}/{result.checks.length} 通过
               </div>
               {result.checks.map((c, i) => (
                 <div
                   key={`${c.name}-${i}`}
-                  className="row"
-                  style={{
-                    alignItems: "flex-start", gap: 8, padding: "8px 0",
-                    borderBottom: i === result.checks.length - 1 ? "none" : "1px solid var(--line)",
-                  }}
+                  className="row items-start u-gap-8px u-padding-8px-0"
+                  style={{ borderBottom: i === result.checks.length - 1 ? "none" : "1px solid var(--line)" }}
                 >
-                  <span style={{ color: c.ok ? "var(--ok)" : "var(--bad)", display: "inline-flex", marginTop: 2, flex: "0 0 auto" }}>
+                  <span className="inline-flex u-margin-top-2px u-flex-0-0-auto" style={{ color: c.ok ? "var(--ok)" : "var(--bad)" }}>
                     <Icon name={c.ok ? "check" : "x"} size={14} />
                   </span>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div className="row wrap" style={{ gap: 6, alignItems: "center" }}>
-                      <span style={{ fontSize: 13, fontWeight: 550 }}>{checkLabel(c.name)}</span>
+                  <div className="u-min-width-0px flex-1" >
+                    <div className="row wrap u-gap-6px items-center" >
+                      <span className="text-base u-font-weight-550" >{checkLabel(c.name)}</span>
                       {checkLabel(c.name) !== c.name ? (
-                        <span className="mono muted" style={{ fontSize: 11 }}>{c.name}</span>
+                        <span className="mono muted text-xs" >{c.name}</span>
                       ) : null}
                       <span className={`chip ${c.ok ? "chip-ok" : "chip-bad"}`}>{c.ok ? "通过" : "失败"}</span>
                     </div>
                     {c.detail ? (
-                      <div className="muted" style={{
-                        fontSize: 11.5, marginTop: 3, lineHeight: 1.65,
-                        whiteSpace: "pre-wrap", wordBreak: "break-word",
-                      }}>
+                      <div className="muted text-sm u-margin-top-3px u-line-height-1-65 pre-wrap u-word-break-break-word" >
                         {c.detail}
                       </div>
                     ) : null}
@@ -225,7 +207,7 @@ export function OastTestCard({
               ))}
             </div>
           ) : (
-            <div className="muted" style={{ fontSize: 11.5, marginTop: 8 }}>
+            <div className="muted text-sm u-margin-top-8px" >
               本次响应未包含分项检查结果（checks 为空）。
             </div>
           )}

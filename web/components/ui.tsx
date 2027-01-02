@@ -1,5 +1,5 @@
 "use client";
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
 /* ------------------------------------------------------------------ */
@@ -140,7 +140,7 @@ export function Empty({ icon = "search", title, hint, action }: {
       <div className="empty-icon"><Icon name={icon} size={22} /></div>
       <div className="empty-title">{title}</div>
       {hint && <div className="empty-hint">{hint}</div>}
-      {action && <div style={{ marginTop: 12 }}>{action}</div>}
+      {action && <div className="u-margin-top-12px" >{action}</div>}
     </div>
   );
 }
@@ -150,8 +150,8 @@ export function Sparkline({ values, height = 34 }: { values: number[]; height?: 
   const max = Math.max(1, ...values);
   const pts = values.map((v, i) => `${(i / Math.max(1, values.length - 1)) * w},${height - (v / max) * (height - 4) - 2}`);
   return (
-    <svg className="spark" viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none"
-         style={{ display: "block", width: "100%", height }}>
+    <svg className="spark u-display-block u-width-100" viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none"
+         style={{ height }}>
       <polyline points={pts.join(" ")} fill="none" stroke="currentColor" strokeWidth="2" />
     </svg>
   );
@@ -304,4 +304,257 @@ export function Mark({ text, raw }: { text: string; raw?: boolean }) {
     parts = next;
   });
   return <>{parts}</>;
+}
+
+/* ------------------------------------------------------------------ */
+/* D74 页面/布局共享原语                                               */
+/* ------------------------------------------------------------------ */
+export function PageHeader({ title, subtitle, meta, actions, className = "" }: {
+  title: ReactNode;
+  subtitle?: ReactNode;
+  meta?: ReactNode;
+  actions?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <header className={`page-head ${className}`}>
+      <div className="page-head-main">
+        <div className="page-head-title"><h1>{title}</h1>{meta}</div>
+        {subtitle ? <div className="sub">{subtitle}</div> : null}
+      </div>
+      {actions ? <div className="page-head-actions">{actions}</div> : null}
+    </header>
+  );
+}
+
+export function StatGrid({ children, className = "" }: { children: ReactNode; className?: string }) {
+  return <div className={`stat-grid ${className}`}>{children}</div>;
+}
+
+export function Stat({ label, value, hint, icon, accent, tone, className = "" }: {
+  label: ReactNode;
+  value: ReactNode;
+  hint?: ReactNode;
+  icon?: string;
+  accent?: boolean;
+  tone?: "ok" | "warn" | "bad" | "brand" | "accent";
+  className?: string;
+}) {
+  return (
+    <div className={`card stat ${accent ? "accent" : ""} ${tone ? `tone-${tone}` : ""} ${className}`}>
+      <div className="k">{icon ? <Icon name={icon} size={15} /> : null}{label}</div>
+      <div className="v num">{value}</div>
+      {hint ? <div className="d">{hint}</div> : null}
+    </div>
+  );
+}
+
+export function TableWrap({ children, label, className = "" }: {
+  children: ReactNode;
+  label?: string;
+  className?: string;
+}) {
+  return (
+    <div className={`table-wrap ${className}`} role={label ? "region" : undefined}
+         aria-label={label} tabIndex={0}>
+      {children}
+    </div>
+  );
+}
+
+export function Notice({ tone = "error", icon, children }: {
+  tone?: "error" | "info" | "success" | "warn";
+  icon?: string;
+  children: ReactNode;
+}) {
+  const cls = tone === "error" ? "banner" : tone === "info" ? "banner info"
+    : tone === "success" ? "banner ok" : "banner warn";
+  const ic = icon ?? (tone === "error" ? "x" : tone === "success" ? "check" : "bolt");
+  return (
+    <div className={cls} role={tone === "error" ? "alert" : "status"}>
+      <Icon name={ic} size={15} /> <span>{children}</span>
+    </div>
+  );
+}
+
+const SEVERITY_TONES: Record<string, string> = {
+  critical: "critical", high: "high", medium: "medium", low: "low", info: "info",
+};
+
+export function severityTone(severity: unknown): string {
+  return SEVERITY_TONES[String(severity ?? "").trim().toLowerCase()] || "info";
+}
+
+/** One theme-aware severity chip; replaces per-component hard-coded palettes. */
+export function SeverityBadge({ severity, children, className = "" }: {
+  severity?: string;
+  children?: ReactNode;
+  className?: string;
+}) {
+  const tone = severityTone(severity);
+  return (
+    <span className={`sev sev-${tone} ${className}`}>
+      {children ?? String(severity ?? "").toUpperCase()}
+    </span>
+  );
+}
+
+export type TabItem = { key: string; label: ReactNode; badge?: ReactNode; title?: string };
+
+/** Accessible tab strip (buttons + arrow key navigation). */
+export function Tabs({ items, value, onChange, ariaLabel, idBase, withPanels = false, className = "" }: {
+  items: TabItem[];
+  value: string;
+  onChange: (key: string) => void;
+  ariaLabel: string;
+  idBase?: string;
+  /** 仅当页面同时渲染了 id=`${idBase}-panel-${key}` 的 tabpanel 时开启；只给当前页签挂 aria-controls，避免悬空引用。 */
+  withPanels?: boolean;
+  className?: string;
+}) {
+  const autoId = useId();
+  const base = idBase || autoId;
+  const onKeyDown = (e: import("react").KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const keys = ["ArrowRight", "ArrowLeft", "Home", "End"];
+    if (!keys.includes(e.key)) return;
+    e.preventDefault();
+    let next = index;
+    if (e.key === "ArrowRight") next = (index + 1) % items.length;
+    if (e.key === "ArrowLeft") next = (index - 1 + items.length) % items.length;
+    if (e.key === "Home") next = 0;
+    if (e.key === "End") next = items.length - 1;
+    onChange(items[next].key);
+    const buttons = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    buttons?.[next]?.focus();
+  };
+  return (
+    <div className={`tabs ${className}`} role="tablist" aria-label={ariaLabel}>
+      {items.map((it, i) => {
+        const selected = it.key === value;
+        return (
+          <button key={it.key} type="button" role="tab" id={`${base}-tab-${it.key}`}
+                  aria-selected={selected} aria-controls={withPanels && selected ? `${base}-panel-${it.key}` : undefined}
+                  tabIndex={selected ? 0 : -1} className={`tab ${selected ? "active" : ""}`}
+                  onClick={() => onChange(it.key)} onKeyDown={(e) => onKeyDown(e, i)}
+                  title={it.title}>
+            {it.label}{it.badge}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function ConfirmDialog({ open, title, children, confirmLabel = "确认", cancelLabel = "取消",
+  danger = true, busy = false, onConfirm, onCancel }: {
+  open: boolean;
+  title: string;
+  children?: ReactNode;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  busy?: boolean;
+  onConfirm: () => void | Promise<void>;
+  onCancel: () => void;
+}) {
+  const titleId = useId();
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !busy) onCancel(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, busy, onCancel]);
+  if (!open) return null;
+  return (
+    <div className="dialog-mask" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onCancel(); }}>
+      <div className="dialog" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+        <h3 className="dialog-title" id={titleId}>{title}</h3>
+        {children ? <div className="dialog-body">{children}</div> : null}
+        <div className="dialog-actions">
+          <button type="button" className="ghost" onClick={onCancel} disabled={busy} autoFocus>{cancelLabel}</button>
+          <button type="button" className={danger ? "danger" : "primary"} onClick={() => void onConfirm()} disabled={busy}>
+            {busy ? "处理中…" : confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export type ConfirmOptions = {
+  title: string;
+  body?: ReactNode;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  onConfirm: () => void | Promise<void>;
+};
+
+/** Promise-free confirmation dialog helper: `const {ask, dialog} = useConfirm()`. */
+export function useConfirm() {
+  const [opts, setOpts] = useState<ConfirmOptions | null>(null);
+  const [busy, setBusy] = useState(false);
+  const ask = useCallback((o: ConfirmOptions) => setOpts(o), []);
+  const close = useCallback(() => { if (!busy) setOpts(null); }, [busy]);
+  const confirm = useCallback(async () => {
+    if (!opts) return;
+    setBusy(true);
+    try {
+      await opts.onConfirm();
+    } catch {
+      /* callers surface their own error toast */
+    } finally {
+      setBusy(false);
+      setOpts(null);
+    }
+  }, [opts]);
+  const dialog = (
+    <ConfirmDialog open={!!opts} title={opts?.title || ""} confirmLabel={opts?.confirmLabel}
+                   cancelLabel={opts?.cancelLabel} danger={opts?.danger !== false}
+                   busy={busy} onConfirm={confirm} onCancel={close}>
+      {opts?.body}
+    </ConfirmDialog>
+  );
+  return { ask, dialog, busy };
+}
+
+export function CodeBlock({ code, copyable = true, className = "" }: {
+  code: string;
+  copyable?: boolean;
+  className?: string;
+}) {
+  const { push } = useToast();
+  const copy = () => {
+    if (!navigator.clipboard) { push("err", "当前环境不支持复制"); return; }
+    navigator.clipboard.writeText(code).then(
+      () => push("ok", "已复制"),
+      () => push("err", "复制失败"),
+    );
+  };
+  return (
+    <div className={`code-wrap ${className}`}>
+      {copyable ? (
+        <button type="button" className="code-copy" onClick={copy}>
+          <Icon name="file" size={12} /> 复制
+        </button>
+      ) : null}
+      <pre className="code-block">{code}</pre>
+    </div>
+  );
+}
+
+export function PageState({ icon = "bug", title, message, actions }: {
+  icon?: string;
+  title: string;
+  message?: ReactNode;
+  actions?: ReactNode;
+}) {
+  return (
+    <div className="page-state">
+      <div className="empty-icon"><Icon name={icon} size={22} /></div>
+      <div className="page-state-title">{title}</div>
+      {message ? <div className="page-state-msg">{message}</div> : null}
+      {actions ? <div className="page-state-actions">{actions}</div> : null}
+    </div>
+  );
 }

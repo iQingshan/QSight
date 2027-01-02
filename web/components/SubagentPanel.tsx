@@ -56,7 +56,7 @@ export default function SubagentPanel({ id }: { id: string }) {
     [items],
   );
 
-  if (loading) return <div className="skeleton" style={{ height: 150 }} />;
+  if (loading) return <div className="skeleton u-height-150px"  />;
 
   return (
     <div className="stack">
@@ -85,7 +85,7 @@ export default function SubagentPanel({ id }: { id: string }) {
         )}
       </Card>
 
-      <Card title="子 Agent Handoff" extra={<span className="muted" style={{ fontSize: 12 }}>handoff.issued</span>}>
+      <Card title="子 Agent Handoff" extra={<span className="muted text-sm">handoff.issued</span>}>
         {handoffs.length === 0 ? (
           <Empty icon="chat" title="暂无子 Agent handoff" hint="使用 subagent_run 时，目标、角色和结果会写进事件日志。" />
         ) : (

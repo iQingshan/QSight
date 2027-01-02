@@ -1,5 +1,13 @@
 import type { Metadata } from "next";
-import "./globals.css";
+import "./styles/tokens.css";
+import "./styles/base.css";
+import "./styles/shell.css";
+import "./styles/primitives.css";
+import "./styles/features.css";
+import "./styles/responsive.css";
+import "./styles/keyframes.css";
+import "./styles/utilities.css";
+import "./styles/generated-utilities.css";
 import Shell from "@/components/Shell";
 import ErrorBoundary from "@/components/ErrorBoundary";
 

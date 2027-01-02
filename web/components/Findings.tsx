@@ -11,7 +11,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "@/lib/api";
-import { Card, Empty, Icon, Mark, absTime, relTime, useToast } from "@/components/ui";
+import { Card, Empty, Icon, Mark, SeverityBadge, Tabs, absTime, relTime, useToast } from "@/components/ui";
 import SidecarChat from "@/components/chat/SidecarChat";
 import { findingVerifyChipClass, findingVerifyLabel, findingVerifyState } from "@/lib/findingStatus";
 
@@ -23,9 +23,6 @@ type Packet = {
 
 const SEV_LABEL: Record<string, string> = {
   critical: "严重", high: "高危", medium: "中危", low: "低危", info: "信息",
-};
-const SEV_COLOR: Record<string, string> = {
-  critical: "#d92d20", high: "#e8590c", medium: "#b7791f", low: "#2b6cb0", info: "#4a5568",
 };
 const IMPACT_LABEL: Record<string, string> = {
   suspected: "疑点", vulnerable: "可复现", "impact-proven": "影响已证明",
@@ -142,7 +139,7 @@ function ProofCertificates({ data, valid = true, stateLabel = "" }: {
     return (
       <div className="fd-sec">
         <div className="fd-sec-title">Proof Object 证书</div>
-        <div className="muted" style={{ fontSize: 12 }}>
+        <div className="muted text-sm">
           这条漏洞还没有证明证书（verify_finding 通过且证据达到 proof_level≥3、
           executed 基准、正负对照与 oracle 后自动生成）。
         </div>
@@ -152,14 +149,14 @@ function ProofCertificates({ data, valid = true, stateLabel = "" }: {
   return (
     <div className="fd-sec">
       {!valid ? (
-        <div className="chip chip-warn" style={{ marginBottom: 8, whiteSpace: "normal", lineHeight: 1.5 }}
+        <div className="chip chip-warn u-margin-bottom-8px u-white-space-normal u-line-height-1-5"
           title="finding 被复核否定后，旧证明不再作为有效结论">
           历史证书：当前复核状态为“{stateLabel}”，以下仅保留审计，不能作为有效证明
         </div>
       ) : null}
       <div className="fd-sec-title">
         Proof Object 证书{items.length > 1 ? `（${items.length}）` : ""}
-        <span className="muted" style={{ fontWeight: 400, marginLeft: 8, fontSize: 12 }}>
+        <span className="muted text-sm u-font-weight-400 u-margin-left-8px" >
           哈希链 {data?.chain?.ok ? "已校验" : "校验异常"} · 共 {data?.chain?.length ?? items.length} 张
         </span>
       </div>
@@ -169,9 +166,9 @@ function ProofCertificates({ data, valid = true, stateLabel = "" }: {
         const sv = it.store_verification;
         const offlineOk = !!(v.ok && v.verified);
         return (
-          <div key={p.proof_id || p.certificate_digest}
-            style={{ marginBottom: 14, paddingBottom: 10, borderBottom: "1px solid var(--line, #263041)" }}>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          <div className="u-margin-bottom-14px u-padding-bottom-10px u-border-bottom-1px-solid-var-line" key={p.proof_id || p.certificate_digest}
+            >
+            <div className="flex u-gap-6px flex-wrap items-center" >
               <span className={`chip ${offlineOk ? "chip-ok" : "chip-warn"}`}
                 title={(v.errors || []).join("; ") || "offline_verify(require_verified=True) 通过"}>
                 {offlineOk ? "离线校验通过" : "离线校验未通过"}
@@ -182,21 +179,21 @@ function ProofCertificates({ data, valid = true, stateLabel = "" }: {
                   库内证据{sv.ok ? "已核对" : "未通过"}
                 </span>
               ) : null}
-              <span className="mono" style={{ fontSize: 12 }}>{p.proof_id}</span>
-              <span className="muted" style={{ fontSize: 12 }}>
+              <span className="mono text-sm">{p.proof_id}</span>
+              <span className="muted text-sm">
                 PoE {p.proof_level} · {p.proof_basis} · seq {p.sequence}
               </span>
             </div>
-            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>claim：{p.claim}</div>
-            <div className="mono" style={{ fontSize: 11.5, marginTop: 4, wordBreak: "break-all" }}
+            <div className="muted text-sm mt-4">claim：{p.claim}</div>
+            <div className="mono text-sm u-margin-top-4px u-word-break-break-all"
               title="SHA-256 证书摘要（certificate_digest）">
               certificate_digest: {p.certificate_digest}
             </div>
-            <details style={{ marginTop: 6 }}>
-              <summary className="muted" style={{ fontSize: 12, cursor: "pointer" }}>
+            <details className="u-margin-top-6px" >
+              <summary className="muted text-sm u-cursor-pointer" >
                 展开证书详情（正负对照 / oracle / 证据引用 / 引文）
               </summary>
-              <pre className="code-block scroll-y" style={{ maxHeight: 280, marginTop: 6 }}>
+              <pre className="code-block scroll-y u-max-height-280px u-margin-top-6px" >
                 {JSON.stringify({
                   scope_asset: p.scope_asset, verifier: p.verifier,
                   created_at: p.created_at, created_by: p.created_by,
@@ -250,9 +247,9 @@ export function FindingDetail({ id }: { id: number }) {
   const reqHtml = useMemo(() => (pk ? highlightHttp(pk.request_raw) : ""), [pk]);
   const respHtml = useMemo(() => (pk ? highlightHttp(pk.response_raw) : ""), [pk]);
 
-  if (err) return <div className="muted" style={{ padding: 12 }}>读取漏洞详情失败：{err}</div>;
-  if (!data) return <div className="muted" style={{ padding: 12 }}>加载中…</div>;
-  if (data.ok === false) return <div className="muted" style={{ padding: 12 }}>{data.error || "没有这条漏洞"}</div>;
+  if (err) return <div className="muted u-padding-12px" >读取漏洞详情失败：{err}</div>;
+  if (!data) return <div className="muted u-padding-12px" >加载中…</div>;
+  if (data.ok === false) return <div className="muted u-padding-12px" >{data.error || "没有这条漏洞"}</div>;
 
   const f = data.finding || {};
   const sev = String(f.severity || "medium").toLowerCase();
@@ -262,9 +259,7 @@ export function FindingDetail({ id }: { id: number }) {
     <div className="finding-detail">
       {/* ---------- 结论 ---------- */}
       <div className="fd-head">
-        <span className="sev" style={{ background: `${SEV_COLOR[sev] || "#666"}18`, color: SEV_COLOR[sev] || "#666" }}>
-          {SEV_LABEL[sev] || sev}
-        </span>
+        <SeverityBadge severity={sev}>{SEV_LABEL[sev] || sev}</SeverityBadge>
         <span className="fd-title">{f.title}</span>
         <span className={`chip ${findingVerifyChipClass(f)}`}
           title={f.verify_state === "not_reproduced" ? "自动复核未通过（记录保留，可人工复测）" : undefined}>
@@ -297,33 +292,33 @@ export function FindingDetail({ id }: { id: number }) {
       <div className="fd-grid">
         <div className="fd-sec">
           <div className="fd-sec-title">证据</div>
-          <pre className="code-block scroll-y" style={{ maxHeight: 260 }}>
+          <pre className="code-block scroll-y u-max-height-260px" >
             {f.evidence ? <Mark text={f.evidence} /> : "（没有记录证据）"}
           </pre>
         </div>
         {f.repro ? (
           <div className="fd-sec">
             <div className="fd-sec-title">复现步骤</div>
-            <pre className="code-block scroll-y" style={{ maxHeight: 260 }}>{f.repro}</pre>
+            <pre className="code-block scroll-y u-max-height-260px" >{f.repro}</pre>
           </div>
         ) : null}
         {f.report ? (
           <div className="fd-sec">
             <div className="fd-sec-title">漏洞说明 / 修复建议</div>
-            <pre className="code-block scroll-y" style={{ maxHeight: 260 }}>{f.report}</pre>
+            <pre className="code-block scroll-y u-max-height-260px" >{f.report}</pre>
           </div>
         ) : null}
         {f.verify_note ? (
           <div className="fd-sec">
             <div className="fd-sec-title">复核说明</div>
-            <pre className="code-block scroll-y" style={{ maxHeight: 180 }}>{f.verify_note}</pre>
+            <pre className="code-block scroll-y u-max-height-180px" >{f.verify_note}</pre>
           </div>
         ) : null}
       </div>
 
       {proofData === undefined ? (
         <div className="fd-sec"><div className="fd-sec-title">Proof Object 证书</div>
-          <div className="muted" style={{ fontSize: 12 }}>读取证明证书…</div></div>
+          <div className="muted text-sm">读取证明证书…</div></div>
       ) : proofData ? (
         <ProofCertificates data={proofData}
           valid={findingVerifyState(f) === "verified"} stateLabel={findingVerifyLabel(f)} />
@@ -333,12 +328,12 @@ export function FindingDetail({ id }: { id: number }) {
       <div className="fd-sec">
         <div className="fd-sec-title">
           原始数据包 {packets.length ? `（${packets.length}）` : ""}
-          <span className="muted" style={{ fontWeight: 400, marginLeft: 8, fontSize: 12 }}>
+          <span className="muted text-sm u-font-weight-400 u-margin-left-8px" >
             点「复制」直接粘进 Burp Repeater
           </span>
         </div>
         {packets.length === 0 ? (
-          <div className="muted" style={{ fontSize: 12 }}>
+          <div className="muted text-sm">
             这条漏洞没有绑定任何流量（worker 上报时既没写 traffic_refs，证据里也没有 URL）。
           </div>
         ) : (
@@ -362,7 +357,7 @@ export function FindingDetail({ id }: { id: number }) {
                       {v === "request" ? "请求" : v === "response" ? "响应" : "cURL"}
                     </button>
                   ))}
-                  <span className="muted" style={{ marginLeft: "auto", fontSize: 12 }}>
+                  <span className="muted text-sm u-margin-left-auto" >
                     exchange#{pk.exchange_id} · {relTime(pk.ts)}
                     {pk.how === "by_url" ? " · 按 URL 回找" : pk.how === "same_intent" ? " · 同意图最近请求" : ""}
                     {view !== "curl" && ((view === "request" && pk.request_synthesized)
@@ -438,9 +433,9 @@ export function FindingList({ taskId, findings, pool }: {
           <span className="fd-stat fd-stat-muted" title="自动复核未通过，记录保留"><b>{nNotReproduced}</b> 未复现</span>
           <span className="fd-stat fd-stat-muted" title="人工显式丢弃"><b>{nDiscarded}</b> 已丢弃</span>
           <span className="fd-stat-sep" />
-          <span className="muted" style={{ fontSize: 11.5 }}>显示 {shown.length}/{findings.length}</span>
+          <span className="muted text-sm">显示 {shown.length}/{findings.length}</span>
           {nMerged !== null && nMerged > 0 ? (
-            <span className="muted" style={{ fontSize: 11.5 }} title="同根因已合并，仅保留审计记录，不重复计数">
+            <span className="muted text-sm" title="同根因已合并，仅保留审计记录，不重复计数">
               已合并 {nMerged} 仅留痕
             </span>
           ) : null}
@@ -475,12 +470,10 @@ export function FindingList({ taskId, findings, pool }: {
           const vstate = findingVerifyState(f);
           return (
             <div key={f.id} className={`fd-item ${on ? "on" : ""}`}>
-              <div style={{ display: "flex", alignItems: "center", gap: 2, paddingRight: 8, minWidth: 0 }}>
-              <button className="fd-row" style={{ flex: 1, minWidth: 0, width: "auto" }} onClick={() => openDetail(f.id)}>
+              <div className="flex items-center u-gap-2px u-padding-right-8px u-min-width-0px" >
+              <button className="fd-row flex-1 u-min-width-0px u-width-auto"  onClick={() => openDetail(f.id)}>
                 <Icon name="chevron" size={12} className={on ? "fd-chev-open" : ""} />
-                <span className="sev" style={{ background: `${SEV_COLOR[sev] || "#666"}18`, color: SEV_COLOR[sev] || "#666" }}>
-                  {SEV_LABEL[sev] || sev}
-                </span>
+                <SeverityBadge severity={sev}>{SEV_LABEL[sev] || sev}</SeverityBadge>
                 <span className="fd-row-title">{f.title}</span>
                 <span className={`chip ${findingVerifyChipClass(f)}`}
                   title={f.verify_state === "not_reproduced" ? "自动复核未通过（记录保留，可人工复测）" : undefined}>
@@ -513,16 +506,11 @@ export function FindingList({ taskId, findings, pool }: {
               </button>
               <button
                 type="button"
-                className="ghost"
+                className="ghost text-sm u-padding-4px-8px u-height-auto flex-shrink-0 u-gap-4px u-border-radius-8px"
                 onClick={(e) => { e.stopPropagation(); openSidecar(f.id); }}
                 title="就这条漏洞追问 / 后续利用（旁路助手：只读分析，行动需二次确认）"
                 aria-label={`追问漏洞 ${f.title || f.id}`}
-                style={{
-                  padding: "4px 8px", fontSize: 11.5, height: "auto", flexShrink: 0, gap: 4, borderRadius: 8,
-                  color: on && tab === "sidecar" ? "var(--accent)" : undefined,
-                  borderColor: on && tab === "sidecar" ? "var(--accent)" : undefined,
-                  background: on && tab === "sidecar" ? "var(--accent-soft)" : undefined,
-                }}
+                style={{ color: on && tab === "sidecar" ? "var(--accent)" : undefined, borderColor: on && tab === "sidecar" ? "var(--accent)" : undefined, background: on && tab === "sidecar" ? "var(--accent-soft)" : undefined }}
               >
                 <Icon name="chat" size={12} /> 追问
               </button>
@@ -542,30 +530,18 @@ export function FindingList({ taskId, findings, pool }: {
           aria-label={tab === "sidecar" ? "漏洞追问与后续利用" : "漏洞证据详情"}
         >
           <div className="drawer-head">
-            <div style={{ minWidth: 0 }}>
-              <div className="drawer-title" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <div className="u-min-width-0px" >
+              <div className="drawer-title flex items-center u-gap-10px flex-wrap" >
                 <span>{tab === "sidecar" ? "追问 / 后续利用" : "证据详情"}</span>
-                <div className="tabs" role="tablist" aria-label="漏洞详情视图">
-                  {(["detail", "sidecar"] as const).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      role="tab"
-                      aria-selected={tab === t}
-                      className={`tab ${tab === t ? "active" : ""}`}
-                      onClick={() => setTab(t)}
-                      style={{
-                        border: "none",
-                        boxShadow: "none",
-                        background: tab === t ? "var(--surface)" : "transparent",
-                        height: "auto",
-                        cursor: "pointer",
-                      }}
-                    >
-                      {t === "detail" ? "证据详情" : "追问 / 后续利用"}
-                    </button>
-                  ))}
-                </div>
+                <Tabs
+                  ariaLabel="漏洞详情视图"
+                  value={tab}
+                  onChange={(k) => setTab(k as "detail" | "sidecar")}
+                  items={[
+                    { key: "detail", label: "证据详情" },
+                    { key: "sidecar", label: "追问 / 后续利用" },
+                  ]}
+                />
               </div>
               <div className="drawer-sub">
                 {tab === "sidecar"

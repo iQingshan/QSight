@@ -130,7 +130,6 @@ const PRE_STYLE: CSSProperties = {
   border: "1px solid var(--line)",
   background: "var(--surface)",
   fontFamily: "var(--mono)",
-  fontSize: 11.5,
   lineHeight: 1.5,
   whiteSpace: "pre-wrap",
   overflowWrap: "anywhere",
@@ -150,63 +149,34 @@ export default function ChatToolCard({ event, onCitation, defaultOpen = false }:
   return (
     <div
       data-tool-card={event.call_id || undefined}
-      style={{
-        border: "1px solid var(--line)",
-        borderRadius: 10,
-        background: "var(--surface)",
-        overflow: "hidden",
-        fontSize: 12,
-        minWidth: 0,
-      }}
+      className="text-sm u-border-1px-solid-var-line u-border-radius-10px u-background-var-surface u-overflow-hidden u-min-width-0px"
+
     >
-      <button
+      <button className="flex items-center u-gap-7px u-width-100 u-padding-6px-9px u-background-transparent u-border-none u-border-radius-0px u-box-shadow-none u-height-auto u-text-align-left justify-start text-default flex-nowrap"
         type="button"
         aria-expanded={open}
         aria-controls={panelId}
         onClick={() => setOpen((v) => !v)}
         title="展开 / 收起工具详情"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 7,
-          width: "100%",
-          padding: "6px 9px",
-          background: "transparent",
-          border: "none",
-          borderRadius: 0,
-          boxShadow: "none",
-          height: "auto",
-          textAlign: "left",
-          justifyContent: "flex-start",
-          color: "var(--text)",
-          flexWrap: "nowrap",
-        }}
+
       >
-        <span style={{ display: "inline-flex", color: meta.color || "var(--muted)", flexShrink: 0 }}>
+        <span className="inline-flex flex-shrink-0" style={{ color: meta.color || "var(--muted)" }}>
           <Icon name={meta.icon} size={13} />
         </span>
-        <span className="mono" style={{ fontWeight: 600, fontSize: 11.5, flexShrink: 0, maxWidth: 170, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        <span className="mono text-sm fw-600 flex-shrink-0 u-max-width-170px u-overflow-hidden u-text-overflow-ellipsis nowrap" >
           {event.tool || "tool"}
         </span>
-        <span className={meta.chipClass} style={{ fontSize: 10.5, padding: "1px 7px", flexShrink: 0, ...(meta.color ? { color: meta.color } : {}) }}>
+        <span className={`${meta.chipClass} text-2xs u-padding-1px-7px flex-shrink-0`} style={{ ...(meta.color ? { color: meta.color } : {}) }}>
           {meta.label}
         </span>
         {ms ? (
-          <span className="muted" style={{ fontSize: 10.5, fontVariantNumeric: "tabular-nums", flexShrink: 0 }}>
+          <span className="muted text-2xs u-font-variant-numeric-tabular-nums flex-shrink-0" >
             {ms}
           </span>
         ) : null}
         <span
-          className="muted"
-          style={{
-            flex: 1,
-            minWidth: 0,
-            fontFamily: "var(--mono)",
-            fontSize: 10.5,
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-          }}
+          className="muted text-2xs flex-1 u-min-width-0px u-font-family-var-mono u-overflow-hidden u-text-overflow-ellipsis nowrap"
+
           title={summary || "（无参数）"}
         >
           {summary || "（无参数）"}
@@ -216,38 +186,31 @@ export default function ChatToolCard({ event, onCitation, defaultOpen = false }:
         </span>
       </button>
       {open ? (
-        <div
+        <div className="u-border-top-1px-solid-var-line u-padding-8px-9px u-display-grid u-gap-8px u-background-var-surface-2 u-min-width-0px"
           id={panelId}
-          style={{
-            borderTop: "1px solid var(--line)",
-            padding: "8px 9px",
-            display: "grid",
-            gap: 8,
-            background: "var(--surface-2)",
-            minWidth: 0,
-          }}
+
         >
-          <div style={{ display: "grid", gap: 3, minWidth: 0 }}>
-            <div className="muted" style={{ fontSize: 10.5, fontWeight: 600, letterSpacing: "0.02em" }}>
+          <div className="u-display-grid u-gap-3px u-min-width-0px" >
+            <div className="muted text-2xs fw-600 u-letter-spacing-0-02em" >
               参数
             </div>
-            <pre style={PRE_STYLE}>{formatArgs(event.args)}</pre>
+            <pre className="text-sm" style={PRE_STYLE}>{formatArgs(event.args)}</pre>
           </div>
-          <div style={{ display: "grid", gap: 3, minWidth: 0 }}>
-            <div className="muted" style={{ fontSize: 10.5, fontWeight: 600, letterSpacing: "0.02em" }}>
+          <div className="u-display-grid u-gap-3px u-min-width-0px" >
+            <div className="muted text-2xs fw-600 u-letter-spacing-0-02em" >
               结果预览
             </div>
             {event.result_excerpt ? (
-              <pre style={PRE_STYLE}>{event.result_excerpt}</pre>
+              <pre className="text-sm" style={PRE_STYLE}>{event.result_excerpt}</pre>
             ) : (
-              <div className="muted" style={{ fontSize: 11.5 }}>
+              <div className="muted text-sm">
                 {running ? "（尚未返回结果）" : "（无结果预览）"}
               </div>
             )}
           </div>
           {refs ? (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 5, alignItems: "center" }}>
-              <span className="muted" style={{ fontSize: 10.5, fontWeight: 600 }}>
+            <div className="flex flex-wrap u-gap-5px items-center" >
+              <span className="muted text-2xs fw-600" >
                 引用
               </span>
               {refs.map((c, i) => (

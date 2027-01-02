@@ -1,6 +1,6 @@
 "use client";
 import { memo, useEffect, useRef, useState } from "react";
-import { Empty, Icon, relTime } from "@/components/ui";
+import { Empty, Icon, Tabs, relTime } from "@/components/ui";
 import { api } from "@/lib/api";
 import ExplorationTopology from "@/components/ExplorationTopology";
 import VirtualList from "@/components/VirtualList";
@@ -249,7 +249,7 @@ function ForceGraph({ nodes, edges, height }: {
 
       {/* 投影摘要：事件日志 + 覆盖 + chain + finding 可信度 */}
       <section className="tl-proj">
-        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+        <div className="row u-gap-6px flex-wrap" >
           <span className="chip chip-muted">finding {f.total || 0}</span>
           <span className="chip chip-ok">verified {f.verified || 0}</span>
           <span className="chip">impact {f.impact || 0}</span>
@@ -273,7 +273,7 @@ function ForceGraph({ nodes, edges, height }: {
                   <span className="tl-state running">{g.owner || "chain_owner"}</span>
                   <span className="tl-intent-text">{g.title}</span>
                   {g.workflow ? <span className="chip chip-muted">{g.workflow}</span> : null}
-                  <span className="muted" style={{ fontSize: 11.5 }}>待办 {done}/{ts.length}{next ? ` · 下一步：${next.text}` : ""}</span>
+                  <span className="muted text-sm">待办 {done}/{ts.length}{next ? ` · 下一步：${next.text}` : ""}</span>
                 </div>
               );
             })}
@@ -283,18 +283,18 @@ function ForceGraph({ nodes, edges, height }: {
 
       {/* 视图切换 */}
       <div className="tl-viewbar">
-        {([
-          ["topology", "拓扑图", nodeCount],
-          ["timeline", "时间线", rounds.length],
-          ["events", "事件日志", events.length],
-        ] as [string, string, number][]).map(([k, label, n]) => (
-          <button key={k} type="button" className={`tl-viewbtn ${view === k ? "on" : ""}`}
-                  onClick={() => setView(k as any)}>
-            {label} <span className="muted">{n}</span>
-          </button>
-        ))}
-        <span style={{ flex: 1 }} />
-        <span className="muted" style={{ fontSize: 11.5 }}>
+        <Tabs
+          ariaLabel="探索视图切换"
+          value={view}
+          onChange={(k) => setView(k as "topology" | "timeline" | "events")}
+          items={[
+            { key: "topology", label: "拓扑图", badge: <span className="muted">{nodeCount}</span> },
+            { key: "timeline", label: "时间线", badge: <span className="muted">{rounds.length}</span> },
+            { key: "events", label: "事件日志", badge: <span className="muted">{events.length}</span> },
+          ]}
+        />
+        <span className="flex-1"  />
+        <span className="muted text-sm">
           {view === "topology" ? "目标/链/假设/意图/事实/发现" : view === "timeline" ? "planner 轮次" : "append-only 会话日志"}
         </span>
       </div>
@@ -320,8 +320,8 @@ function ForceGraph({ nodes, edges, height }: {
               <div className="tl-event-row">
                 <span className={`chip ${kindClass(e.kind)}`}>{e.kind}</span>
                 <span className="tl-event-main">{eventText(e)}</span>
-                <span className="muted mono" style={{ fontSize: 11 }}>{e.ref || ""}</span>
-                <span className="muted" style={{ fontSize: 11.5 }}>{relTime(e.created_at || "")}</span>
+                <span className="muted mono text-xs">{e.ref || ""}</span>
+                <span className="muted text-sm">{relTime(e.created_at || "")}</span>
               </div>
             )}
           />
@@ -374,7 +374,7 @@ function ForceGraph({ nodes, edges, height }: {
           ) : (
             <>
               {rounds.length > shownRounds ? (
-                <div className="row" style={{ marginBottom: 8 }}>
+                <div className="row u-margin-bottom-8px" >
                   <button type="button" className="ghost"
                           onClick={() => setShownRounds((n) => n + ROUND_PAGE)}>
                     显示更早的 {rounds.length - shownRounds} 轮（已显示最近 {Math.min(rounds.length, shownRounds)} 轮）

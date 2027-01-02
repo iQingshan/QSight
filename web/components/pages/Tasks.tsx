@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import type { Stats, Task } from "@/lib/types";
-import { Card, Empty, Icon, StatusPill, relTime, useToast } from "@/components/ui";
+import { Card, Empty, Icon, Notice, PageHeader, Stat, StatGrid, StatusPill, TableWrap, relTime, useConfirm, useToast } from "@/components/ui";
 import { useGlobalActivity } from "@/lib/useGlobalActivity";
 import OperatorHandoffPanel from "@/components/OperatorHandoffPanel";
 
@@ -52,6 +52,7 @@ export default function Tasks({ onOpen }: { onOpen: (id: string) => void }) {
   const [searching, setSearching] = useState(false);
   const [takeoverEnabled, setTakeoverEnabled] = useState(false);
   const { push } = useToast();
+  const { ask: askConfirm, dialog: confirmDialog } = useConfirm();
 
   const openCreate = () => {
     setGoal(""); setScope(""); setTitle(""); setTitleTouched(false);
@@ -182,27 +183,22 @@ export default function Tasks({ onOpen }: { onOpen: (id: string) => void }) {
 
   return (
     <div>
-      <div className="page-head">
-        <div>
-          <h1>任务</h1>
-          <div className="sub">在跑什么、卡在哪、产出了什么 —— 一眼看完。新建收在右侧抽屉里。</div>
-        </div>
-        <div className="spacer" />
-        <button className="primary" onClick={openCreate}>
+      <PageHeader title="任务"
+        subtitle="在跑什么、卡在哪、产出了什么 —— 一眼看完。新建收在右侧抽屉里。"
+        actions={<button className="primary" onClick={openCreate}>
           <Icon name="plus" size={15} /> 新建任务
-        </button>
-      </div>
+        </button>} />
 
-      {err && <div className="banner"><Icon name="x" size={15} /> {err}</div>}
+      {err && <Notice>{err}</Notice>}
 
-      <div className="cards" style={{ marginBottom: 16 }}>
-        <Card className="stat"><div className="k"><Icon name="tasks" size={15} /> 全部</div><div className="v num">{allCount}</div></Card>
-        <Card className="stat accent"><div className="k"><Icon name="activity" size={15} /> 运行中</div><div className="v num">{running}</div></Card>
-        <Card className="stat"><div className="k"><Icon name="check" size={15} /> 已完成</div><div className="v num">{done}</div></Card>
-      </div>
+      <StatGrid className="mb-16">
+        <Stat label="全部" value={allCount} icon="tasks" />
+        <Stat label="运行中" value={running} icon="activity" accent />
+        <Stat label="已完成" value={done} icon="check" />
+      </StatGrid>
 
       {takeoverEnabled && (
-        <div style={{ marginBottom: 16 }}>
+        <div className="u-margin-bottom-16px" >
           <OperatorHandoffPanel tasks={tasks} onOpen={onOpen} />
         </div>
       )}
@@ -233,7 +229,7 @@ export default function Tasks({ onOpen }: { onOpen: (id: string) => void }) {
               <button className="ghost icon" disabled={page === 0} onClick={() => setPage((p) => Math.max(0, p - 1))} title="上一页">
                 <Icon name="chevronLeft" size={15} />
               </button>
-              <span className="mono" style={{ fontSize: 12, opacity: 0.75 }}>
+              <span className="mono text-sm u-opacity-0-75" >
                 {page + 1}/{Math.max(1, Math.ceil(total / PAGE))}
               </span>
               <button className="ghost icon" disabled={(page + 1) * PAGE >= total} onClick={() => setPage((p) => p + 1)} title="下一页">
@@ -254,7 +250,8 @@ export default function Tasks({ onOpen }: { onOpen: (id: string) => void }) {
               action={<button onClick={() => { setQuery(""); setStatusFilter("all"); }}>清除筛选</button>} />
           )
         ) : (
-          <table className="table">
+          <TableWrap label="任务列表">
+          <table className="table task-table">
             <thead>
               <tr><th>任务</th><th>状态</th><th>轮次</th><th>产出</th><th>范围</th><th>创建</th><th /></tr>
             </thead>
@@ -263,14 +260,14 @@ export default function Tasks({ onOpen }: { onOpen: (id: string) => void }) {
                 <tr key={t.id} className="clickable" onClick={() => { if (renamingId !== t.id) onOpen(t.id); }}>
                   <td>
                     {renamingId === t.id ? (
-                      <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
-                        <input autoFocus value={renameText} maxLength={200}
+                      <div className="row u-gap-6px"  onClick={(e) => e.stopPropagation()}>
+                        <input className="u-min-width-180px" autoFocus value={renameText} maxLength={200}
                           onChange={(e) => setRenameText(e.target.value)}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") { e.preventDefault(); commitRename(t); }
                             if (e.key === "Escape") { setRenamingId(""); setRenameText(""); }
                           }}
-                          style={{ minWidth: 180 }} />
+                           />
                         <button type="button" className="primary" disabled={renamingBusy}
                           onClick={() => commitRename(t)}>保存</button>
                         <button type="button" className="ghost"
@@ -283,47 +280,44 @@ export default function Tasks({ onOpen }: { onOpen: (id: string) => void }) {
                   </td>
                   <td>
                     <StatusPill status={t.status} />
-                    {(t as any).status_label ? (
-                      <span className="muted" style={{ fontSize: 11, marginLeft: 6 }}>
-                        {(t as any).status_label}
-                      </span>
-                    ) : null}
-                    {(t as any).achieved ? <span className="chip chip-ok" style={{ marginLeft: 6 }}>达成</span> : null}
+                    {(t as any).achieved ? <span className="chip chip-ok u-margin-left-6px" >达成</span> : null}
                   </td>
                   <td className="num" title="总轮次 = 规划轮 + 补位轮（docs/262）">
                     {t.rounds}
-                    <div className="muted" style={{ fontSize: 11, fontWeight: 400 }}>
+                    <div className="muted text-xs u-font-weight-400" >
                       规划 {Number((t as any).plan_rounds || 0)} / 补位 {Number((t as any).refill_rounds || 0)}
                     </div>
                   </td>
                   <td>
-                    <div className="row" style={{ gap: 6 }}>
+                    <div className="row u-gap-6px" >
                       <span className="chip">{t.counts?.facts ?? 0} 事实</span>
                       <span className="chip">{t.counts?.assets ?? 0} 资产</span>
                       {(t.counts?.findings ?? 0) > 0 && <span className="chip bad">{t.counts?.findings} 漏洞</span>}
                     </div>
                   </td>
-                  <td className="mono muted" style={{ maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{(t.scope || []).join(", ") || "—"}</td>
+                  <td className="mono muted u-max-width-220px u-overflow-hidden u-text-overflow-ellipsis nowrap" >{(t.scope || []).join(", ") || "—"}</td>
                   <td className="muted">{relTime(t.created_at)}</td>
                   <td onClick={(e) => e.stopPropagation()}>
                     <button className="ghost" title="重命名任务"
                       onClick={() => { setRenamingId(t.id); setRenameText(t.title || ""); }}>
                       重命名
                     </button>
-                    <button
-                      className="ghost"
-                      title="删除任务（含其事实/漏洞/工作区）"
-                      onClick={async () => {
-                        if (!confirm(`删除任务「${t.title || t.id}」？事实、漏洞、工作区都会删掉。`)) return;
-                        try {
-                          await api.deleteTask(t.id);
-                          push("ok", "已删除");
-                          load();
-                        } catch (e) {
-                          push("err", String(e));
-                        }
-                      }}
-                    >
+                    <button className="ghost" title="删除任务（含其事实/漏洞/工作区）"
+                      onClick={() => askConfirm({
+                        title: "删除任务",
+                        body: <>删除任务「{t.title || t.id}」？事实、漏洞、工作区都会删掉。</>,
+                        confirmLabel: "删除",
+                        danger: true,
+                        onConfirm: async () => {
+                          try {
+                            await api.deleteTask(t.id);
+                            push("ok", "已删除");
+                            load();
+                          } catch (e) {
+                            push("err", String(e));
+                          }
+                        },
+                      })}>
                       <Icon name="x" size={14} /> 删除
                     </button>
                   </td>
@@ -331,6 +325,7 @@ export default function Tasks({ onOpen }: { onOpen: (id: string) => void }) {
               ))}
             </tbody>
           </table>
+          </TableWrap>
         )}
       </Card>
 
@@ -354,10 +349,10 @@ export default function Tasks({ onOpen }: { onOpen: (id: string) => void }) {
                   <div className="form-section">从模板开始（可选）</div>
                 ) : null}
                 {templates.length > 0 ? (
-                  <div className="chip-grid" style={{ marginBottom: 4 }}>
+                  <div className="chip-grid u-margin-bottom-4px" >
                     {templates.map((tp) => (
                       <button key={tp.id} type="button"
-                              className={`btn ${selectedTemplate === String(tp.id) ? "primary" : "ghost"}`}
+                              className={`button ${selectedTemplate === String(tp.id) ? "primary" : "ghost"}`}
                               onClick={() => applyTemplate(tp)} title={tp.hint || ""}>
                         {tp.name}
                       </button>
@@ -417,7 +412,7 @@ export default function Tasks({ onOpen }: { onOpen: (id: string) => void }) {
             </div>
 
             <div className="drawer-foot">
-              <button type="button" className="btn ghost" onClick={() => setOpen(false)}>取消</button>
+              <button type="button" className="button ghost" onClick={() => setOpen(false)}>取消</button>
               <button type="button" className="primary" disabled={busy} onClick={create}>
                 <Icon name={busy ? "clock" : "play"} size={15} /> {busy ? "创建中…" : "创建并开始"}
               </button>
@@ -425,6 +420,7 @@ export default function Tasks({ onOpen }: { onOpen: (id: string) => void }) {
           </aside>
         </>
       )}
+      {confirmDialog}
     </div>
   );
 }

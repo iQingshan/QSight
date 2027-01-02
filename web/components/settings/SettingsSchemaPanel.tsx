@@ -508,8 +508,8 @@ export default function SettingsSchemaPanel({ tab, onDirtyChange }: SettingsSche
   if (loading && !schema) {
     return (
       <Card>
-        <div className="row" style={{ gap: 8, color: "var(--muted)", fontSize: 13 }}>
-          <span style={{ display: "inline-flex", animation: "pulse 1.2s ease-in-out infinite" }}>
+        <div className="row u-gap-8px text-muted text-base" >
+          <span className="inline-flex u-animation-pulse-1-2s-ease-in-out-infinite" >
             <Icon name="refresh" size={14} />
           </span>
           正在读取配置 schema…
@@ -522,21 +522,21 @@ export default function SettingsSchemaPanel({ tab, onDirtyChange }: SettingsSche
     return (
       <div className="stack">
         <Card title={`${TAB_TITLE[tab]} · 读取失败`}>
-          <div className="banner" role="alert" style={{ marginBottom: 10 }}>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontWeight: 600 }}>读取配置 schema 失败</div>
-              <div style={{ fontSize: 12, marginTop: 4, wordBreak: "break-word" }}>
+          <div className="banner u-margin-bottom-10px" role="alert" >
+            <div className="u-min-width-0px" >
+              <div className="fw-600" >读取配置 schema 失败</div>
+              <div className="text-sm u-margin-top-4px u-word-break-break-word" >
                 {loadError || "后端未返回有效的 schema"}
               </div>
             </div>
           </div>
-          <div className="hint" style={{ fontSize: 12, lineHeight: 1.7, marginBottom: 10 }}>
+          <div className="hint text-sm u-line-height-1-7 u-margin-bottom-10px" >
             本页依赖后端 <span className="mono">GET /api/settings/schema</span>。如果后端尚未升级到带 schema 的版本，
             请先部署后端；也可以点击“重试”。该失败不会影响其它标签页里的旧设置面板。
           </div>
           <button
             type="button"
-            className="btn ghost"
+            className="button ghost"
             onClick={() => { void loadSchema("retry"); }}
             disabled={loading}
           >
@@ -589,8 +589,8 @@ export default function SettingsSchemaPanel({ tab, onDirtyChange }: SettingsSche
       ) : null}
 
       {fields.length > 0 ? (
-        <div className="row wrap" style={{ justifyContent: "space-between", gap: 8, alignItems: "center", marginBottom: 2 }}>
-          <span className="muted" style={{ fontSize: 12, lineHeight: 1.6 }}>
+        <div className="row wrap justify-between u-gap-8px items-center u-margin-bottom-2px" >
+          <span className="muted text-sm u-line-height-1-6" >
             {showAll
               ? `显示全部配置（${fields.length} 项，其中高级 ${advancedCount} 项）`
               : `只显示常用项 ${basicCount} 个`}
@@ -599,10 +599,10 @@ export default function SettingsSchemaPanel({ tab, onDirtyChange }: SettingsSche
           {advancedCount > 0 ? (
             <button
               type="button"
-              className="btn ghost"
+              className="button ghost text-sm u-padding-5px-9px"
               onClick={() => setShowAll((v) => !v)}
               aria-expanded={showAll}
-              style={{ fontSize: 12, padding: "5px 9px" }}
+
             >
               {showAll ? "只看常用项" : `显示全部配置（+${advancedCount}）`}
             </button>
@@ -618,7 +618,7 @@ export default function SettingsSchemaPanel({ tab, onDirtyChange }: SettingsSche
           <Card
             key={group.id}
             title={(
-              <span className="row wrap" style={{ gap: 7, alignItems: "center" }}>
+              <span className="row wrap u-gap-7px items-center" >
                 <span>{group.label}</span>
                 {groupDirty > 0 ? <span className="chip chip-warn">已修改 {groupDirty} 项</span> : null}
                 {groupError > 0 ? <span className="chip chip-bad">有 {groupError} 项校验错误</span> : null}
@@ -627,7 +627,7 @@ export default function SettingsSchemaPanel({ tab, onDirtyChange }: SettingsSche
             extra={(
               <button
                 type="button"
-                className="btn ghost"
+                className="button ghost"
                 disabled={saving || oastTesting || group.fields.length === 0}
                 onClick={() => requestResetGroup(showAll
                   ? group
@@ -639,13 +639,13 @@ export default function SettingsSchemaPanel({ tab, onDirtyChange }: SettingsSche
             )}
           >
             {showAll && group.description ? (
-              <div className="muted" style={{ fontSize: 12, lineHeight: 1.7, marginBottom: 6, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+              <div className="muted text-sm u-line-height-1-7 u-margin-bottom-6px pre-wrap u-word-break-break-word" >
                 {group.description}
               </div>
             ) : null}
 
             {group.fields.length === 0 ? (
-              <div className="muted" style={{ fontSize: 12 }}>该分组暂无字段。</div>
+              <div className="muted text-sm" >该分组暂无字段。</div>
             ) : null}
 
             {group.fields.map((f) => renderField(f))}
@@ -666,13 +666,13 @@ export default function SettingsSchemaPanel({ tab, onDirtyChange }: SettingsSche
       ) : null}
 
       {fields.length > 0 ? (
-        <div style={{ position: "sticky", bottom: 10, zIndex: 20 }}>
-          <div className="card" style={{ padding: "12px 14px", boxShadow: "0 12px 30px -18px rgba(15, 35, 60, .55)" }}>
+        <div className="u-position-sticky u-bottom-10px u-z-index-20" >
+          <div className="card u-padding-12px-14px u-box-shadow-0-12px-30px-18px-rgba-15-35-60-55" >
             {saveError ? (
-              <div className="banner" role="alert" style={{ marginBottom: 10, alignItems: "flex-start" }}>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, wordBreak: "break-word" }}>{saveError}</div>
-                  <div style={{ fontSize: 11.5, marginTop: 3, color: "var(--bad)", opacity: 0.9 }}>
+              <div className="banner u-margin-bottom-10px items-start" role="alert" >
+                <div className="u-min-width-0px" >
+                  <div className="fw-600 u-word-break-break-word" >{saveError}</div>
+                  <div className="text-sm u-margin-top-3px text-bad u-opacity-0-9" >
                     草稿已保留，未保存的值不会丢失；修正后请重新保存。
                   </div>
                 </div>
@@ -682,21 +682,15 @@ export default function SettingsSchemaPanel({ tab, onDirtyChange }: SettingsSche
             {outcome ? <SaveOutcomeView outcome={outcome} labelFor={labelFor} /> : null}
 
             {isOast && outcome && outcomeApplied && oastNeedsRetest ? (
-              <div className="hint" style={{ fontSize: 11.5, marginBottom: 8, lineHeight: 1.65 }}>
+              <div className="hint text-sm u-margin-bottom-8px u-line-height-1-65" >
                 OAST 配置已变更：请重新点击“测试连接”，确认新配置可用（旧的测试结论可能已过期）。
               </div>
             ) : null}
 
-            <div className="row wrap" style={{ justifyContent: "space-between", gap: 10 }}>
-              <div className="row wrap" style={{ gap: "4px 8px", minWidth: 0, alignItems: "center" }}>
-                <span style={{
-                  width: 7, height: 7, borderRadius: "50%", flex: "0 0 auto",
-                  background: saveLocked ? "var(--accent)" : hasDirty ? "var(--warn)" : "var(--ok)",
-                }} />
-                <span style={{
-                  fontSize: 12.5, fontWeight: 550,
-                  color: hasDirty && !saveLocked ? "var(--text)" : "var(--muted)",
-                }}>
+            <div className="row wrap justify-between u-gap-10px" >
+              <div className="row wrap u-gap-4px-8px u-min-width-0px items-center" >
+                <span className="u-width-7px u-height-7px u-border-radius-50 u-flex-0-0-auto" style={{ background: saveLocked ? "var(--accent)" : hasDirty ? "var(--warn)" : "var(--ok)" }} />
+                <span className="text-base u-font-weight-550" style={{ color: hasDirty && !saveLocked ? "var(--text)" : "var(--muted)" }}>
                   {saving
                     ? "正在保存…"
                     : oastTesting
@@ -706,18 +700,18 @@ export default function SettingsSchemaPanel({ tab, onDirtyChange }: SettingsSche
                         : "当前修改已全部保存"}
                 </span>
                 {!saving && hasDirty ? (
-                  <span className="muted" style={{ fontSize: 11.5 }}>
+                  <span className="muted text-sm" >
                     · 只提交有变化的字段；保存后按生效范围热加载并写回 .env
                   </span>
                 ) : null}
                 {!saving && Object.keys(fieldErrors).length > 0 ? (
-                  <span style={{ fontSize: 11.5, color: "var(--bad)" }}>
+                  <span className="text-sm text-bad" >
                     · 有 {Object.keys(fieldErrors).length} 项校验未通过
                   </span>
                 ) : null}
               </div>
 
-              <div className="row" style={{ gap: 8 }}>
+              <div className="row u-gap-8px" >
                 <button
                   type="button"
                   className="ghost"

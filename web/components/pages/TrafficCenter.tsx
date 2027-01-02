@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import { Card, Empty, Icon, KV, absTime, relTime, useToast } from "@/components/ui";
+import { Card, Empty, Icon, KV, PageHeader, TableWrap, absTime, relTime, useToast } from "@/components/ui";
 import { api } from "@/lib/api";
 import type { Exchange, TrafficExchangeDetail } from "@/lib/api";
 import type { Task } from "@/lib/types";
@@ -25,7 +25,6 @@ const BODY_PREVIEW_CHARS = 20_000;
 
 const smallBtn: CSSProperties = {
   padding: "3px 9px",
-  fontSize: 11.5,
   height: "auto",
   gap: 4,
   borderRadius: 8,
@@ -33,19 +32,11 @@ const smallBtn: CSSProperties = {
 };
 
 const preStyle: CSSProperties = {
-  margin: 0,
   maxHeight: 420,
   overflow: "auto",
   whiteSpace: "pre-wrap",
   overflowWrap: "anywhere",
   wordBreak: "break-word",
-  fontSize: 12,
-  lineHeight: 1.55,
-  padding: "10px 12px",
-  borderRadius: 10,
-  border: "1px solid var(--line)",
-  background: "var(--surface-2)",
-  fontFamily: "var(--mono)",
 };
 
 /* ------------------------------------------------------------------ */
@@ -238,7 +229,7 @@ function CopyBtn({
   return (
     <button
       type="button"
-      className="ghost"
+      className="ghost text-sm"
       style={smallBtn}
       onClick={() => onCopy(text, label)}
       disabled={!text}
@@ -260,22 +251,16 @@ function SectionHead({
   children?: ReactNode;
 }) {
   return (
-    <div className="form-section" style={{ marginBottom: 8, flexWrap: "wrap" }}>
+    <div className="form-section u-margin-bottom-8px flex-wrap" >
       <span>{title}</span>
       {note ? (
-        <span className="muted" style={{ fontWeight: 400, fontSize: 11.5 }}>
+        <span className="muted text-sm u-font-weight-400" >
           {note}
         </span>
       ) : null}
       {children ? (
-        <span
-          style={{
-            marginLeft: "auto",
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 6,
-            flexWrap: "wrap",
-          }}
+        <span className="u-margin-left-auto inline-flex items-center u-gap-6px flex-wrap"
+
         >
           {children}
         </span>
@@ -298,7 +283,7 @@ function HeadersBlock({
   const parsed = useMemo(() => parseHeaders(raw), [raw]);
 
   return (
-    <section style={{ marginTop: 18 }}>
+    <section className="u-margin-top-18px" >
       <SectionHead
         title={label}
         note={!hasText ? "无" : parsed.rows.length > 0 ? `${parsed.rows.length} 个字段` : "原始文本"}
@@ -306,48 +291,34 @@ function HeadersBlock({
         <CopyBtn label={label} text={text} onCopy={onCopy} />
       </SectionHead>
       {!hasText ? (
-        <div className="muted" style={{ fontSize: 12 }}>
+        <div className="muted text-sm">
           （未记录{label}）
         </div>
       ) : (
         <>
           {parsed.preamble.length > 0 ? (
             <pre
-              className="scroll-y"
+              className="code-block scroll-y"
               style={{ ...preStyle, marginBottom: parsed.rows.length > 0 ? 8 : 0 }}
             >
               {parsed.preamble.join("\n")}
             </pre>
           ) : null}
           {parsed.rows.length > 0 ? (
-            <div style={{ border: "1px solid var(--line)", borderRadius: 10, overflow: "hidden" }}>
-              <table className="table" style={{ margin: 0 }}>
+            <TableWrap label={`${label}字段`}>
+              <table className="table u-margin-0px" >
                 <tbody>
                   {parsed.rows.map((h, i) => (
                     <tr key={`${h.name}-${i}`}>
                       <td
-                        className="mono"
-                        style={{
-                          width: "30%",
-                          verticalAlign: "top",
-                          fontWeight: 600,
-                          fontSize: 11.5,
-                          color: "var(--text-2)",
-                          background: "var(--surface-2)",
-                          overflowWrap: "anywhere",
-                        }}
+                        className="mono text-sm u-width-30 u-vertical-align-top fw-600 text-dim u-background-var-surface-2 u-overflow-wrap-anywhere"
+
                       >
                         {h.name}
                       </td>
                       <td
-                        className="mono"
-                        style={{
-                          verticalAlign: "top",
-                          fontSize: 12,
-                          whiteSpace: "pre-wrap",
-                          overflowWrap: "anywhere",
-                          wordBreak: "break-word",
-                        }}
+                        className="mono text-sm u-vertical-align-top pre-wrap u-overflow-wrap-anywhere u-word-break-break-word"
+
                       >
                         {h.value || <span className="muted">（空）</span>}
                       </td>
@@ -355,10 +326,10 @@ function HeadersBlock({
                   ))}
                 </tbody>
               </table>
-            </div>
+            </TableWrap>
           ) : null}
           {parsed.rows.length === 0 && parsed.preamble.length === 0 ? (
-            <pre className="scroll-y" style={preStyle}>
+            <pre className="code-block scroll-y" style={preStyle}>
               {text}
             </pre>
           ) : null}
@@ -386,7 +357,7 @@ function BodyBlock({
   const visible = large && !showAll ? text.slice(0, BODY_PREVIEW_CHARS) : text;
 
   return (
-    <section style={{ marginTop: 18 }}>
+    <section className="u-margin-top-18px" >
       <SectionHead
         title={label}
         note={text ? `${text.length.toLocaleString("zh-CN")} 字符` : "空"}
@@ -394,24 +365,24 @@ function BodyBlock({
         <CopyBtn label={label} text={text} onCopy={onCopy} />
       </SectionHead>
       {!text ? (
-        <div className="muted" style={{ fontSize: 12 }}>
+        <div className="muted text-sm">
           （{label}为空，没有可显示的内容）
         </div>
       ) : (
         <>
           {large ? (
             <div
-              className="banner info"
+              className="banner info u-margin-bottom-8px items-center flex-wrap u-gap-8px"
               role="note"
-              style={{ marginBottom: 8, alignItems: "center", flexWrap: "wrap", gap: 8 }}
+
             >
-              <span style={{ flex: "1 1 280px", minWidth: 0 }}>
+              <span className="u-flex-1-1-280px u-min-width-0px" >
                 正文较大（{text.length.toLocaleString("zh-CN")} 字符），默认只渲染前{" "}
                 {BODY_PREVIEW_CHARS.toLocaleString("zh-CN")} 字符以避免页面卡顿；内容没有丢失，可展开查看全部。
               </span>
               <button
                 type="button"
-                className="ghost"
+                className="ghost text-sm"
                 style={smallBtn}
                 onClick={() => setShowAll((v) => !v)}
                 aria-expanded={showAll}
@@ -423,11 +394,11 @@ function BodyBlock({
               </button>
             </div>
           ) : null}
-          <pre className="scroll-y" style={preStyle}>
+          <pre className="code-block scroll-y" style={preStyle}>
             {visible}
           </pre>
           {large && !showAll ? (
-            <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+            <div className="muted text-sm mt-4">
               当前显示 {BODY_PREVIEW_CHARS.toLocaleString("zh-CN")} /{" "}
               {text.length.toLocaleString("zh-CN")} 字符；「复制」按钮始终复制完整正文。
             </div>
@@ -468,17 +439,10 @@ function TrafficDetail({
           {
             k: "URL",
             v: (
-              <div style={{ display: "flex", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
+              <div className="flex items-start u-gap-8px flex-wrap" >
                 <span
-                  className="mono"
-                  style={{
-                    flex: "1 1 260px",
-                    minWidth: 0,
-                    fontSize: 12,
-                    whiteSpace: "pre-wrap",
-                    overflowWrap: "anywhere",
-                    wordBreak: "break-word",
-                  }}
+                  className="mono text-sm u-flex-1-1-260px u-min-width-0px pre-wrap u-overflow-wrap-anywhere u-word-break-break-word"
+
                 >
                   {detail.url || "（空）"}
                 </span>
@@ -493,7 +457,7 @@ function TrafficDetail({
           {
             k: "任务",
             v: taskId ? (
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span className="inline-flex items-center u-gap-6px flex-wrap" >
                 <a
                   href={`/task?id=${encodeURIComponent(taskId)}`}
                   className="vc-drawer-link"
@@ -502,7 +466,7 @@ function TrafficDetail({
                   {taskTitle || taskId}
                 </a>
                 {taskTitle ? (
-                  <span className="mono muted" style={{ fontSize: 11 }}>
+                  <span className="mono muted text-xs">
                     {taskId}
                   </span>
                 ) : null}
@@ -529,7 +493,7 @@ function TrafficDetail({
           {
             k: "响应长度",
             v: (
-              <span className="mono" style={{ fontSize: 12 }}>
+              <span className="mono text-sm">
                 {fmtBytes(respLen)}（{respLen.toLocaleString("zh-CN")} 字节）
               </span>
             ),
@@ -537,7 +501,7 @@ function TrafficDetail({
           {
             k: "正文长度",
             v: (
-              <span className="mono" style={{ fontSize: 12 }}>
+              <span className="mono text-sm">
                 请求 {reqBody.length.toLocaleString("zh-CN")} 字符 / 响应{" "}
                 {respBody.length.toLocaleString("zh-CN")} 字符
               </span>
@@ -552,11 +516,11 @@ function TrafficDetail({
       <HeadersBlock label="响应头" raw={detail.resp_headers} onCopy={onCopy} />
       <BodyBlock label="响应正文" raw={detail.resp_body} onCopy={onCopy} />
 
-      <section style={{ marginTop: 18, paddingBottom: 8 }}>
+      <section className="u-margin-top-18px u-padding-bottom-8px" >
         <SectionHead title="复现（cURL）" note="只生成命令，不会自动发送">
           <CopyBtn label="cURL 命令" text={curl} onCopy={onCopy} />
         </SectionHead>
-        <div className="muted" style={{ fontSize: 12, lineHeight: 1.6 }}>
+        <div className="muted text-sm u-line-height-1-6" >
           按此记录的请求方法、{requestHeaderCount} 个请求头与 {reqBody.length.toLocaleString("zh-CN")}{" "}
           字符请求体生成；复制后可在终端或重放工具中使用。请求/响应头与正文均按数据库中的完整内容展示。
         </div>
@@ -871,38 +835,34 @@ export default function TrafficCenter() {
 
   return (
     <div className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">流量</h1>
-          <div className="page-sub">
-            所有出站请求与响应。分页浏览全部记录，按任务 / 主机 / 关键字筛选；点击任意行查看完整请求与响应（请求头、请求正文、响应头、响应正文与 cURL）。
-          </div>
-        </div>
-        <div style={{ display: "flex", gap: 8, alignItems: "center", marginLeft: "auto" }}>
+      <PageHeader
+        title="流量"
+        subtitle="所有出站请求与响应。分页浏览全部记录，按任务 / 主机 / 关键字筛选；点击任意行查看完整请求与响应（请求头、请求正文、响应头、响应正文与 cURL）。"
+        actions={
           <button
             type="button"
-            className="btn ghost"
+            className="ghost"
             onClick={() => void load("manual")}
             disabled={busy}
             title="刷新当前页（不会重置页码）"
           >
             <Icon name="refresh" size={14} /> 刷新
           </button>
-        </div>
-      </div>
+        }
+      />
 
       {err ? (
         <div
-          className="banner err"
+          className="banner err items-center flex-wrap"
           role="alert"
-          style={{ alignItems: "center", flexWrap: "wrap" }}
+
         >
           <Icon name="x" size={15} />
-          <span style={{ flex: "1 1 240px", minWidth: 0 }}>读取流量失败：{err}</span>
+          <span className="u-flex-1-1-240px u-min-width-0px" >读取流量失败：{err}</span>
           <button
             type="button"
-            className="ghost"
-            style={{ marginLeft: "auto" }}
+            className="ghost u-margin-left-auto"
+
             onClick={() => void load(rows.length > 0 ? "manual" : "initial")}
             disabled={busy}
           >
@@ -915,14 +875,7 @@ export default function TrafficCenter() {
         title={`请求记录（${total.toLocaleString("zh-CN")}）`}
         extra={
           <span
-            className="muted"
-            style={{
-              fontSize: 11.5,
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 5,
-              whiteSpace: "nowrap",
-            }}
+            className="muted text-sm inline-flex items-center gap-6 nowrap"
           >
             {busy ? (
               <>
@@ -934,8 +887,8 @@ export default function TrafficCenter() {
           </span>
         }
       >
-        <div className="fd-toolbar" style={{ marginBottom: 12 }}>
-          <div className="task-search" style={{ flex: "1 1 220px", minWidth: 180 }}>
+        <div className="fd-toolbar u-margin-bottom-12px" >
+          <div className="task-search u-flex-1-1-220px u-min-width-180px" >
             <Icon name="search" size={14} />
             <input
               type="search"
@@ -947,7 +900,7 @@ export default function TrafficCenter() {
             />
           </div>
           <div className="fd-filters">
-            <select
+            <select className="u-max-width-260px"
               value={taskId}
               onChange={(e) => handleTaskChange(e.target.value)}
               aria-label="按任务筛选"
@@ -956,7 +909,7 @@ export default function TrafficCenter() {
                   ? `共 ${tasksTotal} 个任务，仅加载最近 ${tasks.length} 个`
                   : "按任务筛选"
               }
-              style={{ maxWidth: 260 }}
+
             >
               <option value="">全部任务</option>
               {tasks.map((t) => (
@@ -965,13 +918,13 @@ export default function TrafficCenter() {
                 </option>
               ))}
             </select>
-            <select
+            <select className="u-max-width-230px"
               value={host}
               onChange={(e) => handleHostChange(e.target.value)}
               aria-label="按主机筛选"
               title={hostsErr ? `主机列表加载失败：${hostsErr}` : "按主机筛选（随任务联动）"}
               disabled={hostsLoading}
-              style={{ maxWidth: 230 }}
+
             >
               <option value="">{hostsLoading ? "主机加载中…" : "全部主机"}</option>
               {hosts.map((h) => (
@@ -983,10 +936,10 @@ export default function TrafficCenter() {
             {filtersActive ? (
               <button
                 type="button"
-                className="ghost"
+                className="ghost text-sm u-padding-6px-9px"
                 onClick={clearFilters}
                 title="清除全部筛选条件"
-                style={{ ...smallBtn, padding: "6px 9px" }}
+                style={{ ...smallBtn }}
               >
                 <Icon name="x" size={12} /> 清除筛选
               </button>
@@ -996,14 +949,8 @@ export default function TrafficCenter() {
 
         {tasksErr || hostsErr || (tasksTotal > tasks.length && tasks.length > 0) ? (
           <div
-            className="muted"
-            style={{
-              fontSize: 11.5,
-              marginBottom: 10,
-              display: "flex",
-              gap: "4px 14px",
-              flexWrap: "wrap",
-            }}
+            className="muted text-sm flex flex-wrap u-margin-bottom-10px u-gap-4px-14px"
+
           >
             {tasksErr ? (
               <span title={tasksErr}>任务选项加载失败，仍可按主机 / 关键字筛选。</span>
@@ -1020,9 +967,9 @@ export default function TrafficCenter() {
         ) : null}
 
         {loading && rows.length === 0 ? (
-          <div aria-busy="true" aria-label="流量加载中" style={{ display: "grid", gap: 8 }}>
+          <div className="u-display-grid u-gap-8px" aria-busy="true" aria-label="流量加载中" >
             {Array.from({ length: 6 }).map((_, i) => (
-              <div key={i} className="skeleton" style={{ height: 42 }} />
+              <div key={i} className="skeleton u-height-42px"  />
             ))}
           </div>
         ) : rows.length === 0 ? (
@@ -1061,17 +1008,17 @@ export default function TrafficCenter() {
             />
           )
         ) : (
-          <div style={{ overflowX: "auto" }}>
+          <TableWrap label="流量请求记录">
             <table className="table">
               <thead>
                 <tr>
-                  <th style={{ width: 112 }}>时间</th>
-                  <th style={{ width: 62 }}>方法</th>
-                  <th style={{ width: 170 }}>主机</th>
+                  <th className="u-width-112px" >时间</th>
+                  <th className="u-width-62px" >方法</th>
+                  <th className="u-width-170px" >主机</th>
                   <th>路径</th>
-                  <th style={{ width: 74 }}>状态</th>
-                  <th style={{ width: 86 }}>大小</th>
-                  <th style={{ width: 176 }}>任务</th>
+                  <th className="u-width-74px" >状态</th>
+                  <th className="u-width-86px" >大小</th>
+                  <th className="u-width-176px" >任务</th>
                 </tr>
               </thead>
               <tbody>
@@ -1081,7 +1028,7 @@ export default function TrafficCenter() {
                   return (
                     <tr
                       key={r.id}
-                      className={`clickable ${openId === r.id ? "row-active" : ""}`}
+                      className={`clickable ${openId === r.id ? "row-active" : ""} u-cursor-pointer`}
                       tabIndex={0}
                       onClick={() => setOpenId(r.id)}
                       onKeyDown={(e) => {
@@ -1091,31 +1038,31 @@ export default function TrafficCenter() {
                         }
                       }}
                       aria-label={`查看请求 #${r.id} 详情`}
-                      style={{ cursor: "pointer" }}
+
                     >
-                      <td style={{ whiteSpace: "nowrap" }}>
+                      <td className="nowrap" >
                         <span title={absTime(r.ts)}>{relTime(r.ts)}</span>
-                        <div className="muted mono" style={{ fontSize: 10.5, marginTop: 2 }}>
+                        <div className="muted mono text-2xs u-margin-top-2px" >
                           #{r.id}
                         </div>
                       </td>
                       <td>
-                        <span className="mono" style={{ fontSize: 11.5, fontWeight: 600 }}>
+                        <span className="mono text-sm fw-600" >
                           {r.method || "-"}
                         </span>
                       </td>
-                      <td className="mono" style={{ fontSize: 12, maxWidth: 180 }}>
-                        <div
+                      <td className="mono text-sm u-max-width-180px" >
+                        <div className="u-overflow-hidden u-text-overflow-ellipsis nowrap"
                           title={r.host || ""}
-                          style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+
                         >
                           {r.host || "-"}
                         </div>
                       </td>
-                      <td className="mono" style={{ fontSize: 12, maxWidth: 360 }}>
-                        <div
+                      <td className="mono text-sm u-max-width-360px" >
+                        <div className="u-overflow-hidden u-text-overflow-ellipsis nowrap"
                           title={r.url || r.path || ""}
-                          style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+
                         >
                           {r.path || "/"}
                         </div>
@@ -1124,23 +1071,16 @@ export default function TrafficCenter() {
                         <span className={`chip ${statusClass(st)}`}>{statusText(st)}</span>
                       </td>
                       <td
-                        className="mono"
-                        style={{ fontSize: 12, whiteSpace: "nowrap" }}
+                        className="mono text-sm nowrap"
                         title={`响应记录长度 ${Number.isFinite(len) ? len : 0} 字节`}
                       >
                         {fmtBytes(len)}
                       </td>
-                      <td style={{ maxWidth: 190 }}>
+                      <td className="u-max-width-190px" >
                         {r.task_id ? (
                           <span
-                            className="mono"
-                            style={{
-                              fontSize: 11.5,
-                              display: "block",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
+                            className="mono text-sm u-display-block u-overflow-hidden u-text-overflow-ellipsis nowrap"
+
                             title={`${taskTitleById.get(r.task_id) || ""} ${r.task_id}`.trim()}
                           >
                             {taskShort(r.task_id)}
@@ -1154,37 +1094,25 @@ export default function TrafficCenter() {
                 })}
               </tbody>
             </table>
-          </div>
+          </TableWrap>
         )}
 
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "6px 10px",
-            flexWrap: "wrap",
-            marginTop: 12,
-          }}
+        <div className="flex items-center u-gap-6px-10px flex-wrap u-margin-top-12px"
+
         >
-          <span className="muted" style={{ fontSize: 12 }}>
+          <span className="muted text-sm">
             共 {total.toLocaleString("zh-CN")} 条 · 每页 {PAGE_SIZE} 条 · 第{" "}
             {total > 0 ? shownPage + 1 : 0} / {pageCount} 页
             {rows.length > 0
               ? ` · 当前显示第 ${page * PAGE_SIZE + 1}–${page * PAGE_SIZE + rows.length} 条`
               : ""}
           </span>
-          <div
-            style={{
-              marginLeft: "auto",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              flexWrap: "wrap",
-            }}
+          <div className="u-margin-left-auto inline-flex items-center u-gap-4px flex-wrap"
+
           >
             <button
               type="button"
-              className="btn ghost"
+              className="ghost"
               onClick={() => setPage(0)}
               disabled={loading || page <= 0}
               title="第一页"
@@ -1193,7 +1121,7 @@ export default function TrafficCenter() {
             </button>
             <button
               type="button"
-              className="btn ghost"
+              className="ghost"
               onClick={() => setPage((p) => Math.max(0, p - 1))}
               disabled={loading || page <= 0}
               title="上一页"
@@ -1201,15 +1129,15 @@ export default function TrafficCenter() {
               <Icon name="chevronLeft" size={14} /> 上一页
             </button>
             <span
-              className="mono"
-              style={{ fontSize: 12, opacity: 0.75, padding: "0 4px" }}
+              className="mono text-sm u-opacity-0-75 u-padding-0-4px"
+
               aria-live="polite"
             >
               {shownPage + 1} / {pageCount}
             </span>
             <button
               type="button"
-              className="btn ghost"
+              className="ghost"
               onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
               disabled={loading || page >= pageCount - 1}
               title="下一页"
@@ -1218,7 +1146,7 @@ export default function TrafficCenter() {
             </button>
             <button
               type="button"
-              className="btn ghost"
+              className="ghost"
               onClick={() => setPage(pageCount - 1)}
               disabled={loading || page >= pageCount - 1}
               title="最后一页"
@@ -1233,17 +1161,17 @@ export default function TrafficCenter() {
         <>
           <div className="drawer-mask" onClick={() => setOpenId(null)} />
           <aside
-            className="drawer"
+            className="drawer u-width-min-880px-96vw"
             role="dialog"
             aria-modal="true"
             aria-label={`流量详情 #${openId}`}
-            style={{ width: "min(880px, 96vw)" }}
+
           >
             <div className="drawer-head">
-              <div style={{ minWidth: 0 }}>
+              <div className="u-min-width-0px" >
                 <div
-                  className="drawer-title"
-                  style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+                  className="drawer-title flex items-center u-gap-8px flex-wrap"
+
                 >
                   <span>请求详情</span>
                   <span className="chip">#{openId}</span>
@@ -1254,8 +1182,8 @@ export default function TrafficCenter() {
                   ) : null}
                 </div>
                 <div
-                  className="drawer-sub"
-                  style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}
+                  className="drawer-sub u-overflow-wrap-anywhere u-word-break-break-word"
+
                 >
                   {detail
                     ? `${detail.method || "?"} ${detail.host || ""}${detail.path || ""} · 按 Esc 或点击右侧关闭`
@@ -1277,29 +1205,29 @@ export default function TrafficCenter() {
 
             <div className="drawer-body">
               {detailLoading ? (
-                <div style={{ display: "grid", gap: 10 }} aria-busy="true">
-                  <div className="skeleton" style={{ height: 34 }} />
-                  <div className="skeleton" style={{ height: 104 }} />
-                  <div className="skeleton" style={{ height: 34 }} />
-                  <div className="skeleton" style={{ height: 190 }} />
-                  <div className="muted" style={{ fontSize: 12 }}>
+                <div className="u-display-grid u-gap-10px"  aria-busy="true">
+                  <div className="skeleton u-height-34px"  />
+                  <div className="skeleton u-height-104px"  />
+                  <div className="skeleton u-height-34px"  />
+                  <div className="skeleton u-height-190px"  />
+                  <div className="muted text-sm">
                     正在读取请求 / 响应头与完整正文…
                   </div>
                 </div>
               ) : detailErr ? (
                 <div
-                  className="banner err"
+                  className="banner err items-center flex-wrap"
                   role="alert"
-                  style={{ alignItems: "center", flexWrap: "wrap" }}
+
                 >
                   <Icon name="x" size={15} />
-                  <span style={{ flex: "1 1 220px", minWidth: 0 }}>
+                  <span className="u-flex-1-1-220px u-min-width-0px" >
                     读取请求详情失败：{detailErr}
                   </span>
                   <button
                     type="button"
-                    className="ghost"
-                    style={{ marginLeft: "auto" }}
+                    className="ghost u-margin-left-auto"
+
                     onClick={() => setDetailReload((n) => n + 1)}
                   >
                     <Icon name="refresh" size={13} /> 重试
@@ -1322,7 +1250,7 @@ export default function TrafficCenter() {
             </div>
 
             <div className="drawer-foot">
-              <button type="button" className="btn ghost" onClick={() => setOpenId(null)}>
+              <button type="button" className="ghost" onClick={() => setOpenId(null)}>
                 关闭
               </button>
             </div>

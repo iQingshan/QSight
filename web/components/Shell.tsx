@@ -110,7 +110,9 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   // trailingSlash 下 usePathname 会返回 "/chat/"，统一去掉尾斜杠再比对
   const path = (pathname || "/").replace(/\/+$/, "") || "/";
   const active = path.startsWith("/tasks") || path.startsWith("/task") ? "/tasks" : path;
-  const pageTitle = path.startsWith("/task") ? "任务详情" : (PAGE_TITLE[active] || "工作台");
+  // `/tasks` 是列表（标题“任务”），只有 `/task` 才是任务详情。
+  const pageTitle = path === "/task" || path.startsWith("/task/")
+    ? "任务详情" : (PAGE_TITLE[active] || "工作台");
   const isChat = path === "/chat";
 
   useEffect(() => { setNavOpen(false); }, [pathname]);
@@ -119,7 +121,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
     <ToastProvider>
       <div className="layout">
         <aside className={`sidebar ${navOpen ? "open" : ""}`}>
-          <div className="brand" onClick={() => router.push("/")} style={{ cursor: "pointer" }}>
+          <div className="brand u-cursor-pointer" onClick={() => router.push("/")} >
             <div className="brand-mark"><Icon name="shield" size={19} /></div>
             <div>
               <div className="brand-text">Q<em>Sight</em></div>
@@ -127,19 +129,22 @@ export default function Shell({ children }: { children: React.ReactNode }) {
             </div>
           </div>
 
-          {NAV_GROUPS.map((g) => (
-            <div key={g.group} className="nav-group">
-              <div className="nav-group-title">{g.group}</div>
-              {g.items.map((n) => (
-                <Link key={n.href} href={n.href}
-                      className={`nav-item ${active === n.href ? "active" : ""}`}>
-                  <Icon name={n.icon} size={16} />
-                  <span className="nav-label">{n.label}</span>
-                  {n.href === "/approvals" && pending > 0 && <span className="nav-badge">{pending}</span>}
-                </Link>
-              ))}
-            </div>
-          ))}
+          <nav className="sidebar-nav" aria-label="主导航">
+            {NAV_GROUPS.map((g) => (
+              <div key={g.group} className="nav-group">
+                <div className="nav-group-title">{g.group}</div>
+                {g.items.map((n) => (
+                  <Link key={n.href} href={n.href}
+                        aria-current={active === n.href ? "page" : undefined}
+                        className={`nav-item ${active === n.href ? "active" : ""}`}>
+                    <Icon name={n.icon} size={16} />
+                    <span className="nav-label">{n.label}</span>
+                    {n.href === "/approvals" && pending > 0 && <span className="nav-badge">{pending}</span>}
+                  </Link>
+                ))}
+              </div>
+            ))}
+          </nav>
 
           <div className="sidebar-foot">
             <div className="account" title={me ? `登录身份：${me.sub}` : "未登录 · 本地模式"}>
@@ -156,25 +161,25 @@ export default function Shell({ children }: { children: React.ReactNode }) {
                 <Icon name="settings" size={14} />
               </button>
             </div>
-            <button className="ghost" onClick={toggleTheme} style={{ justifyContent: "flex-start" }}>
+            <button className="ghost justify-start" onClick={toggleTheme} >
               <Icon name={theme === "light" ? "moon" : "sun"} size={15} />
               {theme === "light" ? "切换深色" : "切换浅色"}
             </button>
             <div className="agent-card">
               <div className="row">
                 <span className="live" style={{ background: health ? undefined : "var(--bad)" }} />
-                <span style={{ color: "var(--text)" }}>{health ? "引擎在线" : "引擎离线"}</span>
+                <span className="text-default" >{health ? "引擎在线" : "引擎离线"}</span>
               </div>
-              <div className="row" style={{ marginTop: 6, gap: 6 }}>
+              <div className="row u-margin-top-6px u-gap-6px" >
                 <Icon name="lock" size={13} />
                 <span>范围保护 · 已开启</span>
               </div>
-              <div className="row" style={{ marginTop: 6, gap: 6 }}>
+              <div className="row u-margin-top-6px u-gap-6px" >
                 <Icon name="bolt" size={13} />
                 <span>沙箱执行 · 已启用</span>
               </div>
             </div>
-            <div className="muted" style={{ fontSize: 11, padding: "0 4px" }}>v0.3 · Next.js / LangGraph</div>
+            <div className="muted text-xs u-padding-0-4px" >v0.3 · Next.js / LangGraph</div>
           </div>
         </aside>
 

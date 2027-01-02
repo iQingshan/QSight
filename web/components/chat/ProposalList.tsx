@@ -46,29 +46,24 @@ export default function ProposalList({
     .sort((a, b) => timeKey(b.decided_at ?? b.created_at) - timeKey(a.decided_at ?? a.created_at));
 
   return (
-    <div style={{ display: "grid", gap: 8, minWidth: 0, marginTop: 6 }}>
+    <div className="u-display-grid u-gap-8px u-min-width-0px u-margin-top-6px" >
       {pending.length > 0 ? (
-        <div style={{ display: "grid", gap: 8, minWidth: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <span style={{ fontWeight: 650, fontSize: 12.5 }}>待确认提案（{pending.length}）</span>
-            <span className="muted" style={{ fontSize: 11.5 }}>
+        <div className="u-display-grid u-gap-8px u-min-width-0px" >
+          <div className="flex items-center u-gap-8px flex-wrap" >
+            <span className="text-base fw-650">待确认提案（{pending.length}）</span>
+            <span className="muted text-sm">
               写回主任务前需要你确认，不会静默执行
             </span>
             {readOnly ? (
-              <span className="chip chip-warn" style={{ fontSize: 10.5, padding: "1px 7px" }}>
+              <span className="chip chip-warn text-2xs u-padding-1px-7px" >
                 只读模式 · 暂不可写回
               </span>
             ) : null}
           </div>
-          <div
-            style={{
-              display: "grid",
-              gap: 8,
-              minWidth: 0,
-              ...(maxPendingHeight && maxPendingHeight > 0
+          <div className="u-display-grid u-gap-8px u-min-width-0px"
+            style={{ ...(maxPendingHeight && maxPendingHeight > 0
                 ? { maxHeight: maxPendingHeight, overflowY: "auto", paddingRight: 2 }
-                : {}),
-            }}
+                : {}) }}
           >
             {pending.map((p) => (
               <ProposalCard
@@ -85,10 +80,10 @@ export default function ProposalList({
 
       {processed.length > 0 && showHistory ? (
         <details>
-          <summary className="muted" style={{ cursor: "pointer", fontSize: 11.5, userSelect: "none" }}>
+          <summary className="muted text-sm u-cursor-pointer u-user-select-none" >
             {historyLabel}（{processed.length}）
           </summary>
-          <div style={{ display: "grid", gap: 8, marginTop: 8, minWidth: 0 }}>
+          <div className="u-display-grid u-gap-8px u-margin-top-8px u-min-width-0px" >
             {processed.map((p) => (
               <ProposalCard key={String(p.id)} proposal={p} readOnly onConfirm={onConfirm} onReject={onReject} />
             ))}

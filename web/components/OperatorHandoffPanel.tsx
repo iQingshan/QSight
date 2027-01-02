@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type { Handoff, HandoffPhase, TakeoverScreenshot, TakeoverStatus } from "@/lib/api";
-import { Card, Icon, relTime, useToast } from "@/components/ui";
+import { Card, Empty, Icon, Notice, relTime, useToast } from "@/components/ui";
 
 /**
  * Operator handoff queue（人工接管：图形验证码 / 短信 / 2FA / 浏览器）。
@@ -171,8 +171,8 @@ function TakeoverLive({ taskId, handoffId }: { taskId: string; handoffId: string
 
   return (
     <div>
-      <div className="row wrap" style={{ justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
-        <div className="row wrap" style={{ gap: 6, fontSize: 12 }}>
+      <div className="row wrap justify-between u-gap-8px u-margin-bottom-8px" >
+        <div className="row wrap text-sm u-gap-6px" >
           <span className="chip ok">
             <Icon name="target" size={12} /> 操作员实时画面
           </span>
@@ -188,29 +188,23 @@ function TakeoverLive({ taskId, handoffId }: { taskId: string; handoffId: string
           ) : null}
           {url ? (
             <span
-              className="mono muted"
+              className="mono muted text-sm u-max-width-420px u-overflow-hidden u-text-overflow-ellipsis nowrap"
               title={url}
-              style={{
-                fontSize: 11.5,
-                maxWidth: 420,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
+
             >
               {url}
             </span>
           ) : null}
           {state ? (
-            <span className="muted" style={{ fontSize: 11.5 }}>· 已捕获 {state.captures} 条流量</span>
+            <span className="muted text-sm">· 已捕获 {state.captures} 条流量</span>
           ) : null}
           {updatedAt ? (
-            <span className="muted" style={{ fontSize: 11.5 }}>
+            <span className="muted text-sm">
               · 画面更新于 {relTime(new Date(updatedAt).toISOString())}
             </span>
           ) : null}
         </div>
-        <div className="row" style={{ gap: 6 }}>
+        <div className="row u-gap-6px" >
           <button
             type="button"
             className="ghost"
@@ -237,37 +231,26 @@ function TakeoverLive({ taskId, handoffId }: { taskId: string; handoffId: string
       </div>
 
       {err ? (
-        <div className="banner" style={{ marginBottom: 8, fontSize: 12 }}>
-          <Icon name="x" size={14} /> 实时画面刷新失败：{err}
-        </div>
+        <Notice icon="x">实时画面刷新失败：{err}</Notice>
       ) : null}
       {notice ? (
         <div
-          className="row"
-          style={{ gap: 6, fontSize: 12, color: "var(--muted)", marginBottom: shot ? 8 : 0 }}
+          className="row text-sm text-muted u-gap-6px"
+          style={{ marginBottom: shot ? 8 : 0 }}
         >
           <Icon name="clock" size={13} /> <span>{notice}</span>
         </div>
       ) : null}
       {shot ? (
-        <img
+        <img className="u-display-block u-width-100 u-max-height-460px u-object-fit-contain u-object-position-top-center u-border-1px-solid-var-line u-border-radius-8px u-background-var-surface-3"
           alt={`任务 ${taskId} 浏览器实时画面`}
           src={shot}
-          style={{
-            display: "block",
-            width: "100%",
-            maxHeight: 460,
-            objectFit: "contain",
-            objectPosition: "top center",
-            border: "1px solid var(--line)",
-            borderRadius: 8,
-            background: "#0b1020",
-          }}
+
         />
       ) : refreshing && !state ? (
-        <div className="skeleton" style={{ height: 160 }} />
+        <div className="skeleton u-height-160px"  />
       ) : null}
-      <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>
+      <div className="muted text-sm mt-6">
         画面只读、自动刷新；验证完成后点“交还任务”，agent 会继续使用同一个浏览器上下文（截图不写入报告/备注）。
       </div>
     </div>
@@ -392,7 +375,7 @@ export default function OperatorHandoffPanel({
   return (
     <Card
       title={
-        <span className="row" style={{ gap: 7 }}>
+        <span className="row u-gap-7px" >
           <Icon name="user" size={15} /> 操作员接管
           {pendingCount > 0 ? (
             <span className="chip bad">
@@ -405,7 +388,7 @@ export default function OperatorHandoffPanel({
         </span>
       }
       extra={
-        <div className="row" style={{ gap: 6 }}>
+        <div className="row u-gap-6px" >
           <button
             type="button"
             className="ghost"
@@ -431,7 +414,7 @@ export default function OperatorHandoffPanel({
       }
     >
       {collapsed ? (
-        <div className="muted" style={{ fontSize: 12 }}>
+        <div className="muted text-sm">
           {pendingCount > 0 || approvedCount > 0
             ? `${pendingCount} 条待处理，${approvedCount} 条生效中；点击“展开”处理。`
             : "暂无待接管的请求。点击“展开”查看接管队列或发起接管请求。"}
@@ -439,28 +422,20 @@ export default function OperatorHandoffPanel({
       ) : (
         <>
       {err && (
-        <div className="banner" style={{ marginBottom: 10 }}>
-          <Icon name="x" size={15} /> {err}
-        </div>
+        <Notice>{err}</Notice>
       )}
 
       {showForm && (
-        <form
+        <form className="u-border-1px-solid-var-line u-border-radius-10px u-padding-12px u-margin-bottom-12px u-background-var-surface-2"
           onSubmit={(e) => {
             e.preventDefault();
             submit();
           }}
-          style={{
-            border: "1px solid var(--line)",
-            borderRadius: 10,
-            padding: 12,
-            marginBottom: 12,
-            background: "var(--surface-2)",
-          }}
+
         >
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10 }}>
+          <div className="u-display-grid u-grid-template-columns-repeat-auto-fit-minmax-190px-1fr u-gap-10px" >
             <label>
-              <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>关联任务 ID</div>
+              <div className="muted text-sm mb-4">关联任务 ID</div>
               <input
                 list="operator-handoff-task-ids"
                 value={taskId}
@@ -477,7 +452,7 @@ export default function OperatorHandoffPanel({
               </datalist>
             </label>
             <label>
-              <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>接管阶段</div>
+              <div className="muted text-sm mb-4">接管阶段</div>
               <select value={phase} onChange={(e) => setPhase(e.target.value as HandoffPhase)}>
                 {PHASES.map((p) => (
                   <option key={p.value} value={p.value}>
@@ -487,7 +462,7 @@ export default function OperatorHandoffPanel({
               </select>
             </label>
             <label>
-              <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>说明（可选）</div>
+              <div className="muted text-sm mb-4">说明（可选）</div>
               <input
                 value={reason}
                 onChange={(e) => setReason(e.target.value)}
@@ -497,14 +472,14 @@ export default function OperatorHandoffPanel({
             </label>
           </div>
           <div
-            className="row wrap"
-            style={{ justifyContent: "space-between", gap: 10, marginTop: 10 }}
+            className="row wrap justify-between u-gap-10px u-margin-top-10px"
+
           >
-            <span className="muted" style={{ fontSize: 11.5 }}>
+            <span className="muted text-sm">
               说明与备注只写状态；短信 / 2FA 验证码、密码、Cookie 不要填在这里。
             </span>
-            <div className="row" style={{ gap: 8 }}>
-              <button type="button" className="btn ghost" disabled={submitting} onClick={() => setShowForm(false)}>
+            <div className="row u-gap-8px" >
+              <button type="button" className="ghost" disabled={submitting} onClick={() => setShowForm(false)}>
                 取消
               </button>
               <button type="submit" className="primary" disabled={submitting || !taskId.trim()}>
@@ -516,42 +491,36 @@ export default function OperatorHandoffPanel({
       )}
 
       {loading ? (
-        <div className="skeleton" style={{ height: 40 }} />
+        <div className="skeleton u-height-40px"  />
       ) : items.length === 0 ? (
-        <div className="row wrap" style={{ gap: 8, color: "var(--muted)", fontSize: 13 }}>
-          <Icon name="check" size={14} />
-          <span>
-            暂无待接管的请求。agent 遇到验证码、短信、2FA、需要人工操作浏览器，或请求访问任务范围外的出网目标时会在这里发起申请。
-          </span>
-        </div>
+        <Empty
+          icon="check"
+          title="暂无待接管的请求"
+          hint="agent 遇到验证码、短信、2FA、需要人工操作浏览器，或请求访问任务范围外的出网目标时会在这里发起申请。"
+        />
       ) : (
-        <div className="stack" style={{ gap: 8 }}>
+        <div className="stack u-gap-8px" >
           {items.map((h) => {
             const isBusy = busy?.id === h.id;
             const pending = h.status === "pending";
             const approved = h.status === "approved";
             return (
-              <div
+              <div className="u-border-1px-solid-var-line u-border-radius-10px u-padding-10px-12px u-background-var-surface-2"
                 key={h.id}
-                style={{
-                  border: "1px solid var(--line)",
-                  borderRadius: 10,
-                  padding: "10px 12px",
-                  background: "var(--surface-2)",
-                }}
+
               >
-                <div className="row wrap" style={{ justifyContent: "space-between", gap: 8 }}>
-                  <div className="row wrap" style={{ gap: 6 }}>
+                <div className="row wrap justify-between u-gap-8px" >
+                  <div className="row wrap u-gap-6px" >
                     <span className={`chip ${pending ? "bad" : approved ? "ok" : "chip-muted"}`}>
                       <Icon name={pending ? "clock" : isEgress(h) ? "target" : "user"} size={12} /> {statusLabel(h)}
                     </span>
                     <span className="chip">{PHASE_LABEL[h.phase] || h.phase}</span>
-                    <span className="mono muted" style={{ fontSize: 12 }}>{h.id}</span>
+                    <span className="mono muted text-sm">{h.id}</span>
                   </div>
-                  <span className="muted" style={{ fontSize: 11.5 }}>{relTime(h.created_at)}</span>
+                  <span className="muted text-sm">{relTime(h.created_at)}</span>
                 </div>
 
-                <div className="row wrap" style={{ gap: 6, marginTop: 8, fontSize: 12 }}>
+                <div className="row wrap text-sm u-gap-6px u-margin-top-8px" >
                   <span className="muted">任务</span>
                   {onOpen ? (
                     <button
@@ -578,14 +547,14 @@ export default function OperatorHandoffPanel({
                 </div>
 
                 {approved && (h.approved_by || h.approved_at) ? (
-                  <div className="muted" style={{ fontSize: 12, marginTop: 5 }}>
+                  <div className="muted text-sm u-margin-top-5px" >
                     已由 {h.approved_by || "operator"} 批准
                     {h.approved_at ? ` · ${relTime(h.approved_at)}` : ""}
                     {h.approval_note ? ` · ${h.approval_note}` : ""}
                   </div>
                 ) : null}
 
-                <div className="row wrap" style={{ gap: 8, marginTop: 10 }}>
+                <div className="row wrap u-gap-8px u-margin-top-10px" >
                   <input
                     value={notes[h.id] || ""}
                     onChange={(e) => setNotes((n) => ({ ...n, [h.id]: e.target.value }))}
@@ -593,7 +562,8 @@ export default function OperatorHandoffPanel({
                     aria-label={`${h.id} 处理备注`}
                     maxLength={200}
                     disabled={isBusy}
-                    style={{ flex: "1 1 220px", minWidth: 170, padding: "6px 9px", fontSize: 12 }}
+                    className="text-sm u-flex-1-1-220px u-min-width-170px u-padding-6px-9px"
+
                   />
                   {pending ? (
                     <>
@@ -637,12 +607,12 @@ export default function OperatorHandoffPanel({
                 </div>
 
                 {approved && !isEgress(h) ? (
-                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--line)" }}>
+                  <div className="u-margin-top-10px u-padding-top-10px u-border-top-1px-solid-var-line" >
                     <TakeoverLive key={h.id} taskId={h.task_id} handoffId={h.id} />
                   </div>
                 ) : null}
                 {approved && isEgress(h) ? (
-                  <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>
+                  <div className="muted text-sm mt-6">
                     出网审批仅对本任务的该 host:port 生效，直到撤销；不是浏览器接管，没有接管画面。
                   </div>
                 ) : null}

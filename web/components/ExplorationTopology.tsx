@@ -19,6 +19,7 @@ const KIND_COLOR: Record<string, string> = {
   goal: "#e9b949", chain: "#818cf8", hypothesis: "#c084fc", intent: "#60a5fa",
   fact: "#34d399", finding: "#f87171", asset: "#94a3b8", digest: "#a78bfa", other: "#9ca3af",
 };
+const KIND_COLOR_FALLBACK = KIND_COLOR.other;
 const COMPACT_CAP: Record<string, number> = {
   goal: 8, chain: 10, hypothesis: 8, intent: 24, fact: 14, finding: 16,
   asset: 8, digest: 6, other: 6,
@@ -115,9 +116,9 @@ function ExplorationTopology({ nodes, edges, height = 500 }: {
   };
 
   return (
-    <div style={{ position: "relative" }}>
-      <div className="row" style={{ gap: 6, marginBottom: 8, alignItems: "center", flexWrap: "wrap" }}>
-        <span className="muted" style={{ fontSize: 12 }}>
+    <div className="u-position-relative" >
+      <div className="row u-gap-6px u-margin-bottom-8px items-center flex-wrap" >
+        <span className="muted text-sm">
           显示 {selectedCount}/{total} 节点 · {visibleEdges.length} 边
         </span>
         <button type="button" className={`tl-viewbtn ${compact ? "on" : ""}`}
@@ -127,17 +128,15 @@ function ExplorationTopology({ nodes, edges, height = 500 }: {
         {KIND_ORDER.filter((k) => allCounts[k]).map((k) => {
           const off = hidden.includes(k);
           return (
-            <button key={k} type="button" className="chip" onClick={() => toggleKind(k)}
+            <button key={k} type="button" className="chip u-cursor-pointer" onClick={() => toggleKind(k)}
                     title={`点击${off ? "显示" : "隐藏"}${KIND_LABEL[k]}`}
-                    style={{ cursor: "pointer", opacity: off ? 0.4 : 1,
-                             borderColor: `${KIND_COLOR[k]}66` }}>
-              <i style={{ width: 8, height: 8, borderRadius: 9, background: KIND_COLOR[k],
-                          display: "inline-block", marginRight: 5 }} />
+                    style={{ opacity: off ? 0.4 : 1, borderColor: `${KIND_COLOR[k]}66` }}>
+              <i className="u-width-8px u-height-8px u-border-radius-9px u-display-inline-block u-margin-right-5px" style={{ background: KIND_COLOR[k] }} />
               {KIND_LABEL[k]} {allCounts[k]}
             </button>
           );
         })}
-        <span style={{ flex: 1 }} />
+        <span className="flex-1"  />
         <button type="button" className="ghost" onClick={() => setZoom((z) => Math.min(2.5, z * 1.15))}>＋</button>
         <button type="button" className="ghost" onClick={() => setZoom((z) => Math.max(0.4, z / 1.15))}>－</button>
         <button type="button" className="ghost" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }}>
@@ -148,10 +147,8 @@ function ExplorationTopology({ nodes, edges, height = 500 }: {
                  placeholder="搜索节点 / 摘要 / 状态…" />
         </div>
       </div>
-      <div ref={boxRef}
-           style={{ height: height, overflow: "hidden", border: "1px solid var(--line)",
-                    borderRadius: 10, background: "var(--surface-2)", cursor: "grab",
-                    touchAction: "none", overscrollBehavior: "contain" }}>
+      <div className="u-overflow-hidden u-border-1px-solid-var-line u-border-radius-10px u-background-var-surface-2 u-cursor-grab u-touch-action-none u-overscroll-behavior-contain" ref={boxRef}
+           style={{ height: height }}>
         <svg
           viewBox="0 0 1500 640"
           width="100%" height="100%"
@@ -182,17 +179,16 @@ function ExplorationTopology({ nodes, edges, height = 500 }: {
             {selected.map((n: any) => {
               const p = pos[n.id];
               if (!p) return null;
-              const color = KIND_COLOR[p.kind] || "#9ca3af";
+              const color = KIND_COLOR[p.kind] || KIND_COLOR_FALLBACK;
               const label = truncate(n.summary || `#${n.id}`, compact ? 13 : 22);
               const w = Math.max(28, 26 + label.length * 5.7);
               return (
-                <g key={n.id} className="topo-node" transform={`translate(${p.x} ${p.y})`}
-                   onClick={(e) => { e.stopPropagation(); setSel(n); }} style={{ cursor: "pointer" }}>
+                <g key={n.id} className="topo-node u-cursor-pointer" transform={`translate(${p.x} ${p.y})`}
+                   onClick={(e) => { e.stopPropagation(); setSel(n); }} >
                   <title>{`${KIND_LABEL[p.kind] || p.kind} #${n.id} [${n.state || "-"}]\n${String(n.summary || "")}`}</title>
                   <rect x={-w / 2} y={-10} width={w} height={20} rx={10}
                         fill={`${color}1f`} stroke={`${color}99`} strokeWidth={1} />
-                  <circle cx={-w / 2 + 9} cy={0} r={4}
-                          fill={p.kind === "finding" ? "#f87171" : color} />
+                  <circle cx={-w / 2 + 9} cy={0} r={4} fill={color} />
                   <text x={-w / 2 + 17} y={3.4} fontSize={9.5} fill="currentColor" opacity={0.88}>
                     {label}
                   </text>
@@ -205,7 +201,7 @@ function ExplorationTopology({ nodes, edges, height = 500 }: {
       {sel ? (
         <aside className="topo-drawer">
           <div className="topo-drawer-head">
-            <span className="chip"><i style={{ width: 8, height: 8, borderRadius: 9, background: KIND_COLOR[kindOf(sel)] || "#999", display: "inline-block", marginRight: 5 }} />{KIND_LABEL[kindOf(sel)] || kindOf(sel)} #{sel.id}</span>
+            <span className="chip"><i className="u-width-8px u-height-8px u-border-radius-9px u-display-inline-block u-margin-right-5px" style={{ background: KIND_COLOR[kindOf(sel)] || KIND_COLOR_FALLBACK }} />{KIND_LABEL[kindOf(sel)] || kindOf(sel)} #{sel.id}</span>
             <button type="button" className="ghost icon" onClick={() => setSel(null)} title="关闭"><span aria-hidden="true">×</span></button>
           </div>
           <div className="topo-drawer-meta">
@@ -215,7 +211,7 @@ function ExplorationTopology({ nodes, edges, height = 500 }: {
           <div className="topo-drawer-body">{String(sel.summary || "（无摘要）")}</div>
         </aside>
       ) : null}
-      <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>
+      <div className="muted text-sm mt-6">
         图上滚轮只缩放（不滚动页面）· 空白处拖拽平移 · 点击图例隐藏/显示类型 · 悬停节点看完整摘要。
       </div>
     </div>

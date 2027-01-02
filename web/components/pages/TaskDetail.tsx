@@ -3,7 +3,7 @@ import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { api, openActivityStream } from "@/lib/api";
 import type { Activity, Approval, Asset, Finding, Graph, Task } from "@/lib/types";
-import { Card, Copyable, Empty, Icon, Mark, StatusPill, relTime, useToast } from "@/components/ui";
+import { Card, CodeBlock, Copyable, Empty, Icon, Mark, Notice, PageHeader, PageState, StatusPill, TableWrap, Tabs, relTime, useToast } from "@/components/ui";
 import ForceGraph from "@/components/ForceGraph";
 import { FindingList } from "@/components/Findings";
 import FactsPanel from "@/components/FactsPanel";
@@ -23,6 +23,7 @@ const TAB_LABEL: Record<Tab, string> = {
   world: "战役 / 世界模型", activity: "探索流", questions: "调度", graph: "探索图", findings: "发现", coverage: "覆盖", agents: "子 Agent", facts: "事实", assets: "资产", traffic: "请求画像",
   approvals: "审批", files: "工作区", traces: "轨迹回放",
 };
+const VISIBLE_TABS: Tab[] = ["overview", "activity", "questions", "findings", "assets", "coverage", "graphs", "files"];
 
 // 有界图默认上限（后端默认也是 160）；完整图只在用户主动点击时拉。
 const GRAPH_LIMIT = 160;
@@ -628,7 +629,18 @@ export default function TaskDetail({ id }: { id: string }) {
   };
 
   if (!task) {
-    return <div className="stack"><div className="skeleton" style={{ height: 40, width: "40%" }} /><div className="skeleton" style={{ height: 120 }} /></div>;
+    if (err) {
+      return (
+        <div className="stack">
+          <PageState icon="bug" title="任务加载失败" message={err}
+            actions={<>
+              <button type="button" onClick={() => void loadTask()}><Icon name="refresh" size={14} /> 重试</button>
+              <a className="button ghost" href="/tasks">返回任务列表</a>
+            </>} />
+        </div>
+      );
+    }
+    return <div className="stack"><div className="skeleton u-height-40px u-width-40"  /><div className="skeleton u-height-120px"  /></div>;
   }
 
   const nodes = graph?.nodes ?? [];
@@ -641,23 +653,18 @@ export default function TaskDetail({ id }: { id: string }) {
 
   return (
     <div>
-      <div className="page-head">
-        <div>
-          <div className="row" style={{ gap: 10 }}>
-            <h1>{task.title || "任务"}</h1>
-            <StatusPill status={task.status} />
-            {task.terminal_reason && <span className="chip">{task.terminal_reason}</span>}
-          </div>
-          <div className="row" style={{ gap: 12, marginTop: 8 }}>
+      <PageHeader title={task.title || "任务"}
+        meta={<><StatusPill status={task.status} />{task.terminal_reason && <span className="chip">{task.terminal_reason}</span>}</>}
+        subtitle={
+          <span className="row wrap gap-12">
             <Copyable text={task.id} />
             <span className="muted">·</span>
-            <span className="muted" style={{ fontSize: 12.5 }}>{relTime(task.created_at)} 创建</span>
+            <span className="muted text-sm">{relTime(task.created_at)} 创建</span>
             <span className="muted">·</span>
-            <span className="muted" style={{ fontSize: 12.5 }}>轮次 {task.rounds}</span>
-          </div>
-        </div>
-        <div className="spacer" />
-        <div className="row" style={{ gap: 8 }}>
+            <span className="muted text-sm">轮次 {task.rounds}</span>
+          </span>
+        }
+        actions={<>
           <button onClick={() => control("pause")} disabled={task.status !== "running"}><Icon name="pause" size={14} /> 暂停</button>
           <button onClick={() => control("resume")} disabled={!["paused", "stopped", "awaiting_approval"].includes(task.status)}>
             <Icon name="play" size={14} /> 恢复
@@ -665,16 +672,15 @@ export default function TaskDetail({ id }: { id: string }) {
           <button className="danger" onClick={() => control("stop")} disabled={["done", "stopped"].includes(task.status)}>
             <Icon name="stop" size={14} /> 停止
           </button>
-        </div>
-      </div>
+        </>} />
 
-      {err && <div className="banner"><Icon name="x" size={15} /> {err}</div>}
+      {err && <Notice>{err}</Notice>}
 
       <TaskGoalBar id={id} />
 
       {["done", "failed", "stopped"].includes(task.status) && (
-        <Card title="继续这个任务" extra={<a className="btn ghost" href={`/chat?task=${id}`}>去对话里继续</a>}>
-          <div className="row" style={{ gap: 10 }}>
+        <Card title="继续这个任务" extra={<a className="button ghost" href={`/chat?task=${id}`}>去对话里继续</a>}>
+          <div className="row u-gap-10px task-continue-row" >
             <input value={cont} placeholder="补充方向或新目标；留空则按现有事实继续探索"
               onChange={(e) => setCont(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && doContinue()} />
@@ -683,7 +689,7 @@ export default function TaskDetail({ id }: { id: string }) {
         </Card>
       )}
 
-      <div className="row wrap" style={{ gap: 8, marginBottom: 16 }}>
+      <div className="row wrap u-gap-8px u-margin-bottom-16px" >
         {task.scope.map((s) => <span key={s} className="chip mono">{s}</span>)}
         <span className="chip"><Icon name="target" size={13} /> 覆盖 {task.coverage?.assets_tested ?? 0}/{task.coverage?.assets_total ?? 0}</span>
         <span className="chip"><Icon name="bolt" size={13} /> token≈{task.token_used}</span>
@@ -707,12 +713,12 @@ export default function TaskDetail({ id }: { id: string }) {
         <Card className="card hover" title={`待审批（${approvals.length}）`} extra={<span className="chip bad">阻塞中</span>}>
           <div className="stack">
             {approvals.map((a) => (
-              <div key={a.id} className="row" style={{ justifyContent: "space-between", gap: 12 }}>
-                <div style={{ minWidth: 0 }}>
-                  <div className="mono" style={{ color: "#ffc2cc", whiteSpace: "pre-wrap" }}>{a.command}</div>
-                  <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>{a.tool} · {a.reason || "需要人工确认"}</div>
+              <div key={a.id} className="row justify-between u-gap-12px" >
+                <div className="u-min-width-0px" >
+                  <div className="mono text-bad pre-wrap">{a.command}</div>
+                  <div className="muted text-sm u-margin-top-3px" >{a.tool} · {a.reason || "需要人工确认"}</div>
                 </div>
-                <div className="row" style={{ gap: 8 }}>
+                <div className="row u-gap-8px" >
                   <button className="primary" onClick={() => decide(a.id, "allow")}><Icon name="check" size={14} /> 放行</button>
                   <button className="danger" onClick={() => decide(a.id, "deny")}><Icon name="x" size={14} /> 拒绝</button>
                 </div>
@@ -722,21 +728,21 @@ export default function TaskDetail({ id }: { id: string }) {
         </Card>
       )}
 
-      <div className="row" style={{ margin: "20px 0 12px", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-        <div className="tabs">
-          {(["overview", "activity", "questions", "findings", "assets", "coverage", "graphs", "files"] as Tab[]).map((t) => (
-            <div key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
-              {t === "files" ? "工作区" : TAB_LABEL[t]}
-            </div>
-          ))}
-        </div>
-        <div className="row" style={{ gap: 8 }}>
-          <input value={steer} placeholder="输入纠偏：暂停全部旧意图，按纠偏重新规划…" onChange={(e) => setSteer(e.target.value)}
-            style={{ width: 360, maxWidth: "100%" }} onKeyDown={(e) => e.key === "Enter" && doSteer()} />
+      <div className="row u-margin-20px-0-12px justify-between flex-wrap u-gap-10px" >
+        <Tabs items={VISIBLE_TABS.map((t) => ({
+          key: t, label: t === "files" ? "工作区" : TAB_LABEL[t],
+        }))} value={tab} onChange={(k) => setTab(k as Tab)}
+          ariaLabel="任务视图" idBase="task-detail" withPanels />
+        <div className="row wrap u-gap-8px task-steer-row" >
+          <input className="u-width-360px u-max-width-100" value={steer} placeholder="输入纠偏：暂停全部旧意图，按纠偏重新规划…" onChange={(e) => setSteer(e.target.value)}
+             onKeyDown={(e) => e.key === "Enter" && doSteer()} />
           <button onClick={doSteer} disabled={!steer.trim()}><Icon name="arrow" size={14} /> 纠偏</button>
         </div>
       </div>
 
+      <div role={VISIBLE_TABS.includes(tab) ? "tabpanel" : undefined}
+           id={VISIBLE_TABS.includes(tab) ? `task-detail-panel-${tab}` : undefined}
+           aria-labelledby={VISIBLE_TABS.includes(tab) ? `task-detail-tab-${tab}` : undefined}>
       {tab === "graphs" && <ThreeGraphWorkspace taskId={id} onOpenTab={(t) => setTab(t as Tab)} />}
 
       {tab === "overview" && <SightOverview taskId={id} onOpenTab={(t) => setTab(t as Tab)} />}
@@ -766,7 +772,7 @@ export default function TaskDetail({ id }: { id: string }) {
           <Card
             title={`探索视图（${graph.nodes.length}${graph.total_nodes > graph.nodes.length ? ` / ${graph.total_nodes}` : ""} 节点 / ${graph.edges.length} 边）`}
             extra={
-              <div className="row" style={{ gap: 6, alignItems: "center" }}>
+              <div className="row u-gap-6px items-center" >
                 {graph.total_nodes > graph.nodes.length ? (
                   <span className="chip chip-muted"
                         title={`全量 ${graph.total_nodes} 节点 / ${graph.total_edges} 边 / ${graph.total_anchors} 锚点；默认只画最近节点 + 活跃主线`}>
@@ -786,7 +792,7 @@ export default function TaskDetail({ id }: { id: string }) {
             <ForceGraph nodes={(graph.nodes || []) as any} edges={(graph.edges || []) as any} height={560} />
           </Card>
         ) : graphLoading ? (
-          <div className="skeleton" style={{ height: 420 }} />
+          <div className="skeleton u-height-420px"  />
         ) : <Empty icon="graph" title="还没有探索图" hint="任务跑起来后节点会逐步出现" />
       )}
 
@@ -865,7 +871,7 @@ export default function TaskDetail({ id }: { id: string }) {
                   <div className="list">
                     {traffic.dup_clusters.map((d: any) => (
                       <div className="row" key={`${d.method} ${d.url}`}>
-                        <span className="mono" style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis" }}>
+                        <span className="mono flex-1 u-overflow-hidden u-text-overflow-ellipsis" >
                           <i className="muted">{d.method}</i> {d.url}
                         </span>
                         <span className="chip">×{d.times}</span>
@@ -881,6 +887,7 @@ export default function TaskDetail({ id }: { id: string }) {
               {sessions.length === 0 ? (
                 <div className="muted">本任务还没建会话。需要保持登录态/长连接时用 `session_open`。</div>
               ) : (
+                <TableWrap label="会话列表">
                 <table className="table">
                   <thead><tr><th>#</th><th>类型</th><th>目标</th><th>状态</th><th>存活</th><th>最近使用</th></tr></thead>
                   <tbody>
@@ -888,7 +895,7 @@ export default function TaskDetail({ id }: { id: string }) {
                       <tr key={x.id}>
                         <td className="mono">{x.id}</td>
                         <td><span className="chip">{x.kind}</span></td>
-                        <td className="mono" style={{ maxWidth: 280, overflow: "hidden", textOverflow: "ellipsis" }}>
+                        <td className="mono u-max-width-280px u-overflow-hidden u-text-overflow-ellipsis" >
                           {x.label || x.target}
                         </td>
                         <td className="muted">{x.state}</td>
@@ -898,10 +905,12 @@ export default function TaskDetail({ id }: { id: string }) {
                     ))}
                   </tbody>
                 </table>
+                </TableWrap>
               )}
             </Card>
 
             <Card title="LLM 成本">
+              <TableWrap label="LLM 成本">
               <table className="table">
                 <thead><tr><th>角色</th><th>调用</th><th>平均 prompt</th><th>平均输出</th><th>输出占比</th></tr></thead>
                 <tbody>
@@ -916,6 +925,7 @@ export default function TaskDetail({ id }: { id: string }) {
                   ))}
                 </tbody>
               </table>
+              </TableWrap>
             </Card>
           </div>
         )
@@ -927,6 +937,7 @@ export default function TaskDetail({ id }: { id: string }) {
             {assets.length === 0 ? (
               <Empty icon="server" title="暂无资产" hint="scope 种子资产、worker 发现的资产与任务运行中 asset_search 工具导入的资产都会出现在这里。" />
             ) : (
+              <TableWrap label="资产列表">
               <table className="table">
                 <thead><tr><th>类型</th><th>值</th><th>URL</th><th>最近出现</th></tr></thead>
                 <tbody>
@@ -940,6 +951,7 @@ export default function TaskDetail({ id }: { id: string }) {
                   ))}
                 </tbody>
               </table>
+              </TableWrap>
             )}
           </Card>
         </div>
@@ -950,9 +962,9 @@ export default function TaskDetail({ id }: { id: string }) {
           {traces.length === 0 ? <Empty title="还没有可回放的意图轨迹" /> : (
             <div className="list">
               {traces.map((t) => (
-                <div key={t.intent_id} className="row" style={{ cursor: "pointer" }}
+                <div key={t.intent_id} className="row u-cursor-pointer"
                      onClick={() => openTrace(t.intent_id)}>
-                  <div style={{ flex: 1 }}>
+                  <div className="flex-1" >
                     <b>#{t.intent_id}</b> 步数 {t.steps} · 工具 {t.tools}
                     {t.ended_at ? ` · 结束 ${relTime(t.ended_at)}` : ""}
                   </div>
@@ -962,12 +974,12 @@ export default function TaskDetail({ id }: { id: string }) {
             </div>
           )}
           {traceOn > 0 && (
-            <div className="list" style={{ marginTop: 12 }}>
+            <div className="list u-margin-top-12px" >
               {traceDetail.map((s2, i) => (
                 <div key={i} className="row">
-                  <div style={{ flex: 1 }}>
+                  <div className="flex-1" >
                     <div><b>{s2.worker || "system"}</b> · {s2.title}</div>
-                    <pre className="mono" style={{ whiteSpace: "pre-wrap", margin: 0 }}>
+                    <pre className="mono pre-wrap u-margin-0px" >
                       {String(s2.body || "").slice(0, 600)}
                     </pre>
                   </div>
@@ -983,9 +995,9 @@ export default function TaskDetail({ id }: { id: string }) {
         <div className="stack">
           {approvals.map((a) => (
             <Card key={a.id} title={`审批 #${a.id} · ${a.tool}`} extra={<span className="chip bad">pending</span>}>
-              <pre className="mono" style={{ margin: 0, whiteSpace: "pre-wrap", color: "#ffd7de" }}>{a.command}</pre>
-              <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>{a.reason}</div>
-              <div className="row" style={{ marginTop: 12 }}>
+              <CodeBlock code={a.command} />
+              <div className="muted text-sm u-margin-top-8px" >{a.reason}</div>
+              <div className="row u-margin-top-12px" >
                 <button className="primary" onClick={() => decide(a.id, "allow")}><Icon name="check" size={14} /> 放行</button>
                 <button className="danger" onClick={() => decide(a.id, "deny")}><Icon name="x" size={14} /> 拒绝</button>
               </div>
@@ -1002,21 +1014,21 @@ export default function TaskDetail({ id }: { id: string }) {
         >
           <Card
             title={`工作区${dir ? ` / ${dir}` : ""}`}
-            extra={<div className="row" style={{ gap: 6 }}>
+            extra={<div className="row u-gap-6px" >
               {dir && <button className="ghost" onClick={() => loadFiles("")}>返回根目录</button>}
               <button className="ghost icon" onClick={() => loadFiles(dir)} title="刷新"><Icon name="refresh" size={14} /></button>
             </div>}
           >
-            <div className="hint" style={{ marginBottom: 8 }}>下载的文件、写出的脚本、导出报告都在这里。</div>
+            <div className="hint u-margin-bottom-8px" >下载的文件、写出的脚本、导出报告都在这里。</div>
             {files.length === 0 ? <Empty icon="folder" title="目录为空" hint="worker 下载或写文件后会出现在这里。" /> : (
-              <div className="stack" style={{ gap: 2 }}>
+              <div className="stack u-gap-2px" >
                 {files.map((f) => (
                   <div key={f.path} className="file-row">
-                    <div className="row" style={{ gap: 8, minWidth: 0 }}>
+                    <div className="row u-gap-8px u-min-width-0px" >
                       <Icon name={f.is_dir ? "folder" : "file"} size={15} />
                       <span
-                        className="mono"
-                        style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", cursor: "pointer" }}
+                        className="mono u-overflow-hidden u-text-overflow-ellipsis nowrap u-cursor-pointer"
+
                         onClick={() => {
                           if (f.is_dir) loadFiles(f.path);
                           else api.readTaskFile(id, f.path).then((r) => setPreview({ path: f.path, text: r.text || "[binary]" })).catch(() => {});
@@ -1025,10 +1037,10 @@ export default function TaskDetail({ id }: { id: string }) {
                         {f.name}
                       </span>
                     </div>
-                    <span className="muted" style={{ fontSize: 11 }}>{f.is_dir ? "目录" : `${(f.size / 1024).toFixed(1)} KB`}</span>
-                    <div style={{ textAlign: "right" }}>
+                    <span className="muted text-xs" >{f.is_dir ? "目录" : `${(f.size / 1024).toFixed(1)} KB`}</span>
+                    <div className="u-text-align-right" >
                       {!f.is_dir && (
-                        <a className="btn ghost" style={{ padding: "4px 8px" }}
+                        <a className="button ghost u-padding-4px-8px"
                           href={`/api/tasks/${id}/file/download?path=${encodeURIComponent(f.path)}`}>
                           <Icon name="download" size={13} />
                         </a>
@@ -1063,13 +1075,14 @@ export default function TaskDetail({ id }: { id: string }) {
           <Card title={preview ? preview.path : "预览"}
             extra={preview && <button className="ghost" onClick={() => setPreview(null)}>关闭</button>}>
             {!preview ? <Empty icon="file" title="点左侧文件预览" /> : (
-              <pre className="mono" style={{ maxHeight: 460, overflow: "auto", whiteSpace: "pre-wrap", margin: 0 }}>
+              <pre className="mono u-max-height-460px u-overflow-auto pre-wrap u-margin-0px" >
                 {preview.text.slice(0, 20000)}
               </pre>
             )}
           </Card>
         </div>
       )}
+      </div>
     </div>
   );
 }

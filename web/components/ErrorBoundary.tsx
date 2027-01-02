@@ -24,11 +24,11 @@ export default class ErrorBoundary extends Component<
   render() {
     if (!this.state.err) return this.props.children;
     return (
-      <div className="card" style={{ padding: 20 }}>
-        <div style={{ fontWeight: 600, marginBottom: 8 }}>
+      <div className="card u-padding-20px" >
+        <div className="fw-600 u-margin-bottom-8px" >
           {this.props.title || "这一块加载失败"}
         </div>
-        <div className="muted" style={{ fontSize: 13, marginBottom: 12 }}>
+        <div className="muted text-base u-margin-bottom-12px" >
           {String(this.state.err?.message || this.state.err)}
         </div>
         <button

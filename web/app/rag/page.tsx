@@ -10,7 +10,7 @@ export default function Page() {
       loader={async () => (await api.knowledge(200)).items || []}
       rowKey={(r) => r.id}
       searchKeys={(r) => `${r.title} ${r.kind}`}
-      actions={<button className="btn ghost" onClick={() => api.knowledgeReindex().catch(() => {})}>重建索引</button>}
+      actions={<button type="button" className="ghost" onClick={() => api.knowledgeReindex().catch(() => {})}>重建索引</button>}
       columns={[
         { key: "id", label: "ID", width: 64 },
         col.chip("kind", "类型"),
@@ -21,7 +21,7 @@ export default function Page() {
       detail={(r) => (
         <div className="card">
           <div className="card-title">{r.title}</div>
-          <pre className="scroll-y" style={{ maxHeight: 520, whiteSpace: "pre-wrap", fontSize: 12 }}>
+          <pre className="scroll-y text-sm pre-wrap u-max-height-520px" >
 {r.body || "（无正文）"}
           </pre>
         </div>

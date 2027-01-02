@@ -6,7 +6,7 @@ import type {
   Approval, AutonomyStandingGrant, AutonomyStatusResponse, SafetyEvent, SafetyGrantRequest, SafetyStatus, Task,
 } from "@/lib/types";
 import {
-  Card, Empty, Field, Icon, KV, StatusPill, TASK_STATUS_LABEL,
+  Card, CodeBlock, Empty, Field, Icon, KV, Notice, PageHeader, Stat, StatGrid, StatusPill, TableWrap, Tabs, TASK_STATUS_LABEL,
   absTime, parseTime, relTime, useToast,
 } from "@/components/ui";
 import { useGlobalActivity } from "@/lib/useGlobalActivity";
@@ -778,57 +778,30 @@ export default function Approvals() {
     setStandingSaved("");
   };
 
-  const badgeStyle: CSSProperties = { fontSize: 10.5, padding: "0 7px", lineHeight: "17px" };
   const safetyBadge: ReactNode = currentSafety
     ? activeGrants.length > 0
-      ? <span className="chip ok" style={badgeStyle}>{activeGrants.length}</span>
+      ? <span className="chip ok tab-count">{activeGrants.length}</span>
       : currentSafety.has_blocks
-        ? <span className="chip bad" style={badgeStyle}>阻断</span>
+        ? <span className="chip bad tab-count">阻断</span>
         : null
     : null;
   const tabs: { key: Tab; label: string; badge: ReactNode }[] = [
-    { key: "pending", label: "待审批", badge: <span className={`chip ${pendingCount ? "bad" : ""}`} style={badgeStyle}>{pendingCount}</span> },
-    { key: "history", label: "最近放行", badge: <span className="chip" style={badgeStyle}>{history.length}</span> },
+    { key: "pending", label: "待审批", badge: <span className={`chip tab-count ${pendingCount ? "bad" : ""}`}>{pendingCount}</span> },
+    { key: "history", label: "最近放行", badge: <span className="chip tab-count">{history.length}</span> },
     { key: "safety", label: "安全授权", badge: safetyBadge },
   ];
 
   return (
     <div>
-      <div className="page-head">
-        <div>
-          <h1>审批</h1>
-          <div className="sub">
-            高危动作（爆破、写入、解释器执行等）在 graph 内被 interrupt 挂起，人工决策后从断点恢复；安全授权只由操作员按任务显式授予，按范围 / 额度 / 有效期生效，永不自动放行。
-          </div>
-        </div>
-        <div className="spacer" />
-        <span className="chip bad"><Icon name="clock" size={13} /> 待处理 {pendingCount}</span>
-      </div>
+      <PageHeader title="审批"
+        subtitle="高危动作（爆破、写入、解释器执行等）在 graph 内被 interrupt 挂起，人工决策后从断点恢复；安全授权只由操作员按任务显式授予，按范围 / 额度 / 有效期生效，永不自动放行。"
+        actions={<span className="chip bad"><Icon name="clock" size={13} /> 待处理 {pendingCount}</span>} />
 
-      {err && <div className="banner" role="alert"><Icon name="x" size={15} /> <span>{err}</span></div>}
+      {err && <Notice>{err}</Notice>}
 
-      <div className="row wrap" style={{ gap: 10, marginBottom: 16 }}>
-        <div className="tabs" role="tablist" aria-label="审批视图">
-          {tabs.map((t) => (
-            <button
-              key={t.key}
-              type="button"
-              role="tab"
-              id={`approvals-tab-${t.key}`}
-              aria-selected={tab === t.key}
-              aria-controls={`approvals-panel-${t.key}`}
-              className={`tab ${tab === t.key ? "active" : ""}`}
-              onClick={() => setTab(t.key)}
-              style={{
-                border: "none", height: "auto", boxShadow: "none",
-                background: tab === t.key ? "var(--surface)" : "transparent",
-                display: "inline-flex", alignItems: "center", gap: 7,
-              }}
-            >
-              {t.label}{t.badge}
-            </button>
-          ))}
-        </div>
+      <div className="row wrap mb-16">
+        <Tabs items={tabs} value={tab} onChange={(k) => setTab(k as Tab)}
+          ariaLabel="审批视图" idBase="approvals" withPanels />
       </div>
 
       {/* ============================ 待审批 ============================ */}
@@ -851,19 +824,18 @@ export default function Approvals() {
             <div className="stack">
               {pending.map((a) => (
                 <Card key={a.id} className="card hover">
-                  <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
-                    <div className="row" style={{ gap: 10 }}>
+                  <div className="row justify-between u-margin-bottom-10px" >
+                    <div className="row u-gap-10px" >
                       <span className="pill awaiting_approval"><i className="dot" /> 待审批</span>
                       <span className="chip">{a.tool}</span>
                       <span className="mono muted">task {a.task_id}</span>
                     </div>
-                    <span className="muted" style={{ fontSize: 11.5 }}>{relTime(a.created_at)}</span>
+                    <span className="muted text-sm" >{relTime(a.created_at)}</span>
                   </div>
-                  <pre className="mono" style={{ margin: 0, padding: 12, borderRadius: 10, background: "rgba(4,8,14,0.6)",
-                    border: "1px solid var(--line)", whiteSpace: "pre-wrap", color: "#ffd7de" }}>{a.command}</pre>
-                  <div className="row" style={{ justifyContent: "space-between", marginTop: 12 }}>
-                    <span className="muted" style={{ fontSize: 12 }}>{a.reason || "需要人工确认风险"}</span>
-                    <div className="row" style={{ gap: 8 }}>
+                  <CodeBlock code={a.command || ""} />
+                  <div className="row justify-between u-margin-top-12px" >
+                    <span className="muted text-sm" >{a.reason || "需要人工确认风险"}</span>
+                    <div className="row u-gap-8px" >
                       <button className="primary" onClick={() => decide(a.id, "allow")}><Icon name="check" size={14} /> 放行</button>
                       <button className="danger" onClick={() => decide(a.id, "deny")}><Icon name="x" size={14} /> 拒绝</button>
                     </div>
@@ -880,6 +852,7 @@ export default function Approvals() {
         <div role="tabpanel" id="approvals-panel-history" aria-labelledby="approvals-tab-history">
           <Card title={`最近放行（${history.length}）`}>
             {history.length === 0 ? <Empty icon="clock" title="暂无历史记录" /> : (
+              <TableWrap label="最近放行">
               <table className="table">
                 <thead><tr><th>任务</th><th>命令</th><th>状态</th></tr></thead>
                 <tbody>
@@ -892,6 +865,7 @@ export default function Approvals() {
                   ))}
                 </tbody>
               </table>
+              </TableWrap>
             )}
           </Card>
         </div>
@@ -900,9 +874,9 @@ export default function Approvals() {
       {/* ============================ 安全授权 ============================ */}
       {tab === "safety" && (
         <div role="tabpanel" id="approvals-panel-safety" aria-labelledby="approvals-tab-safety">
-          <div className="banner info" style={{ marginBottom: 14 }}>
+          <div className="banner info u-margin-bottom-14px" >
             <Icon name="shield" size={16} />
-            <div style={{ lineHeight: 1.65 }}>
+            <div className="u-line-height-1-65" >
               <strong>仅操作员可授予，永不自动放行：</strong>安全授权只能由你在此页提交（POST{" "}
               <span className="mono">/api/tasks/{"{task_id}"}/safety/approve</span>），worker / 工具无法自动创建。
               每条授权按 <span className="mono">tool + action + target + method + object_ids</span> 精确匹配，有最大动作次数与有效期（1–86400 秒），过期或用尽即失效；
@@ -912,7 +886,7 @@ export default function Approvals() {
           </div>
 
           <Card
-            title={<span className="row" style={{ gap: 8 }}><Icon name="target" size={15} /> 选择任务</span>}
+            title={<span className="row u-gap-8px" ><Icon name="target" size={15} /> 选择任务</span>}
             extra={(
               <button type="button" className="ghost" onClick={() => void loadTasks()} disabled={tasksLoading} title="重新加载最近 200 个任务">
                 <Icon name="refresh" size={14} /> {tasksLoading ? "加载中…" : "刷新任务"}
@@ -920,19 +894,19 @@ export default function Approvals() {
             )}
           >
             {tasksErr && (
-              <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+              <div className="banner u-margin-bottom-10px" role="alert" >
                 <Icon name="x" size={15} />
                 <span>任务列表加载失败：{tasksErr}{tasks.length > 0 ? "（仍可选择已加载的任务）" : ""}</span>
               </div>
             )}
-            <div className="row wrap" style={{ gap: 8 }}>
-              <label htmlFor="approvals-safety-task" className="muted" style={{ fontSize: 12, fontWeight: 600 }}>任务</label>
-              <select
+            <div className="row wrap u-gap-8px" >
+              <label htmlFor="approvals-safety-task" className="muted text-sm fw-600" >任务</label>
+              <select className="u-flex-1-1-320px u-max-width-720px"
                 id="approvals-safety-task"
                 value={taskId}
                 onChange={(e) => selectTask(e.target.value)}
                 aria-label="选择要管理安全授权的任务"
-                style={{ flex: "1 1 320px", maxWidth: 720 }}
+
               >
                 <option value="">{tasksLoading && tasks.length === 0 ? "正在加载任务…" : "选择一个任务…"}</option>
                 {tasks.map((t) => (
@@ -948,7 +922,7 @@ export default function Approvals() {
                   : <span className="chip ok"><Icon name="shield" size={12} /> 围栏开启</span>
               ) : null}
             </div>
-            <div className="muted" style={{ fontSize: 11.5, marginTop: 8, lineHeight: 1.55 }}>
+            <div className="muted text-sm u-margin-top-8px u-line-height-1-55" >
               {selectedTask
                 ? <>当前任务：<span className="mono">{selectedTask.id}</span> · {selectedTask.title || "（未命名）"}。切换任务会重新读取安全状态，并清空未提交的授权表单与确认。</>
                 : tasks.length > 0
@@ -958,11 +932,11 @@ export default function Approvals() {
             </div>
           </Card>
 
-          <div style={{ marginTop: 14 }}>
+          <div className="u-margin-top-14px" >
             {currentSafety ? (
               <>
-                <div className="row wrap" style={{ justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
-                  <div className="muted" style={{ fontSize: 11.5 }}>
+                <div className="row wrap justify-between u-gap-8px u-margin-bottom-10px" >
+                  <div className="muted text-sm" >
                     任务 <span className="mono">{taskId}</span>
                     {currentSafety.generated_at ? <> · 状态生成于 {absTime(currentSafety.generated_at)}（{relTime(currentSafety.generated_at)}）</> : null}
                   </div>
@@ -971,59 +945,51 @@ export default function Approvals() {
                   </button>
                 </div>
                 {safetyErr && (
-                  <div className="banner" role="alert" style={{ marginBottom: 12 }}>
+                  <div className="banner u-margin-bottom-12px" role="alert" >
                     <Icon name="x" size={15} /> <span>安全状态刷新失败：{safetyErr}（下方为上次成功读取的数据）</span>
                   </div>
                 )}
                 {currentSafety.enabled === false && (
-                  <div className="banner info" style={{ marginBottom: 12 }}>
+                  <div className="banner info u-margin-bottom-12px" >
                     <Icon name="bolt" size={15} /> <span>安全围栏当前处于关闭状态（enabled=false）：下方为历史统计与授权登记；关闭期间围栏不会拦截动作。</span>
                   </div>
                 )}
 
-                <div className="stack" style={{ gap: 14 }}>
+                <div className="stack u-gap-14px" >
                   {/* ---- 汇总计数器：阻断 / 有效授权 / 写入预算 / 事件 ---- */}
-                  <div className="cards">
-                    <Card className="stat">
-                      <div className="k"><Icon name="shield" size={15} /> 已阻断</div>
-                      <div className="v num" style={blockedTotal > 0 ? { color: "var(--bad)" } : undefined}>{blockedTotal}</div>
-                      <div className="d">需审批 {decisions.approval_required ?? 0} · 拒绝 {decisions.deny ?? 0} · 重复/写入 {(decisions.repeat_blocked ?? 0) + (decisions.write_burst ?? 0) + (decisions.write_loop ?? 0)}</div>
-                    </Card>
-                    <Card className="stat">
-                      <div className="k"><Icon name="lock" size={15} /> 有效授权</div>
-                      <div className="v num" style={activeGrants.length > 0 ? { color: "var(--ok)" } : undefined}>{activeGrants.length}</div>
-                      <div className="d">授权总数 {currentSafety.grants_total ?? activeGrants.length} · 到期/用尽自动失效</div>
-                    </Card>
-                    <Card className="stat">
-                      <div className="k"><Icon name="bolt" size={15} /> 写入窗口</div>
-                      <div className="v num" style={writePct >= 80 ? { color: writePct >= 100 ? "var(--bad)" : "var(--warn)" } : undefined}>{recentWrites} / {burstLimit ?? "—"}</div>
-                      <div className="d">窗口 {windowS ?? "—"} 秒 · 同目标上限 {sameTargetLimit ?? "—"} · 累计写入 {writes.total ?? 0}</div>
-                    </Card>
-                    <Card className="stat">
-                      <div className="k"><Icon name="activity" size={15} /> 最近事件</div>
-                      <div className="v num">{eventCount}</div>
-                      <div className="d">已放行 {currentSafety.approved_total ?? 0} · canary {currentSafety.canary_total ?? 0}{safetyEvents.length ? ` · 最近 ${relTime(safetyEvents[safetyEvents.length - 1]?.ts)}` : ""}</div>
-                    </Card>
-                  </div>
+                  <StatGrid>
+                    <Stat label="已阻断" value={blockedTotal} icon="shield"
+                      tone={blockedTotal > 0 ? "bad" : undefined}
+                      hint={`需审批 ${decisions.approval_required ?? 0} · 拒绝 ${decisions.deny ?? 0} · 重复/写入 ${(decisions.repeat_blocked ?? 0) + (decisions.write_burst ?? 0) + (decisions.write_loop ?? 0)}`} />
+                    <Stat label="有效授权" value={activeGrants.length} icon="lock"
+                      tone={activeGrants.length > 0 ? "ok" : undefined}
+                      hint={`授权总数 ${currentSafety.grants_total ?? activeGrants.length} · 到期/用尽自动失效`} />
+                    <Stat label="写入窗口" value={`${recentWrites} / ${burstLimit ?? "—"}`} icon="bolt"
+                      tone={writePct >= 80 ? (writePct >= 100 ? "bad" : "warn") : undefined}
+                      hint={`窗口 ${windowS ?? "—"} 秒 · 同目标上限 ${sameTargetLimit ?? "—"} · 累计写入 ${writes.total ?? 0}`} />
+                    <Stat label="最近事件" value={eventCount} icon="activity"
+                      hint={`已放行 ${currentSafety.approved_total ?? 0} · canary ${currentSafety.canary_total ?? 0}${safetyEvents.length ? ` · 最近 ${relTime(safetyEvents[safetyEvents.length - 1]?.ts)}` : ""}`} />
+                  </StatGrid>
 
                   {/* ---- 任务自治级别（AI 主导 / 系统负责约束） ---- */}
                   <Card
-                    title={<span className="row" style={{ gap: 8 }}><Icon name="bolt" size={15} /> 自治级别（AI 主导 / 系统约束）</span>}
+                    title={<span className="row u-gap-8px" ><Icon name="bolt" size={15} /> 自治级别（AI 主导 / 系统约束）</span>}
                     extra={<span className={`chip ${autonomyMode === "observe" ? "ok" : autonomyMode === "guarded" ? "" : "bad"}`}>{autonomyMode}</span>}
                   >
-                    <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.65, marginBottom: 9 }}>
+                    <div className="muted text-sm u-line-height-1-65 u-margin-bottom-9px" >
                       模型负责“打哪里、为什么、怎么打”；系统负责权限、预算、证据与回放。
                       <span className="mono"> observe</span> 只读、<span className="mono">guarded</span> 默认受护；
-                      <span className="mono">bounded</span>/<span className="mono">delegated</span> 需操作员通过
-                      <span className="mono"> /api/tasks/{"{task_id}"}/autonomy </span>预置 standing grants（明确 tool/action/target/object_ids），
+                      <span className="mono">bounded</span>/<span className="mono">delegated</span> 需操作员在下方
+                      <span className="mono"> Standing grants </span>表单中显式预置（或调用
+                      <span className="mono"> /api/tasks/{"{task_id}"}/autonomy </span>；明确 tool/action/target/object_ids），
                       不会自动授予破坏性动作；切回 guarded/observe 会撤销自治 grant。
                     </div>
                     {autonomyErr && (
-                      <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+                      <div className="banner u-margin-bottom-10px" role="alert" >
                         <Icon name="x" size={15} /> <span>{autonomyErr}</span>
                       </div>
                     )}
-                    <div className="row wrap" style={{ gap: 8 }}>
+                    <div className="row wrap u-gap-8px" >
                       {AUTONOMY_MODES.map((m) => (
                         <button
                           key={m.key}
@@ -1038,7 +1004,7 @@ export default function Approvals() {
                       ))}
                     </div>
                     {currentAutonomy && (
-                      <div className="row wrap" style={{ gap: "6px 14px", marginTop: 10, fontSize: 11.5, color: "var(--muted)" }}>
+                      <div className="row wrap u-gap-6px-14px u-margin-top-10px text-sm text-muted" >
                         <span>standing grants <b className="mono">{toNum(autonomyScore.standing_grants)}</b></span>
                         <span>有效 grant <b className="mono">{toNum(autonomyScore.active_grants)}</b></span>
                         <span>人工介入 <b className="mono">{toNum(autonomyScore.human_interventions)}</b></span>
@@ -1048,82 +1014,82 @@ export default function Approvals() {
                         <span>自治后续链 <b className="mono">{toNum(autonomyScore.chain_followups)}</b></span>
                       </div>
                     )}
-                    <div className="muted" style={{ fontSize: 11, marginTop: 7 }}>
+                    <div className="muted text-xs u-margin-top-7px" >
                       当前提示：{AUTONOMY_MODES.find((m) => m.key === autonomyMode)?.hint || "默认受护"}。
                       planner 会收到同一份自治边界与“行动前/行动后自检”协议；观察/审计记录仍进入行动日志与 safety 事件。
                     </div>
 
                     {/* ---- standing grants 细粒度预授权清单（操作员显式配置） ---- */}
-                    <div style={{ marginTop: 12, paddingTop: 11, borderTop: "1px solid var(--line)" }}>
-                      <div className="row wrap" style={{ justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
-                        <div className="row" style={{ gap: 8 }}>
+                    <div className="u-margin-top-12px u-padding-top-11px u-border-top-1px-solid-var-line" >
+                      <div className="row wrap justify-between u-gap-8px u-margin-bottom-8px" >
+                        <div className="row u-gap-8px" >
                           <Icon name="lock" size={14} />
-                          <b style={{ fontSize: 13 }}>Standing grants（预授权清单，{savedGrants.length}/10）</b>
+                          <b className="text-base" >Standing grants（预授权清单，{savedGrants.length}/10）</b>
                         </div>
-                        <span className="muted" style={{ fontSize: 11.5 }}>
+                        <span className="muted text-sm" >
                           仅 bounded / delegated 可配置 · 明确 tool/action/target/object_ids，禁用 * 通配
                         </span>
                       </div>
                       {savedGrants.length === 0 ? (
-                        <div className="muted" style={{ fontSize: 12, padding: "8px 10px", border: "1px dashed var(--line)", borderRadius: 10, marginBottom: 10 }}>
+                        <div className="muted text-sm u-padding-8px-10px u-border-1px-dashed-var-line u-border-radius-10px u-margin-bottom-10px" >
                           当前没有 standing grants。
                           {grantModeEditable
                             ? "在下方填写并添加；保存后立即生效，额度/有效期按当前模式校验。"
                             : "先切到「预授权」或「委托推进」，再添加。"}
                         </div>
                       ) : (
-                        <div className="stack" style={{ gap: 8, marginBottom: 10 }}>
+                        <div className="stack u-gap-8px u-margin-bottom-10px" >
                           {savedGrants.map((g, idx) => (
-                            <div key={`${g.tool}-${g.action}-${g.target}-${idx}`} style={{ border: "1px solid var(--line)", borderRadius: 10, padding: "9px 11px", background: "var(--surface)" }}>
-                              <div className="row wrap" style={{ justifyContent: "space-between", gap: 8 }}>
-                                <div className="row wrap" style={{ gap: 6 }}>
+                            <div className="u-border-1px-solid-var-line u-border-radius-10px u-padding-9px-11px u-background-var-surface" key={`${g.tool}-${g.action}-${g.target}-${idx}`} >
+                              <div className="row wrap justify-between u-gap-8px" >
+                                <div className="row wrap u-gap-6px" >
                                   <span className="chip mono">{g.tool} / {g.action}</span>
                                   {g.method ? <span className="chip mono">{g.method}</span> : null}
                                   {g.allow_mass ? <span className="chip bad">allow_mass</span> : <span className="chip">单对象</span>}
                                   <span className="chip">额度 {toNum(g.max_actions, 1)}</span>
                                   <span className="chip">TTL {toNum(g.ttl_s, 600)}s</span>
                                 </div>
-                                <div className="row wrap" style={{ gap: 6 }}>
-                                  <button type="button" className="ghost" style={{ padding: "4px 9px", height: "auto", fontSize: 11.5 }} onClick={() => beginEditStanding(idx)} disabled={standingBusy}>
+                                <div className="row wrap u-gap-6px" >
+                                  <button type="button" className="ghost u-padding-4px-9px u-height-auto text-sm"  onClick={() => beginEditStanding(idx)} disabled={standingBusy}>
                                     编辑
                                   </button>
-                                  <button type="button" className="danger" style={{ padding: "4px 9px", height: "auto", fontSize: 11.5 }} onClick={() => void removeStandingGrant(idx)} disabled={standingBusy}>
+                                  <button type="button" className="danger u-padding-4px-9px u-height-auto text-sm"  onClick={() => void removeStandingGrant(idx)} disabled={standingBusy}>
                                     {standingBusy ? "保存中…" : "移除"}
                                   </button>
                                 </div>
                               </div>
-                              <div className="mono" style={{ marginTop: 6, fontSize: 12, wordBreak: "break-word" }}>{g.target}</div>
+                              <div className="mono u-margin-top-6px text-sm u-word-break-break-word" >{g.target}</div>
                               {(g.object_ids || []).length > 0 && (
-                                <div className="row wrap" style={{ gap: 6, marginTop: 6 }}>
-                                  <span className="muted" style={{ fontSize: 11.5 }}>对象 ID</span>
-                                  {(g.object_ids || []).map((oid) => <span key={oid} className="chip mono" style={{ fontSize: 10.5 }}>{oid}</span>)}
+                                <div className="row wrap u-gap-6px u-margin-top-6px" >
+                                  <span className="muted text-sm" >对象 ID</span>
+                                  {(g.object_ids || []).map((oid) => <span key={oid} className="chip mono text-2xs" >{oid}</span>)}
                                 </div>
                               )}
-                              {g.note ? <div className="muted" style={{ marginTop: 6, fontSize: 11.5 }}>备注：{g.note}</div> : null}
+                              {g.note ? <div className="muted u-margin-top-6px text-sm" >备注：{g.note}</div> : null}
                             </div>
                           ))}
                         </div>
                       )}
 
                       {standingErr && (
-                        <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+                        <div className="banner u-margin-bottom-10px" role="alert" >
                           <Icon name="x" size={15} /> <span>{standingErr}</span>
                         </div>
                       )}
                       {standingSaved && (
-                        <div className="muted" style={{ fontSize: 11.5, marginBottom: 8 }}>
+                        <div className="muted text-sm u-margin-bottom-8px" >
                           <Icon name="check" size={13} /> {standingSaved}
                         </div>
                       )}
 
                       {!grantModeEditable ? (
-                        <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.6 }}>
+                        <div className="muted text-sm u-line-height-1-6" >
                           当前为 <span className="mono">{autonomyMode}</span>，不能配置 standing grants；切到「预授权」或「委托推进」后可添加。
                           切回「默认受护」/「只读观察」会自动撤销 autonomy 创建的 grant（手动创建的单次授权不受影响）。
                         </div>
                       ) : (
                         <form onSubmit={(e) => { e.preventDefault(); void submitStandingGrant(); }} noValidate>
-                          <div className="muted" style={{ fontSize: 11.5, marginBottom: 8, lineHeight: 1.55 }}>
+                          <div className="muted text-sm u-margin-bottom-8px u-line-height-1-55" >
                             {standingEdit !== null ? `正在编辑 standing grant #${standingEdit + 1}；` : "新增 standing grant："}
                             每条都必须点名 tool / action / target，不允许通配；保存后立即生效，可随时编辑或移除。
                           </div>
@@ -1132,7 +1098,7 @@ export default function Approvals() {
                             label="工具（必填）"
                             hint="明确工具名，如 http_request / bash / run_oracle；不能是 *。"
                           >
-                            <input
+                            <input className="u-font-family-var-mono text-sm"
                               id="autonomy-grant-tool"
                               value={standingForm.tool}
                               onChange={(e) => patchStanding({ tool: e.target.value })}
@@ -1142,7 +1108,7 @@ export default function Approvals() {
                               required
                               aria-required="true"
                               aria-label="standing grant tool"
-                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+
                             />
                           </Field>
 
@@ -1150,7 +1116,7 @@ export default function Approvals() {
                             label="动作（必填）"
                             hint="安全动作分类，如 http_delete / mass_write / credential_change / bash_destructive；不能是 *。"
                           >
-                            <input
+                            <input className="u-font-family-var-mono text-sm"
                               id="autonomy-grant-action"
                               value={standingForm.action}
                               onChange={(e) => patchStanding({ action: e.target.value })}
@@ -1160,7 +1126,7 @@ export default function Approvals() {
                               required
                               aria-required="true"
                               aria-label="standing grant action"
-                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+
                             />
                           </Field>
 
@@ -1168,7 +1134,7 @@ export default function Approvals() {
                             label="目标（必填）"
                             hint="明确目标：METHOD URL（如 DELETE http://host/path）、http://host/path 或 bash:<hash>；不能是 *。"
                           >
-                            <input
+                            <input className="u-font-family-var-mono text-sm"
                               id="autonomy-grant-target"
                               value={standingForm.target}
                               onChange={(e) => patchStanding({ target: e.target.value })}
@@ -1178,7 +1144,7 @@ export default function Approvals() {
                               required
                               aria-required="true"
                               aria-label="standing grant target"
-                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+
                             />
                           </Field>
 
@@ -1186,7 +1152,7 @@ export default function Approvals() {
                             label="方法（可选）"
                             hint="可选方法（DELETE / POST / PATCH / bash 等）；填写时须与动作匹配，留空不限制方法。"
                           >
-                            <input
+                            <input className="u-font-family-var-mono text-sm"
                               id="autonomy-grant-method"
                               value={standingForm.method}
                               onChange={(e) => patchStanding({ method: e.target.value })}
@@ -1194,7 +1160,7 @@ export default function Approvals() {
                               spellCheck={false}
                               autoComplete="off"
                               aria-label="standing grant method"
-                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+
                             />
                           </Field>
 
@@ -1202,7 +1168,7 @@ export default function Approvals() {
                             label="对象 ID"
                             hint="逗号/空格/中文逗号分隔，自动去重，最多 60 个。单对象动作必须点名对象；勾选 allow_mass 时必填。"
                           >
-                            <input
+                            <input className="u-font-family-var-mono text-sm"
                               id="autonomy-grant-objects"
                               value={standingForm.object_ids}
                               onChange={(e) => patchStanding({ object_ids: e.target.value })}
@@ -1210,7 +1176,7 @@ export default function Approvals() {
                               spellCheck={false}
                               autoComplete="off"
                               aria-label="standing grant object_ids"
-                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+
                             />
                           </Field>
 
@@ -1218,7 +1184,7 @@ export default function Approvals() {
                             label="最大动作数"
                             hint={`本 grant 最多可消耗的动作/对象次数（1–200）。bounded 单条 ≤20；delegated 单条 ≤200；当前模式 ${autonomyMode}。`}
                           >
-                            <input
+                            <input className="u-max-width-220px"
                               id="autonomy-grant-max"
                               type="number"
                               min={1}
@@ -1228,7 +1194,7 @@ export default function Approvals() {
                               onChange={(e) => patchStanding({ max_actions: e.target.value })}
                               inputMode="numeric"
                               aria-label="standing grant max_actions"
-                              style={{ maxWidth: 220 }}
+
                             />
                           </Field>
 
@@ -1236,7 +1202,7 @@ export default function Approvals() {
                             label="有效期(秒)"
                             hint={`过期自动失效（1–86400 秒）。bounded 单条 ≤3600；delegated 单条 ≤86400；当前模式 ${autonomyMode}。`}
                           >
-                            <input
+                            <input className="u-max-width-220px"
                               id="autonomy-grant-ttl"
                               type="number"
                               min={1}
@@ -1246,7 +1212,7 @@ export default function Approvals() {
                               onChange={(e) => patchStanding({ ttl_s: e.target.value })}
                               inputMode="numeric"
                               aria-label="standing grant ttl_s"
-                              style={{ maxWidth: 220 }}
+
                             />
                           </Field>
 
@@ -1254,7 +1220,7 @@ export default function Approvals() {
                             label="批量授权"
                             hint="默认关闭。仅当确需批量动作时勾选，且必须列 object_ids；批量仍受安全围栏绝对上限约束。"
                           >
-                            <label htmlFor="autonomy-grant-mass" className="row" style={{ gap: 8, cursor: "pointer", padding: "2px 0", userSelect: "none", width: "fit-content" }}>
+                            <label htmlFor="autonomy-grant-mass" className="row u-gap-8px u-cursor-pointer u-padding-2px-0 u-user-select-none u-width-fit-content" >
                               <input
                                 id="autonomy-grant-mass"
                                 type="checkbox"
@@ -1263,7 +1229,7 @@ export default function Approvals() {
                                 style={CHECKBOX_STYLE}
                                 aria-label="standing grant allow_mass"
                               />
-                              <span style={{ fontSize: 12.5 }}>允许批量/大规模动作（<span className="mono">allow_mass</span>）</span>
+                              <span className="text-base" >允许批量/大规模动作（<span className="mono">allow_mass</span>）</span>
                             </label>
                           </Field>
 
@@ -1282,7 +1248,7 @@ export default function Approvals() {
                             />
                           </Field>
 
-                          <div className="form-actions" style={{ gap: 8 }}>
+                          <div className="form-actions u-gap-8px" >
                             {standingEdit !== null && (
                               <button type="button" className="ghost" onClick={resetStandingDraft} disabled={standingBusy}>
                                 <Icon name="x" size={14} /> 取消编辑
@@ -1300,7 +1266,7 @@ export default function Approvals() {
                               <Icon name={standingBusy ? "clock" : "check"} size={14} /> {standingBusy ? "保存中…" : standingEdit !== null ? "保存修改" : "添加并保存"}
                             </button>
                           </div>
-                          <div className="muted" style={{ fontSize: 11, marginTop: 6, lineHeight: 1.55 }}>
+                          <div className="muted text-xs u-margin-top-6px u-line-height-1-55" >
                             保存会重建本任务所有 autonomy grant（已有额度/计时重置），手动单次授权不受影响；
                             切回 guarded/observe 会撤销这些 grant。grant 仍来自你的显式配置，系统不会自动授予破坏性动作。
                           </div>
@@ -1311,11 +1277,11 @@ export default function Approvals() {
 
                   {/* ---- agent 提交的授权申请（待操作员决定） ---- */}
                   <Card
-                    title={<span className="row" style={{ gap: 8 }}><Icon name="shield" size={15} /> 待审批授权申请（{grantRequests.length}）</span>}
-                    extra={<span className="muted" style={{ fontSize: 11.5 }}>worker 通过 request_safety_grant 提交 · 绝不自动授予</span>}
+                    title={<span className="row u-gap-8px" ><Icon name="shield" size={15} /> 待审批授权申请（{grantRequests.length}）</span>}
+                    extra={<span className="muted text-sm" >worker 通过 request_safety_grant 提交 · 绝不自动授予</span>}
                   >
                     {requestErr && (
-                      <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+                      <div className="banner u-margin-bottom-10px" role="alert" >
                         <Icon name="x" size={15} /> <span>{requestErr}</span>
                       </div>
                     )}
@@ -1326,18 +1292,18 @@ export default function Approvals() {
                         hint="worker 被安全围栏拦截后可调用 request_safety_grant 提交精确范围；申请只会出现在这里，仍需你核对后批准。"
                       />
                     ) : (
-                      <div className="stack" style={{ gap: 10 }}>
+                      <div className="stack u-gap-10px" >
                         {grantRequests.map((r) => (
-                          <div key={r.id} style={{ border: "1px solid var(--line)", borderRadius: 12, padding: "11px 12px", background: "var(--surface)" }}>
-                            <div className="row wrap" style={{ justifyContent: "space-between", gap: 8 }}>
-                              <div className="row wrap" style={{ gap: 6 }}>
+                          <div className="u-border-1px-solid-var-line u-border-radius-12px u-padding-11px-12px u-background-var-surface" key={r.id} >
+                            <div className="row wrap justify-between u-gap-8px" >
+                              <div className="row wrap u-gap-6px" >
                                 <span className="chip bad mono"><Icon name="clock" size={12} /> {r.id}</span>
                                 <span className="chip mono">{r.tool || "*"} / {r.action || "*"}</span>
                                 {r.allow_mass ? <span className="chip bad">批量 allow_mass</span> : <span className="chip">单对象</span>}
                                 <span className="chip">额度 {toNum(r.max_actions, 1)}</span>
                                 <span className="chip">有效期 {toNum(r.ttl_s, 600)}s</span>
                               </div>
-                              <div className="row wrap" style={{ gap: 6 }}>
+                              <div className="row wrap u-gap-6px" >
                                 <button type="button" className="primary" onClick={() => void decideRequest(r.id, true)} disabled={requestBusy !== ""}>
                                   <Icon name="check" size={14} /> {requestBusy === r.id ? "处理中…" : "批准"}
                                 </button>
@@ -1346,23 +1312,23 @@ export default function Approvals() {
                                 </button>
                               </div>
                             </div>
-                            <div className="mono" style={{ marginTop: 8, fontSize: 12, wordBreak: "break-word" }}>
+                            <div className="mono u-margin-top-8px text-sm u-word-break-break-word" >
                               <span className="muted">目标 </span>{r.target || "*"}
                               {r.method ? <span className="muted"> · 方法 {r.method}</span> : null}
                             </div>
                             {(r.object_ids || []).length > 0 && (
-                              <div className="row wrap" style={{ gap: 6, marginTop: 6 }}>
-                                <span className="muted" style={{ fontSize: 11.5 }}>对象 ID</span>
-                                {(r.object_ids || []).map((oid) => <span key={oid} className="chip mono" style={{ fontSize: 10.5 }}>{oid}</span>)}
+                              <div className="row wrap u-gap-6px u-margin-top-6px" >
+                                <span className="muted text-sm" >对象 ID</span>
+                                {(r.object_ids || []).map((oid) => <span key={oid} className="chip mono text-2xs" >{oid}</span>)}
                               </div>
                             )}
-                            <div className="muted" style={{ marginTop: 7, fontSize: 11.5, lineHeight: 1.55 }}>
+                            <div className="muted u-margin-top-7px text-sm u-line-height-1-55" >
                               {r.reason ? <>理由：{r.reason} · </> : null}
                               {r.note ? <>备注：{r.note} · </> : null}
                               提交人 <span className="mono">{r.requested_by || "worker"}</span>
                               {r.created_at ? <> · {relTime(r.created_at)}</> : null}
                             </div>
-                            <div className="muted" style={{ marginTop: 5, fontSize: 11 }}>
+                            <div className="muted u-margin-top-5px text-xs" >
                               批准会按以上范围创建一条有额度/有效期的 scoped 授权；拒绝则申请关闭，worker 需改用只读或最小证明路径。
                             </div>
                           </div>
@@ -1373,39 +1339,39 @@ export default function Approvals() {
 
                   {/* ---- 自建 canary 显式登记 ---- */}
                   <Card
-                    title={<span className="row" style={{ gap: 8 }}><Icon name="target" size={15} /> 自建 canary 显式登记（{canaries.length}）</span>}
-                    extra={<span className="muted" style={{ fontSize: 11.5 }}>当前模式：<span className="mono">{currentSafety.canary_registry_mode || "prefer"}</span></span>}
+                    title={<span className="row u-gap-8px" ><Icon name="target" size={15} /> 自建 canary 显式登记（{canaries.length}）</span>}
+                    extra={<span className="muted text-sm" >当前模式：<span className="mono">{currentSafety.canary_registry_mode || "prefer"}</span></span>}
                   >
                     {canaryErr && (
-                      <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+                      <div className="banner u-margin-bottom-10px" role="alert" >
                         <Icon name="x" size={15} /> <span>{canaryErr}</span>
                       </div>
                     )}
-                    <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.6, marginBottom: 9 }}>
+                    <div className="muted text-sm u-line-height-1-6 u-margin-bottom-9px" >
                       只有明确登记的自建账号才会被认作 canary（<span className="mono">prefer</span> 仍兼容旧命名/注册来源启发式；<span className="mono">strict</span> 只认此表）。
                       真实/未知账号不会因名字含 canary 被自动放行；移除登记后该账号的凭据变更需显式授权。
                     </div>
-                    <div className="row wrap" style={{ gap: 8, alignItems: "flex-end" }}>
-                      <label style={{ flex: "1 1 220px", fontSize: 12 }}>
+                    <div className="row wrap u-gap-8px items-end" >
+                      <label className="u-flex-1-1-220px text-sm" >
                         <span className="muted">canary 用户名</span>
-                        <input value={canaryName} onChange={(e) => setCanaryName(e.target.value)} placeholder="例如 qa-canary-01" aria-label="canary 用户名" style={{ width: "100%", marginTop: 4 }} />
+                        <input className="u-width-100 u-margin-top-4px" value={canaryName} onChange={(e) => setCanaryName(e.target.value)} placeholder="例如 qa-canary-01" aria-label="canary 用户名"  />
                       </label>
-                      <label style={{ flex: "1 1 260px", fontSize: 12 }}>
+                      <label className="u-flex-1-1-260px text-sm" >
                         <span className="muted">备注（为何确认是自建对象）</span>
-                        <input value={canaryNote} onChange={(e) => setCanaryNote(e.target.value)} placeholder="例如 由注册接口自行创建并持有" aria-label="canary 备注" style={{ width: "100%", marginTop: 4 }} />
+                        <input className="u-width-100 u-margin-top-4px" value={canaryNote} onChange={(e) => setCanaryNote(e.target.value)} placeholder="例如 由注册接口自行创建并持有" aria-label="canary 备注"  />
                       </label>
                       <button type="button" className="primary" onClick={() => void addCanary()} disabled={canaryBusy || !canaryName.trim()}>
                         <Icon name="check" size={14} /> {canaryBusy ? "保存中…" : "登记 canary"}
                       </button>
                     </div>
                     {canaries.length > 0 && (
-                      <div className="stack" style={{ gap: 8, marginTop: 11 }}>
+                      <div className="stack u-gap-8px u-margin-top-11px" >
                         {canaries.map((c) => (
-                          <div key={c.name} className="row wrap" style={{ gap: 8, justifyContent: "space-between", border: "1px solid var(--line)", borderRadius: 10, padding: "8px 10px", background: "var(--surface)" }}>
-                            <div className="row wrap" style={{ gap: 6 }}>
+                          <div key={c.name} className="row wrap u-gap-8px justify-between u-border-1px-solid-var-line u-border-radius-10px u-padding-8px-10px u-background-var-surface" >
+                            <div className="row wrap u-gap-6px" >
                               <span className="chip ok mono"><Icon name="shield" size={12} /> {c.name}</span>
-                              {c.note ? <span className="muted" style={{ fontSize: 11.5 }}>{c.note}</span> : null}
-                              {c.added_at ? <span className="muted" style={{ fontSize: 11 }}>{relTime(c.added_at)} 登记</span> : null}
+                              {c.note ? <span className="muted text-sm" >{c.note}</span> : null}
+                              {c.added_at ? <span className="muted text-xs" >{relTime(c.added_at)} 登记</span> : null}
                             </div>
                             <button type="button" className="ghost" onClick={() => void removeCanary(c.name)} disabled={canaryBusy} title="移除后该账号的凭据变更需显式授权">
                               <Icon name="x" size={13} /> 移除登记
@@ -1418,11 +1384,11 @@ export default function Approvals() {
 
                   {/* ---- 有效授权 + 撤销 ---- */}
                   <Card
-                    title={<span className="row" style={{ gap: 8 }}><Icon name="lock" size={15} /> 有效授权（{activeGrants.length}）</span>}
-                    extra={<span className="muted" style={{ fontSize: 11.5 }}>按范围精确匹配 · 到期/用尽自动失效</span>}
+                    title={<span className="row u-gap-8px" ><Icon name="lock" size={15} /> 有效授权（{activeGrants.length}）</span>}
+                    extra={<span className="muted text-sm" >按范围精确匹配 · 到期/用尽自动失效</span>}
                   >
                     {revokeErr && (
-                      <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+                      <div className="banner u-margin-bottom-10px" role="alert" >
                         <Icon name="x" size={15} /> <span>{revokeErr}</span>
                       </div>
                     )}
@@ -1433,7 +1399,7 @@ export default function Approvals() {
                         hint="worker 遇到破坏性/批量动作时仍会被安全围栏拦截；只有匹配的显式授权才会放行。可在下方新建一条 scoped 授权。"
                       />
                     ) : (
-                      <div className="stack" style={{ gap: 10 }}>
+                      <div className="stack u-gap-10px" >
                         {activeGrants.map((g) => {
                           const used = toNum(g.used);
                           const max = Math.max(1, toNum(g.max_actions, 1));
@@ -1443,18 +1409,18 @@ export default function Approvals() {
                           const ids = Array.isArray(g.object_ids) ? g.object_ids : [];
                           const remain = remainingText(g.expires_at);
                           return (
-                            <div key={g.id} style={{ border: "1px solid var(--line)", borderRadius: 12, padding: "11px 12px", background: "var(--surface)" }}>
-                              <div className="row wrap" style={{ justifyContent: "space-between", gap: 8 }}>
-                                <div className="row wrap" style={{ gap: 6 }}>
+                            <div className="u-border-1px-solid-var-line u-border-radius-12px u-padding-11px-12px u-background-var-surface" key={g.id} >
+                              <div className="row wrap justify-between u-gap-8px" >
+                                <div className="row wrap u-gap-6px" >
                                   <span className="chip ok mono" title="授权 ID"><Icon name="lock" size={12} /> {g.id}</span>
                                   <span className="chip mono" title="工具 / 动作">{g.tool || "*"} / {g.action || "*"}</span>
                                   {g.allow_mass ? <span className="chip bad">批量 allow_mass</span> : <span className="chip">单对象 canary</span>}
                                   <span className="chip" title="已用 / 最大动作数">额度 {used}/{max}</span>
-                                  <span className="bar" aria-hidden="true" style={{ width: 70 }}><i style={{ width: `${pct}%`, background: pct >= 80 ? "var(--bad)" : undefined }} /></span>
+                                  <span className="bar u-width-70px" aria-hidden="true" ><i style={{ width: `${pct}%`, background: pct >= 80 ? "var(--bad)" : undefined }} /></span>
                                 </div>
                                 {confirming ? (
-                                  <div className="row wrap" style={{ gap: 6 }}>
-                                    <span style={{ fontSize: 11.5, color: "var(--bad)" }}>撤销后需重新授权？</span>
+                                  <div className="row wrap u-gap-6px" >
+                                    <span className="text-sm text-bad" >撤销后需重新授权？</span>
                                     <button type="button" className="danger" onClick={() => void revokeGrant(g.id)} disabled={revokeBusy !== ""}>
                                       <Icon name={busy ? "clock" : "x"} size={14} /> {busy ? "撤销中…" : "确认撤销"}
                                     </button>
@@ -1466,17 +1432,17 @@ export default function Approvals() {
                                   </button>
                                 )}
                               </div>
-                              <div className="mono" style={{ marginTop: 8, fontSize: 12, wordBreak: "break-word" }}>
+                              <div className="mono u-margin-top-8px text-sm u-word-break-break-word" >
                                 <span className="muted">目标 </span>{g.target || "*"}
                                 {g.method ? <span className="muted"> · 方法 {g.method}</span> : null}
                               </div>
-                              <div className="row wrap" style={{ gap: 6, marginTop: 6 }}>
-                                <span className="muted" style={{ fontSize: 11.5 }}>对象 ID</span>
+                              <div className="row wrap u-gap-6px u-margin-top-6px" >
+                                <span className="muted text-sm" >对象 ID</span>
                                 {ids.length > 0
-                                  ? ids.map((oid) => <span key={oid} className="chip mono" style={{ fontSize: 10.5 }}>{oid}</span>)
-                                  : <span className="muted" style={{ fontSize: 11.5 }}>未限定（批量授权 / 无对象 ID 动作）</span>}
+                                  ? ids.map((oid) => <span key={oid} className="chip mono text-2xs" >{oid}</span>)
+                                  : <span className="muted text-sm" >未限定（批量授权 / 无对象 ID 动作）</span>}
                               </div>
-                              <div className="row wrap" style={{ gap: "4px 14px", marginTop: 7, fontSize: 11.5, color: "var(--muted)" }}>
+                              <div className="row wrap u-gap-4px-14px u-margin-top-7px text-sm text-muted" >
                                 <span>授予人 <span className="mono">{g.granted_by || "operator"}</span></span>
                                 <span title={absTime(g.created_at)}>创建 {relTime(g.created_at)}</span>
                                 <span title={absTime(g.expires_at)}>到期 {absTime(g.expires_at)}{remain ? `（${remain}）` : ""}</span>
@@ -1493,64 +1459,64 @@ export default function Approvals() {
                   </Card>
 
                   {/* ---- 新建显式授权（仅操作员） ---- */}
-                  <div ref={formRef} style={{ scrollMarginTop: 16 }}>
+                  <div className="u-scroll-margin-top-16px" ref={formRef} >
                     <Card
-                      title={<span className="row" style={{ gap: 8 }}><Icon name="shield" size={15} /> 新建显式授权（仅操作员）</span>}
+                      title={<span className="row u-gap-8px" ><Icon name="shield" size={15} /> 新建显式授权（仅操作员）</span>}
                       extra={<span className="chip bad"><Icon name="shield" size={12} /> 永不自动放行</span>}
                     >
                       {grantResult && (
-                        <div className="banner" role="status" style={{ marginBottom: 12, alignItems: "center", borderColor: "var(--ok)", background: "var(--ok-soft, var(--surface-2))", color: "var(--ok)" }}>
+                        <div className="banner u-margin-bottom-12px items-center u-border-color-var-ok u-background-var-ok-soft-var-surface-2 text-ok" role="status" >
                           <Icon name="check" size={15} />
-                          <span style={{ flex: 1, lineHeight: 1.55 }}>
+                          <span className="flex-1 u-line-height-1-55" >
                             已授予显式授权 <span className="mono">{grantResult.id}</span>：{grantResult.summary}。状态已刷新，可在上方「有效授权」查看或撤销。
                           </span>
-                          <button type="button" className="ghost icon" aria-label="关闭授权结果提示" onClick={() => setGrantResult(null)} style={{ border: "none", background: "transparent", color: "inherit", boxShadow: "none" }}>
+                          <button type="button" className="ghost icon u-border-none u-background-transparent u-color-inherit u-box-shadow-none" aria-label="关闭授权结果提示" onClick={() => setGrantResult(null)} >
                             <Icon name="x" size={14} />
                           </button>
                         </div>
                       )}
                       {grantErr && (
-                        <div className="banner" role="alert" style={{ marginBottom: 12 }}>
+                        <div className="banner u-margin-bottom-12px" role="alert" >
                           <Icon name="x" size={15} /> <span>授权失败：{grantErr}</span>
                         </div>
                       )}
 
                       {confirm ? (
-                        <div role="alertdialog" aria-modal="false" aria-label="确认授予安全授权" style={{ border: "1px solid var(--line-strong)", borderRadius: 12, padding: 14, background: "var(--surface-2)" }}>
-                          <div className="row wrap" style={{ gap: 8, marginBottom: 10, justifyContent: "space-between" }}>
-                            <div className="row" style={{ gap: 8 }}>
+                        <div className="u-border-1px-solid-var-line-strong u-border-radius-12px u-padding-14px u-background-var-surface-2" role="alertdialog" aria-modal="false" aria-label="确认授予安全授权" >
+                          <div className="row wrap u-gap-8px u-margin-bottom-10px justify-between" >
+                            <div className="row u-gap-8px" >
                               <Icon name="shield" size={16} />
-                              <strong style={{ fontSize: 13.5 }}>确认授予显式授权？</strong>
+                              <strong className="text-md" >确认授予显式授权？</strong>
                             </div>
                             <span className="chip bad">仅操作员 · 立即生效</span>
                           </div>
                           <KV items={[
                             { k: "任务", v: <span className="mono">{taskId}</span> },
                             { k: "工具 / 动作", v: <span className="mono">{confirm.body.tool} / {confirm.body.action}</span> },
-                            { k: "目标", v: <span className="mono" style={{ wordBreak: "break-all" }}>{confirm.body.target}</span> },
+                            { k: "目标", v: <span className="mono u-word-break-break-all" >{confirm.body.target}</span> },
                             { k: "方法", v: confirm.body.method ? <span className="mono">{confirm.body.method}</span> : "（未指定）" },
                             { k: "对象 ID", v: confirm.body.object_ids.length ? <span className="mono">{confirm.body.object_ids.join(", ")}</span> : "（未限定）" },
                             { k: "额度 / 有效期", v: `${confirm.body.max_actions} 次 / ${confirm.body.ttl_s} 秒` },
-                            { k: "批量 allow_mass", v: confirm.body.allow_mass ? <span style={{ color: "var(--bad)", fontWeight: 600 }}>是（允许批量/大规模动作）</span> : "否" },
+                            { k: "批量 allow_mass", v: confirm.body.allow_mass ? <span className="text-bad fw-600" >是（允许批量/大规模动作）</span> : "否" },
                             { k: "授予人", v: <span className="mono">{confirm.body.granted_by}</span> },
                             { k: "备注", v: confirm.body.note || "（无）" },
                           ]} />
                           {confirm.warnings.length > 0 && (
-                            <div style={{ marginTop: 10, padding: "9px 11px", borderRadius: 10, border: "1px solid var(--warn)", background: "var(--surface)", color: "var(--warn)", fontSize: 12, lineHeight: 1.6 }}>
-                              <div className="row" style={{ gap: 6, fontWeight: 650 }}><Icon name="bolt" size={14} /> 高范围/高风险提醒</div>
-                              <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+                            <div className="u-margin-top-10px u-padding-9px-11px u-border-radius-10px u-border-1px-solid-var-warn u-background-var-surface text-warn text-sm u-line-height-1-6" >
+                              <div className="row u-gap-6px fw-650" ><Icon name="bolt" size={14} /> 高范围/高风险提醒</div>
+                              <ul className="u-margin-4px-0-0 u-padding-left-18px" >
                                 {confirm.warnings.map((w, i) => <li key={i}>{w}</li>)}
                               </ul>
                             </div>
                           )}
-                          <details style={{ marginTop: 10 }}>
-                            <summary className="muted" style={{ cursor: "pointer", fontSize: 12 }}>查看将提交的请求体（SafetyGrantRequest）</summary>
-                            <pre className="mono" style={{ margin: "8px 0 0", padding: 10, borderRadius: 10, background: "var(--surface)", border: "1px solid var(--line)", whiteSpace: "pre-wrap", wordBreak: "break-word", color: "var(--text-2)", fontSize: 11.5 }}>{JSON.stringify(confirm.body, null, 2)}</pre>
+                          <details className="u-margin-top-10px" >
+                            <summary className="muted u-cursor-pointer text-sm" >查看将提交的请求体（SafetyGrantRequest）</summary>
+                            <pre className="mono u-margin-8px-0-0 u-padding-10px u-border-radius-10px u-background-var-surface u-border-1px-solid-var-line pre-wrap u-word-break-break-word text-dim text-sm" >{JSON.stringify(confirm.body, null, 2)}</pre>
                           </details>
-                          <div className="muted" style={{ fontSize: 11.5, marginTop: 10, lineHeight: 1.55 }}>
+                          <div className="muted text-sm u-margin-top-10px u-line-height-1-55" >
                             确认后授权立即写入任务 <span className="mono">{taskId}</span> 并生效；过期或用尽自动失效。提交后可随时在「有效授权」撤销，但已消费额度不回滚。
                           </div>
-                          <div className="row wrap" style={{ justifyContent: "flex-end", gap: 8, marginTop: 12 }}>
+                          <div className="row wrap justify-end u-gap-8px u-margin-top-12px" >
                             <button type="button" className="ghost" onClick={() => setConfirm(null)} disabled={grantBusy}>
                               <Icon name="chevronLeft" size={14} /> 返回修改
                             </button>
@@ -1561,10 +1527,10 @@ export default function Approvals() {
                         </div>
                       ) : (
                         <form onSubmit={(e) => { e.preventDefault(); prepareGrant(); }} noValidate>
-                          <div className="row wrap" style={{ gap: 6, marginBottom: 4 }}>
-                            <span className="muted" style={{ fontSize: 11.5 }}>从围栏拦截消息的审批 JSON 快速填入示例（需按实际目标修改）：</span>
+                          <div className="row wrap u-gap-6px u-margin-bottom-4px" >
+                            <span className="muted text-sm" >从围栏拦截消息的审批 JSON 快速填入示例（需按实际目标修改）：</span>
                             {GRANT_EXAMPLES.map((ex) => (
-                              <button key={ex.label} type="button" className="ghost" style={{ padding: "4px 9px", height: "auto", fontSize: 11.5 }} onClick={() => applyExample(ex.form)} disabled={grantBusy}>
+                              <button key={ex.label} type="button" className="ghost u-padding-4px-9px u-height-auto text-sm"  onClick={() => applyExample(ex.form)} disabled={grantBusy}>
                                 {ex.label}
                               </button>
                             ))}
@@ -1574,7 +1540,7 @@ export default function Approvals() {
                             label="工具（必填）"
                             hint="工具名，如 http_request / bash / run_oracle；* 表示任意工具（范围最大，不推荐）。建议直接照抄拦截消息 JSON 里的 tool。"
                           >
-                            <input
+                            <input className="u-font-family-var-mono text-sm"
                               id="safety-grant-tool"
                               value={grantForm.tool}
                               onChange={(e) => patchGrant({ tool: e.target.value })}
@@ -1584,7 +1550,7 @@ export default function Approvals() {
                               required
                               aria-required="true"
                               aria-label="工具 tool"
-                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+
                             />
                           </Field>
 
@@ -1592,7 +1558,7 @@ export default function Approvals() {
                             label="动作（必填）"
                             hint="动作类型（assessment kind），如 http_delete / mass_write / credential_change / bash_destructive；* 表示任意动作（不推荐）。必须与拦截消息里的 action 完全一致。"
                           >
-                            <input
+                            <input className="u-font-family-var-mono text-sm"
                               id="safety-grant-action"
                               value={grantForm.action}
                               onChange={(e) => patchGrant({ action: e.target.value })}
@@ -1602,7 +1568,7 @@ export default function Approvals() {
                               required
                               aria-required="true"
                               aria-label="动作 action"
-                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+
                             />
                           </Field>
 
@@ -1610,7 +1576,7 @@ export default function Approvals() {
                             label="目标（必填）"
                             hint="支持 METHOD URL（如 DELETE http://host/path）、http://host/path、bash:<hash> 或 *（任意目标，不推荐）；直接照抄拦截消息里的 target 最稳妥。"
                           >
-                            <input
+                            <input className="u-font-family-var-mono text-sm"
                               id="safety-grant-target"
                               value={grantForm.target}
                               onChange={(e) => patchGrant({ target: e.target.value })}
@@ -1620,7 +1586,7 @@ export default function Approvals() {
                               required
                               aria-required="true"
                               aria-label="目标 target"
-                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+
                             />
                           </Field>
 
@@ -1628,7 +1594,7 @@ export default function Approvals() {
                             label="方法（可选）"
                             hint="可选 HTTP/动作方法（DELETE / POST / PATCH / bash 等）；填写时须与动作的 method 一致，留空不限制方法。"
                           >
-                            <input
+                            <input className="u-font-family-var-mono text-sm"
                               id="safety-grant-method"
                               value={grantForm.method}
                               onChange={(e) => patchGrant({ method: e.target.value })}
@@ -1636,7 +1602,7 @@ export default function Approvals() {
                               spellCheck={false}
                               autoComplete="off"
                               aria-label="方法 method"
-                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+
                             />
                           </Field>
 
@@ -1644,7 +1610,7 @@ export default function Approvals() {
                             label="对象 ID"
                             hint="逗号/空格/中文逗号分隔，自动去重，最多 60 个。单对象 canary 必须点名对象；请以拦截消息 JSON 的 object_ids 为准（批量或 bash:<hash> 动作可能为空）。"
                           >
-                            <input
+                            <input className="u-font-family-var-mono text-sm"
                               id="safety-grant-objects"
                               value={grantForm.object_ids}
                               onChange={(e) => patchGrant({ object_ids: e.target.value })}
@@ -1652,7 +1618,7 @@ export default function Approvals() {
                               spellCheck={false}
                               autoComplete="off"
                               aria-label="对象 ID object_ids"
-                              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
+
                             />
                           </Field>
 
@@ -1660,7 +1626,7 @@ export default function Approvals() {
                             label="最大动作数"
                             hint="本授权最多可消耗的对象/动作次数（1–200）。批量动作必须 allow_mass 且 max_actions ≥ 影响对象数；默认 1。"
                           >
-                            <input
+                            <input className="u-max-width-220px"
                               id="safety-grant-max"
                               type="number"
                               min={1}
@@ -1670,7 +1636,7 @@ export default function Approvals() {
                               onChange={(e) => patchGrant({ max_actions: e.target.value })}
                               inputMode="numeric"
                               aria-label="最大动作数 max_actions"
-                              style={{ maxWidth: 220 }}
+
                             />
                           </Field>
 
@@ -1678,7 +1644,7 @@ export default function Approvals() {
                             label="有效期(秒)"
                             hint="授权有效期 ttl_s（1–86400 秒），过期自动失效；默认 600 秒（10 分钟）。越短越安全。"
                           >
-                            <input
+                            <input className="u-max-width-220px"
                               id="safety-grant-ttl"
                               type="number"
                               min={1}
@@ -1688,7 +1654,7 @@ export default function Approvals() {
                               onChange={(e) => patchGrant({ ttl_s: e.target.value })}
                               inputMode="numeric"
                               aria-label="有效期 ttl_s（秒）"
-                              style={{ maxWidth: 220 }}
+
                             />
                           </Field>
 
@@ -1696,7 +1662,7 @@ export default function Approvals() {
                             label="批量授权"
                             hint="默认关闭。仅当确需批量/大规模动作时勾选；必须保证 max_actions ≥ 影响对象数，且 target 已收窄到授权范围。"
                           >
-                            <label htmlFor="safety-grant-mass" className="row" style={{ gap: 8, cursor: "pointer", padding: "2px 0", userSelect: "none", width: "fit-content" }}>
+                            <label htmlFor="safety-grant-mass" className="row u-gap-8px u-cursor-pointer u-padding-2px-0 u-user-select-none u-width-fit-content" >
                               <input
                                 id="safety-grant-mass"
                                 type="checkbox"
@@ -1705,7 +1671,7 @@ export default function Approvals() {
                                 style={CHECKBOX_STYLE}
                                 aria-label="允许批量/大规模动作 allow_mass"
                               />
-                              <span style={{ fontSize: 12.5 }}>允许批量/大规模动作（<span className="mono">allow_mass</span>）</span>
+                              <span className="text-base" >允许批量/大规模动作（<span className="mono">allow_mass</span>）</span>
                             </label>
                           </Field>
 
@@ -1724,7 +1690,7 @@ export default function Approvals() {
                             />
                           </Field>
 
-                          <div className="form-actions" style={{ gap: 8 }}>
+                          <div className="form-actions u-gap-8px" >
                             <button type="button" className="ghost" onClick={resetGrantForm} disabled={grantBusy}>
                               <Icon name="refresh" size={14} /> 重置表单
                             </button>
@@ -1739,43 +1705,43 @@ export default function Approvals() {
 
                   {/* ---- 最近安全事件（含拦截消息里的审批 JSON）---- */}
                   <Card
-                    title={<span className="row" style={{ gap: 8 }}><Icon name="activity" size={15} /> 最近安全事件（{safetyEvents.length}）</span>}
-                    extra={<span className="muted" style={{ fontSize: 11.5 }}>服务端返回最近 {Math.min(10, safetyEvents.length)} 条 · 拦截消息的审批 JSON 可一键填入上方表单</span>}
+                    title={<span className="row u-gap-8px" ><Icon name="activity" size={15} /> 最近安全事件（{safetyEvents.length}）</span>}
+                    extra={<span className="muted text-sm" >服务端返回最近 {Math.min(10, safetyEvents.length)} 条 · 拦截消息的审批 JSON 可一键填入上方表单</span>}
                   >
                     {safetyEvents.length === 0 ? (
                       <Empty icon="activity" title="暂无安全事件" hint="安全围栏的放行、阻断、授权与撤销都会记录在这里；worker 触碰破坏性动作后即可看到。" />
                     ) : (
-                      <div className="stack" style={{ gap: 8 }}>
+                      <div className="stack u-gap-8px" >
                         {[...safetyEvents].reverse().map((ev, i) => {
                           const approval = ev.approval;
                           return (
-                            <div key={`${ev.id || "ev"}-${i}`} style={{ border: "1px solid var(--line)", borderRadius: 10, padding: "9px 11px", background: "var(--surface)" }}>
-                              <div className="row wrap" style={{ gap: 6, justifyContent: "space-between" }}>
-                                <div className="row wrap" style={{ gap: 6 }}>
+                            <div className="u-border-1px-solid-var-line u-border-radius-10px u-padding-9px-11px u-background-var-surface" key={`${ev.id || "ev"}-${i}`} >
+                              <div className="row wrap u-gap-6px justify-between" >
+                                <div className="row wrap u-gap-6px" >
                                   <span className={`chip ${effectTone(ev.effect)}`}>{SAFETY_EFFECT_LABEL[ev.effect || ""] || ev.effect || "安全事件"}</span>
-                                  <span className="muted" style={{ fontSize: 11.5 }} title={absTime(ev.ts)}>{relTime(ev.ts)}</span>
-                                  {ev.tool ? <span className="chip mono" style={{ fontSize: 10.5 }}>{ev.tool}</span> : null}
-                                  {ev.kind ? <span className="chip mono" style={{ fontSize: 10.5 }}>{ev.kind}</span> : null}
-                                  {ev.impact ? <span className="chip" style={{ fontSize: 10.5 }}>{ev.impact}</span> : null}
+                                  <span className="muted text-sm"  title={absTime(ev.ts)}>{relTime(ev.ts)}</span>
+                                  {ev.tool ? <span className="chip mono text-2xs" >{ev.tool}</span> : null}
+                                  {ev.kind ? <span className="chip mono text-2xs" >{ev.kind}</span> : null}
+                                  {ev.impact ? <span className="chip text-2xs" >{ev.impact}</span> : null}
                                   {ev.mass ? <span className="chip bad">批量</span> : null}
                                 </div>
                                 {approval ? (
-                                  <button type="button" className="ghost" style={{ padding: "4px 9px", fontSize: 11.5, height: "auto" }} onClick={() => fillFromApproval(ev)} title="把该拦截消息里的审批 JSON 填入上方授权表单（不会自动提交）">
+                                  <button type="button" className="ghost u-padding-4px-9px text-sm u-height-auto"  onClick={() => fillFromApproval(ev)} title="把该拦截消息里的审批 JSON 填入上方授权表单（不会自动提交）">
                                     <Icon name="arrow" size={13} /> 填入授权表单
                                   </button>
                                 ) : null}
                               </div>
-                              <div className="mono" style={{ marginTop: 5, fontSize: 11.5, wordBreak: "break-word", color: "var(--text-2)" }}>
+                              <div className="mono u-margin-top-5px text-sm u-word-break-break-word text-dim" >
                                 {[ev.method, ev.target].filter(Boolean).join(" ") || ev.summary || "—"}
                               </div>
                               {ev.message ? (
-                                <div className="muted" style={{ marginTop: 3, fontSize: 11.5, lineHeight: 1.55, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{ev.message}</div>
+                                <div className="muted u-margin-top-3px text-sm u-line-height-1-55 pre-wrap u-word-break-break-word" >{ev.message}</div>
                               ) : null}
                               {Array.isArray(ev.object_ids) && ev.object_ids.length > 0 ? (
-                                <div className="row wrap" style={{ gap: 4, marginTop: 5 }}>
-                                  <span className="muted" style={{ fontSize: 11 }}>对象 ID</span>
-                                  {ev.object_ids.map((oid) => <span key={oid} className="chip mono" style={{ fontSize: 10.5 }}>{oid}</span>)}
-                                  {ev.objects && ev.objects > 1 ? <span className="muted" style={{ fontSize: 11 }}>≈ {ev.objects} 个对象</span> : null}
+                                <div className="row wrap u-gap-4px u-margin-top-5px" >
+                                  <span className="muted text-xs" >对象 ID</span>
+                                  {ev.object_ids.map((oid) => <span key={oid} className="chip mono text-2xs" >{oid}</span>)}
+                                  {ev.objects && ev.objects > 1 ? <span className="muted text-xs" >≈ {ev.objects} 个对象</span> : null}
                                 </div>
                               ) : null}
                             </div>
@@ -1788,9 +1754,10 @@ export default function Approvals() {
                   {/* ---- 高频动作指纹（重复阻断参考）---- */}
                   {Array.isArray(currentSafety.top_fingerprints) && currentSafety.top_fingerprints.length > 0 && (
                     <Card
-                      title={<span className="row" style={{ gap: 8 }}><Icon name="target" size={15} /> 高频动作指纹（Top {currentSafety.top_fingerprints.length}）</span>}
-                      extra={<span className="muted" style={{ fontSize: 11.5 }}>按执行 + 拒绝次数排序；重复触碰会触发 repeat_blocked</span>}
+                      title={<span className="row u-gap-8px" ><Icon name="target" size={15} /> 高频动作指纹（Top {currentSafety.top_fingerprints.length}）</span>}
+                      extra={<span className="muted text-sm" >按执行 + 拒绝次数排序；重复触碰会触发 repeat_blocked</span>}
                     >
+                      <TableWrap label="高频动作指纹">
                       <table className="table">
                         <thead><tr><th>动作</th><th>工具</th><th>目标</th><th>执行</th><th>拒绝</th><th>canary</th></tr></thead>
                         <tbody>
@@ -1798,7 +1765,7 @@ export default function Approvals() {
                             <tr key={`${fp.fingerprint || "fp"}-${i}`}>
                               <td className="mono">{fp.kind || "—"}</td>
                               <td className="mono">{fp.tool || "—"}</td>
-                              <td className="mono muted" title={fp.target || ""} style={{ maxWidth: 360, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{fp.target || "—"}</td>
+                              <td className="mono muted u-max-width-360px u-overflow-hidden u-text-overflow-ellipsis nowrap" title={fp.target || ""} >{fp.target || "—"}</td>
                               <td className="num">{fp.executed ?? 0}</td>
                               <td className="num">{fp.denied ?? 0}</td>
                               <td className="num">{fp.canary ?? 0}</td>
@@ -1806,6 +1773,7 @@ export default function Approvals() {
                           ))}
                         </tbody>
                       </table>
+                      </TableWrap>
                     </Card>
                   )}
                 </div>
@@ -1816,14 +1784,14 @@ export default function Approvals() {
               </Card>
             ) : safetyErr ? (
               <Card>
-                <div className="banner" role="alert" style={{ marginBottom: 10 }}>
+                <div className="banner u-margin-bottom-10px" role="alert" >
                   <Icon name="x" size={15} /> <span>安全状态加载失败：{safetyErr}</span>
                 </div>
-                <div className="row wrap" style={{ gap: 8 }}>
+                <div className="row wrap u-gap-8px" >
                   <button type="button" className="ghost" onClick={() => void loadSafety(taskId)} disabled={safetyLoading}>
                     <Icon name="refresh" size={14} /> 重试
                   </button>
-                  <span className="muted" style={{ fontSize: 11.5 }}>
+                  <span className="muted text-sm" >
                     任务 <span className="mono">{taskId}</span> 可能已删除，或当前登录态无权读取；可切换/刷新任务后重试。
                   </span>
                 </div>

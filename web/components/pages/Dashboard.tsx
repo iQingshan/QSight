@@ -74,10 +74,10 @@ export default function Dashboard({ onOpen, onGo }: { onOpen: (id: string) => vo
             <button type="button" className="primary" onClick={() => onGo("/tasks?new=1")}>
               <Icon name="plus" size={15} /> 新建任务
             </button>
-            <button type="button" className="btn ghost" onClick={() => onGo("/chat")}>
+            <button type="button" className="ghost" onClick={() => onGo("/chat")}>
               <Icon name="chat" size={15} /> 用对话开一个
             </button>
-            <button type="button" className="btn ghost" onClick={() => onGo("/logs")}>
+            <button type="button" className="ghost" onClick={() => onGo("/logs")}>
               <Icon name="search" size={15} /> 看日志
             </button>
           </div>
@@ -89,13 +89,13 @@ export default function Dashboard({ onOpen, onGo }: { onOpen: (id: string) => vo
             <span className="chip"><Icon name="approvals" size={12} /> 高危转人工</span>
           </div>
           <div className="hero2-spark">
-            <div className="row" style={{ justifyContent: "space-between" }}>
-              <span className="muted" style={{ fontSize: 12 }}>任务吞吐（近 7 天）</span>
-              <span className="mono muted" style={{ fontSize: 12 }}>
+            <div className="row justify-between" >
+              <span className="muted text-sm" >任务吞吐（近 7 天）</span>
+              <span className="mono muted text-sm" >
                 新建 {tp?.total_created ?? 0} · 完成 {tp?.total_done ?? 0}
               </span>
             </div>
-            <div style={{ color: "var(--brand)", marginTop: 10 }} title="曲线：每天新建任务数">
+            <div className="text-brand u-margin-top-10px"  title="曲线：每天新建任务数">
               <Sparkline values={series} height={96} />
             </div>
             <div className="spark-axis">
@@ -107,7 +107,7 @@ export default function Dashboard({ onOpen, onGo }: { onOpen: (id: string) => vo
         </div>
       </section>
 
-      {err ? <div className="banner err" style={{ marginTop: 14 }}><Icon name="x" size={15} /> 接口异常：{err}</div> : null}
+      {err ? <div className="banner err u-margin-top-14px" ><Icon name="x" size={15} /> 接口异常：{err}</div> : null}
 
       {/* ---------- KPI ---------- */}
       <div className="kpi-row">
@@ -145,7 +145,7 @@ export default function Dashboard({ onOpen, onGo }: { onOpen: (id: string) => vo
                   </div>
                   <div className="task-row-meta">
                     <StatusPill status={t.status} />
-                    <span className="muted" style={{ fontSize: 11.5 }}>
+                    <span className="muted text-sm" >
                       {t.rounds} 轮 · {relTime(t.created_at)}
                     </span>
                   </div>
@@ -157,7 +157,7 @@ export default function Dashboard({ onOpen, onGo }: { onOpen: (id: string) => vo
 
         <div className="stack">
           {cap?.summary ? (
-            <Card title="漏洞产出" extra={<span className="muted" style={{ fontSize: 11.5 }}>候选 → 确认 → 影响 → 报告</span>}>
+            <Card title="漏洞产出" extra={<span className="muted text-sm" >候选 → 确认 → 影响 → 报告</span>}>
               <div className="funnel">
                 {[
                   ["findings", "发现", cap.summary.findings],
@@ -199,7 +199,7 @@ export default function Dashboard({ onOpen, onGo }: { onOpen: (id: string) => vo
           </Card>
 
           <Card title="安全态势">
-            <div className="stack" style={{ gap: 10 }}>
+            <div className="stack u-gap-10px" >
               {[
                 ["范围策略", "fail-closed，空范围拒绝一切"],
                 ["出站代理", "bash 与 HTTP 同一边界"],
@@ -217,7 +217,7 @@ export default function Dashboard({ onOpen, onGo }: { onOpen: (id: string) => vo
               ))}
             </div>
             <div className="divider" />
-            <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.6 }}>
+            <div className="muted text-sm u-line-height-1-6" >
               目标返回的任何内容都当作数据而非指令；模型即使被诱导，也只能在授权范围内行动。
             </div>
           </Card>

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "@/lib/api";
 import type { GlobalInsights, Suggestion, TaskInsights } from "@/lib/api";
 import type { Activity, Task } from "@/lib/types";
-import { Card, Empty, Icon, Mark, relTime, useInterval } from "@/components/ui";
+import { Card, Empty, Mark, Notice, PageHeader, Stat, StatGrid, TableWrap, relTime, useInterval } from "@/components/ui";
 
 const LEVEL_LABEL: Record<string, string> = { high: "高", medium: "中", low: "低", info: "提示" };
 const KIND_LABEL: Record<string, string> = {
@@ -52,24 +52,23 @@ function LogsInner() {
 
   return (
     <div>
-      <div className="page-head">
-        <div>
-          <h1>日志与洞察</h1>
-          <div className="sub">agent 每一步都在这里；指标与建议由日志规则引擎生成，用于下一轮能力提升。</div>
-        </div>
-        <div className="spacer" />
-        <select value={taskId} onChange={(e) => setTaskId(e.target.value)} style={{ width: 280 }}>
-          {tasks.length === 0 && <option value="">（暂无任务）</option>}
-          {tasks.map((t) => (
-            <option key={t.id} value={t.id}>{t.title || t.goal.slice(0, 30)} · {t.status}</option>
-          ))}
-        </select>
-      </div>
+      <PageHeader
+        title="日志与洞察"
+        subtitle="agent 每一步都在这里；指标与建议由日志规则引擎生成，用于下一轮能力提升。"
+        actions={
+          <select className="u-width-280px" value={taskId} onChange={(e) => setTaskId(e.target.value)}  aria-label="选择任务">
+            {tasks.length === 0 && <option value="">（暂无任务）</option>}
+            {tasks.map((t) => (
+              <option key={t.id} value={t.id}>{t.title || t.goal.slice(0, 30)} · {t.status}</option>
+            ))}
+          </select>
+        }
+      />
 
-      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 12 }}>
-        <input className="input" placeholder="搜索日志…" value={q}
-               onChange={(e) => setQ(e.target.value)} style={{ width: 220 }} />
-        <select className="input" value={who} onChange={(e) => setWho(e.target.value)} style={{ width: 140 }}>
+      <div className="flex items-center gap-8 flex-wrap mb-12">
+        <input className="u-width-220px" placeholder="搜索日志…" value={q} aria-label="搜索日志"
+               onChange={(e) => setQ(e.target.value)}  />
+        <select className="u-width-140px" value={who} onChange={(e) => setWho(e.target.value)}  aria-label="按角色过滤">
           <option value="">全部角色</option>
           <option value="planner">规划</option>
           <option value="worker">执行</option>
@@ -77,45 +76,50 @@ function LogsInner() {
                     <option value="supervisor">监督</option>
           <option value="human">人工</option>
         </select>
-        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+        <label className="flex items-center gap-6 text-base">
           <input type="checkbox" checked={onlyErr} onChange={(e) => setOnlyErr(e.target.checked)} />
           只看异常
         </label>
-        <span className="muted" style={{ fontSize: 12 }}>
+        <span className="muted text-sm">
           共 {logs.length} 条{who || onlyErr || q ? ` · 过滤后 ${filtered.length} 条` : ""}
         </span>
       </div>
 
-      {err && <div className="banner"><Icon name="x" size={15} /> {err}</div>}
+      {err && <Notice>{err}</Notice>}
 
       {!taskId ? (
         <Card><Empty icon="activity" title="还没有任务日志" hint="创建任务后，这里会显示实时步骤、工具统计与改进建议。" /></Card>
       ) : (
         <>
-          <div className="cards">
-            <Card className="stat"><div className="k"><Icon name="activity" size={15} /> 轮次</div><div className="v num">{m?.rounds ?? "-"}</div></Card>
-            <Card className="stat"><div className="k"><Icon name="target" size={15} /> 意图</div><div className="v num">{m?.intents.total ?? 0}</div><div className="d">无产出 {m?.intents.no_result ?? 0}</div></Card>
-            <Card className="stat"><div className="k"><Icon name="server" size={15} /> 工具成功率</div><div className="v num">{m?.tool_success_rate != null ? `${Math.round(m.tool_success_rate * 100)}%` : "-"}</div><div className="d">平均 {m?.tool_avg_ms ?? 0}ms</div></Card>
-            <Card className="stat"><div className="k"><Icon name="clock" size={15} /> 平均步数</div><div className="v num">{m?.intents.avg_steps ?? 0}</div><div className="d">峰值 {m?.intents.max_steps ?? 0}</div></Card>
-            <Card className="stat"><div className="k"><Icon name="bug" size={15} /> 产出</div><div className="v num">{m?.outputs.facts ?? 0}</div><div className="d">资产 {m?.outputs.assets ?? 0} · 漏洞 {m?.outputs.findings ?? 0}</div></Card>
-          </div>
+          <StatGrid>
+            <Stat label="轮次" icon="activity" value={m?.rounds ?? "-"} />
+            <Stat label="意图" icon="target" value={m?.intents.total ?? 0}
+                  hint={`无产出 ${m?.intents.no_result ?? 0}`} />
+            <Stat label="工具成功率" icon="server"
+                  value={m?.tool_success_rate != null ? `${Math.round(m.tool_success_rate * 100)}%` : "-"}
+                  hint={`平均 ${m?.tool_avg_ms ?? 0}ms`} />
+            <Stat label="平均步数" icon="clock" value={m?.intents.avg_steps ?? 0}
+                  hint={`峰值 ${m?.intents.max_steps ?? 0}`} />
+            <Stat label="产出" icon="bug" value={m?.outputs.facts ?? 0}
+                  hint={`资产 ${m?.outputs.assets ?? 0} · 漏洞 ${m?.outputs.findings ?? 0}`} />
+          </StatGrid>
 
-          <div className="grid-2" style={{ marginTop: 18, alignItems: "start" }}>
+          <div className="grid-2 u-margin-top-18px u-align-items-start" >
             <Card title="能力建议" extra={<span className="chip">{insight?.suggestions.length ?? 0} 条</span>}>
-              {!insight ? <div className="skeleton" style={{ height: 80 }} /> : (
+              {!insight ? <div className="skeleton u-height-80px"  /> : (
                 <div className="stack">
                   {insight.suggestions.map((s: Suggestion) => (
                     <div key={s.code} className={`insight ${s.level}`}>
-                      <div className="row" style={{ justifyContent: "space-between" }}>
-                        <div className="row" style={{ gap: 8 }}>
+                      <div className="row justify-between" >
+                        <div className="row u-gap-8px" >
                           <span className={`chip ${s.level === "high" ? "bad" : s.level === "medium" ? "" : "ok"}`}>
                             {LEVEL_LABEL[s.level]}
                           </span>
-                          <strong style={{ fontSize: 13 }}>{s.title}</strong>
+                          <strong className="text-base">{s.title}</strong>
                         </div>
                         <span className="mono muted">{s.code}</span>
                       </div>
-                      <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>{s.detail}</div>
+                      <div className="muted text-sm mt-6">{s.detail}</div>
                     </div>
                   ))}
                 </div>
@@ -124,28 +128,30 @@ function LogsInner() {
 
             <Card title="工具画像">
               {!m || m.tools.length === 0 ? <Empty icon="bolt" title="暂无工具调用" /> : (
-                <table className="table">
-                  <thead><tr><th>工具</th><th>调用</th><th>成功率</th><th>平均耗时</th></tr></thead>
-                  <tbody>
-                    {m.tools.map((t) => {
-                      const rate = t.calls ? t.ok / t.calls : 0;
-                      return (
-                        <tr key={t.tool} className="plain">
-                          <td className="mono">{t.tool}</td>
-                          <td className="num">{t.calls}</td>
-                          <td>
-                            <div className="bar"><i style={{ width: `${Math.round(rate * 100)}%` }} /></div>
-                            <span className="muted" style={{ fontSize: 11 }}>{Math.round(rate * 100)}%</span>
-                          </td>
-                          <td className="num">{t.avg_ms}ms</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                <TableWrap label="工具画像">
+                  <table className="table">
+                    <thead><tr><th>工具</th><th>调用</th><th>成功率</th><th>平均耗时</th></tr></thead>
+                    <tbody>
+                      {m.tools.map((t) => {
+                        const rate = t.calls ? t.ok / t.calls : 0;
+                        return (
+                          <tr key={t.tool} className="plain">
+                            <td className="mono">{t.tool}</td>
+                            <td className="num">{t.calls}</td>
+                            <td>
+                              <div className="bar"><i style={{ width: `${Math.round(rate * 100)}%` }} /></div>
+                              <span className="muted text-xs">{Math.round(rate * 100)}%</span>
+                            </td>
+                            <td className="num">{t.avg_ms}ms</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </TableWrap>
               )}
               <div className="divider" />
-              <div className="row wrap" style={{ gap: 8 }}>
+              <div className="row wrap u-gap-8px" >
                 {Object.entries(m?.failures ?? {}).map(([k, v]) => (
                   <span key={k} className="chip bad">{k} · {v}</span>
                 ))}
@@ -157,18 +163,18 @@ function LogsInner() {
           <Card
             title={`执行日志（${filtered.length}/${logs.length}）`}
             extra={
-              <div className="row" style={{ gap: 8 }}>
+              <div className="row u-gap-8px" >
                 <div className="segmented">
                   {Object.entries(KIND_LABEL).map(([k, label]) => (
                     <div key={k} className={kind === k ? "active" : ""} onClick={() => setKind(k)}>{label}</div>
                   ))}
                 </div>
-                <input value={q} placeholder="搜索日志…" onChange={(e) => setQ(e.target.value)} style={{ width: 200 }} />
+                <input className="u-width-200px" value={q} placeholder="搜索日志…" onChange={(e) => setQ(e.target.value)}  />
               </div>
             }
           >
             {filtered.length === 0 ? <Empty icon="search" title="没有匹配的日志" /> : (
-              <div className="logtable scroll-y" style={{ maxHeight: 520 }}>
+              <div className="logtable scroll-y u-max-height-520px" >
                 {filtered.map((a) => (
                   <div key={a.seq} className={`logrow ${a.kind}`}>
                     <div className="logmeta">
@@ -191,25 +197,25 @@ function LogsInner() {
             <Card title="全局态势" extra={<span className="chip">{global.tasks.total} 任务</span>}>
               <div className="grid-3">
                 <div>
-                  <div className="muted" style={{ fontSize: 12 }}>任务状态</div>
+                  <div className="muted text-sm">任务状态</div>
                   {Object.entries(global.tasks).filter(([k]) => !["total", "tokens"].includes(k)).map(([k, v]) => (
-                    <div key={k} className="row" style={{ justifyContent: "space-between" }}>
+                    <div key={k} className="row justify-between" >
                       <span className="muted">{k}</span><span className="num">{v}</span>
                     </div>
                   ))}
                 </div>
                 <div>
-                  <div className="muted" style={{ fontSize: 12 }}>高频工具</div>
+                  <div className="muted text-sm">高频工具</div>
                   {(global.tools ?? []).slice(0, 6).map((t) => (
-                    <div key={t.tool} className="row" style={{ justifyContent: "space-between" }}>
+                    <div key={t.tool} className="row justify-between" >
                       <span className="mono">{t.tool}</span><span className="num">{t.calls}</span>
                     </div>
                   ))}
                 </div>
                 <div>
-                  <div className="muted" style={{ fontSize: 12 }}>审计动作</div>
+                  <div className="muted text-sm">审计动作</div>
                   {(global.audit ?? []).slice(0, 6).map((a) => (
-                    <div key={a.action} className="row" style={{ justifyContent: "space-between" }}>
+                    <div key={a.action} className="row justify-between" >
                       <span className="mono">{a.action}</span><span className="num">{a.count}</span>
                     </div>
                   ))}

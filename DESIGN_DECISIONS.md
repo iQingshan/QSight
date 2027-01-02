@@ -691,3 +691,25 @@
   - 策略记忆召回是漏洞类/关键词启发式 + Laplace 结果加权，不是语义向量检索/模型训练；统计窗口为最近 200 条 memory，可能受小样本与漏洞类归类误差影响；negative 只表示“当前条件下失败/未证明”，不证明目标无漏洞；positive/negative 均按任务收尾时点写入。
   - 独立 Critic 是额外 LLM 调用，成本/延迟随候选轮次增加；默认开，可通过设置 `autonomy_critic_enabled=false`（或 env `QS_AUTONOMY_CRITIC_ENABLED=false`）关闭。fail-open 意味着模型不可用时回退到原 planner 候选（可用性优先）；不保证捕获所有重复/越界/无效候选，也不是独立“黄金标准”；`last_critique` 是上一轮结论，不是当前事实。
   - 仍未跑公开/盲测基准或真实长程靶场；全量本地回归 **263 passed**（新增 `tests_local/test_strategy_memory_v2.py` 3 项、`test_plan_critic.py` 5 项、`test_critic_plan_integration.py` 1 项，均不入 Git；`test_autonomy_kernel.py` 仍 5 项）；`tsc --noEmit`、`next build` 通过，`web/out` 已重建。实时验证了 autonomy API 的 bounded+grant 创建、safety `active_grants/autonomy_mode`、编辑额度、guarded+grant 400、guarded 撤销、审批页 200 与新 UI chunk。对“最强/全自主”不作营销性断言。
+
+### D74. 前端设计系统落地：token 分层、共享原语、全站页面迁移与响应式/可访问性收口
+
+- **决定**：
+  - **样式架构**：删除单体 `web/app/globals.css`，拆为 `web/app/styles/` 下 9 个文件，按 `tokens → base → shell → primitives → features → responsive → keyframes → utilities → generated-utilities` 由 `app/layout.tsx` 依次导入。`tokens.css` 只保留一个浅色 `:root` 和一个 `:root[data-theme="dark"]`（85 个变量；浅色 `--muted` 调为 `#5c6d82` 以满足 AA）；宽度断点统一为 640 / 860 / 1024 / 1220。非 reduced-motion 的 `!important` 清零，仅保留 reduced-motion 的 4 处必要例外。
+  - **共享原语**（`web/components/ui.tsx`）：新增/统一 `PageHeader`、`StatGrid`/`Stat`（含 tone）、`TableWrap`（可聚焦的滚动 region + aria-label）、`Notice`、`SeverityBadge`/`severityTone`、`Tabs`（role=tablist/tab、aria-selected、roving tabIndex、←/→/Home/End；传 `withPanels` 时只给当前页签挂 aria-controls，且指向真实 tabpanel）、`ConfirmDialog`/`useConfirm`（role=dialog、aria-modal、Esc/遮罩关闭、取消按钮自动聚焦）、`CodeBlock`（统一深色代码块 + 复制）与 `PageState`。原语只收口展示与交互，不改业务 API/权限。
+  - **页面迁移**：Lead 迁移 Shell、Tasks、TaskDetail、Approvals、Settings、Dashboard、DataPage；协作者迁移二线页面（agents/mcp/skills/rag/archives/scheduler/llm/replayer/logs/chat 及 chat 组件）和流量/漏洞/发现/问题板/世界模型/接管/覆盖/事实/子代理/任务详情子面板。表格统一 `TableWrap`；第一方页面原生 `confirm()` 全部改为 `useConfirm`；`window.location.reload()` 全部移除（DataPage 系改为监听 `qsight:refresh` 局部刷新，其余调用本地 load）。
+  - **内联样式收口**：`backups/frontend_audit_20270102/codemod_styles.js` 用 TS AST 将静态 `style={{…}}` 提取为语义 utility 或精确值 `u-*` utility（生成 `generated-utilities.css`，322 个类）。静态内联 style 937 → 802（人工迁移后）→ **65**（codemod 后，只剩动态/条件样式）；内联 hex、rgba、数字 fontSize 均为 0；旧 `.btn` 0（全站改名 `.button`，保留 ghost/primary/danger/icon）；多余 `className="input"` 0；原生 confirm 0；整页 reload 0。
+  - **响应式/视觉修复**：表格统一横向滚动；Tasks 列 min-width/nowrap 且 chip 不折行；TaskDetail 继续/纠偏行仅在 ≤640 换行，桌面按钮与输入同行；chat 顶栏负边距、segmented 横向滚动、card-head 可换行；sight 网格/feed/finding 用 `minmax(0,1fr)`/`min-width:0` 消除 390 溢出；侧栏只让 `.sidebar-nav` 内部滚动、footer 固定可见；Dashboard hero 压缩；≤640 的 `.stat-grid`/`.cards` 改 2 列并缩小字号。
+  - **可访问性**：侧栏与设置导航改为 `<nav>` + `aria-current`，设置项改为 button；严重级别统一走 badge/token；错误态统一 `Notice`/`PageState`（TaskDetail 无效 id 显示“任务加载失败 + 重试/返回”，不再永久 skeleton）；Tabs 支持键盘切换并把焦点带到新页签；`TableWrap` 是可聚焦的滚动区域。
+  - **验证基建（仅本地，不入 Git）**：`tests_local/frontend_audit.py`（静态契约 + Playwright 路由×视口×主题审计，支持 `--shots/--json/--strict`）、`tests_local/frontend_interactions.py`（交互/a11y 冒烟）；原始 globals 备份、拆分脚本、codemod、pre-codemod 快照与 before/after/final 截图/JSON 均在 `backups/frontend_audit_20270102/`。
+- **替代方案**：继续维护 `globals.css` 单体（难以保证 token 单一来源与响应式一致）；全量迁 CSS Modules/Tailwind（需重写全部样式并引入新构建依赖，超出本轮）；保留静态内联样式（主题/字号/间距无法统一）；用整页 reload 刷新（丢状态、闪屏）；Tabs 始终挂 aria-controls（未渲染 panel 时悬空）；保留原生 confirm（不可主题化、不可测试）。
+- **理由**：原 CSS 是历史堆叠（重复根块、断点与高优先级），页面各写各的；先把 token/CSS 层和共享原语收口，再迁移页面，可同时降低视觉不一致和后续改动成本；codemod 只提取确定性的静态样式，动态逻辑保持原样以降低回退风险。
+- **风险/边界**：
+  - **未全量迁 CSS Modules**：页面/特性样式仍在 `features.css`（1321 行）+ `utilities.css`/`generated-utilities.css` + 少量动态内联 style（65 处）；`features.css` 仍有历史规则与组件级样式。静态扫描发现若干 CSS 规则可能已无 TSX 直接引用，但其中包含 `sev-*`/`tone-*`/`state-*` 等动态类名和组合选择器，本轮未做激进删除，避免误删。
+  - `generated-utilities.css` 是 codemod 产物，修改样式约定后需同步生成器并重建，不建议手改；重跑 codemod 会基于当前已迁移文件再次处理，需先理解或从 `pre_codemod` 备份恢复。
+  - 代码块统一为深色块（Traffic 请求/响应、Facts 详情、Findings、Settings 内置提示词/更新说明等），浅色主题下也保持深色；这是有意的对比设计，不是随主题自适应的浅色块。
+  - Tabs：Findings/VulnCenter/ForceGraph 等使用 `Tabs` 但未传 `withPanels`，没有 aria-controls/tabpanel 关联；Approvals/TaskDetail 传了 `withPanels`，但只渲染当前 tabpanel，非当前页签不挂 aria-controls（避免悬空引用）；键盘支持 ←/→/Home/End，未实现自动激活之外的完整 ARIA 模式。
+  - a11y 未做完整 axe/屏幕阅读器人工验收；`TableWrap` 在移动端是横向滚动而非卡片式重排，390 下需左右滑动查看右侧列；`ConfirmDialog` 只做了 Esc/遮罩/取消按钮自动聚焦，没有完整焦点陷阱与焦点归还。
+  - 浏览器审计只覆盖横向溢出、console/page error、≥400 响应与截图，不是像素级视觉回归；`tests_local` 静态审计是正则/AST 启发式，可能漏掉条件样式或动态类名；未修改 tracked `tests/`，也没有公开基准/真实多浏览器（仅 Chromium）验收。
+  - 行为边界：迁移未改变 API、路由与权限逻辑；`qsight:refresh` 是全局 window 事件，任何脚本都能触发列表局部重载（只读刷新，不写数据）。
+  - **验证结果**：静态审计 `problems none`（9 个 CSS 文件、约 2720 行；root 1/1；defined vars 85；undefined vars 0；important 0 + reduced-motion 4；media 36；宽度断点 [640, 860, 1024, 1220]；内联 style 65；hex/rgba/数字 fontSize 0；legacy btn/input/confirm/reload 0）。`tsc --noEmit`、`next build` exit 0，`web/out` 已重建。`pytest tests_local -q` **263 passed**（102.90s；未改后端，未新增 tracked 测试）。浏览器审计 **144/144** 通过（2 主题 × 4 视口 × 18 路由），`--strict` exit 0；交互/a11y 冒烟 **25/25** 通过。服务重启后 `/api/health` 返回 `{"ok":true}`，主要页面 200，`/tasks` 引用的 10 个 JS chunk 均在 `web/out` 存在。

@@ -1,0 +1,8 @@
+@keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .4 } }
+@keyframes shimmer { 0% { background-position: 200% 0 } 100% { background-position: -200% 0 } }
+@keyframes qs-fade-up { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes qs-shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
+@keyframes qs-rise { from { opacity: .72; } to { opacity: 1; } }
+@keyframes qs-pulse { 0%,100% { opacity: .65; } 50% { opacity: 1; } }
+@keyframes qb-spin { to { transform: rotate(360deg); } }
+@keyframes vc-spin { to { transform: rotate(360deg); } }

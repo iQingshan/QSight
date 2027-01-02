@@ -1,8 +1,19 @@
 "use client";
 import { useEffect, useState } from "react";
 import DataPage from "@/components/pages/DataPage";
-import { Field, KV, Toggle, useToast } from "@/components/ui";
+import { Field, KV, Toggle, useConfirm, useToast } from "@/components/ui";
 import { api } from "@/lib/api";
+
+/** 通知 DataPage 重新调用 loader，替代整页 reload。 */
+function refreshAgents() {
+  window.dispatchEvent(new Event("qsight:refresh"));
+}
+
+/** 关闭 DataPage 详情抽屉（它监听 Esc）并刷新列表，用于删除/重置后。 */
+function closeDrawerAndRefresh() {
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  refreshAgents();
+}
 
 /** Agent 角色：列表 → 抽屉看/改全部可配置项（提示词、工具、模型档、步数、温度、启用）。 */
 export default function Page() {
@@ -63,7 +74,7 @@ function AgentForm({ onDone }: { onDone: () => void }) {
       if (r?.ok === false) { push("err", r.error || "创建失败"); return; }
       push("ok", `已创建角色 ${form.key}`);
       onDone();
-      window.location.reload();
+      refreshAgents();
     } catch (e) { push("err", String(e)); }
     finally { setBusy(false); }
   };
@@ -111,7 +122,7 @@ function AgentForm({ onDone }: { onDone: () => void }) {
       <div className="form-section">可用工具（已选 {tools.length}）</div>
       <div className="chip-grid">
         {allTools.map((t) => (
-          <button key={t} type="button" className={`btn ghost ${tools.includes(t) ? "active" : ""}`}
+          <button key={t} type="button" className={`button ghost ${tools.includes(t) ? "active" : ""}`}
                   onClick={() => toggleTool(t)}>{t}</button>
         ))}
       </div>
@@ -120,7 +131,8 @@ function AgentForm({ onDone }: { onDone: () => void }) {
       <Field label="系统提示词" wide
              hint="留空则使用内置模板；填写后该角色优先用它">
         <textarea
-          style={{ minHeight: 260, fontFamily: "monospace", fontSize: 12 }}
+          className="text-sm u-min-height-260px u-font-family-monospace"
+
           value={form.prompt}
           placeholder={"# 角色 / 你是…… / ## 职责 / ## 输出（留空用内置模板）"}
           onChange={(e) => setForm({ ...form, prompt: e.target.value })} />
@@ -144,6 +156,7 @@ function AgentDetail({ row }: { row: any }) {
   const [allTools, setAllTools] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const { push } = useToast();
+  const { ask: askConfirm, dialog: confirmDialog } = useConfirm();
 
   useEffect(() => {
     api.agentDetail(row.key).then((d) => {
@@ -171,7 +184,7 @@ function AgentDetail({ row }: { row: any }) {
     try {
       await api.updateAgent(row.key, { ...cfg, tools });
       push("ok", "配置已保存（下一轮生效）");
-      window.location.reload();
+      refreshAgents();
     } catch (e) { push("err", String(e)); }
     finally { setBusy(false); }
   };
@@ -223,34 +236,49 @@ function AgentDetail({ row }: { row: any }) {
       <div className="chip-grid">
         {allTools.map((t) => (
           <button key={t} type="button"
-                  className={`btn ghost ${tools.includes(t) ? "active" : ""}`}
+                  className={`button ghost ${tools.includes(t) ? "active" : ""}`}
                   onClick={() => toggleTool(t)}>{t}</button>
         ))}
       </div>
 
-      <div style={{ display: "flex", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
+      <div className="flex gap-8 mt-4 flex-wrap">
         <button type="button" className="primary" onClick={saveCfg} disabled={busy}>保存配置</button>
-        <button type="button" className="btn ghost" onClick={async () => {
-          if (!confirm(`重置 ${row.key} 为默认？`)) return;
-          await api.resetAgent(row.key).catch((e) => push("err", String(e)));
-          window.location.reload();
-        }}>重置为默认</button>
-        <button type="button" className="btn ghost" onClick={async () => {
-          if (!confirm(`删除角色 ${row.key}？`)) return;
-          await api.deleteAgent(row.key).catch((e) => push("err", String(e)));
-          window.location.reload();
-        }}>删除</button>
+        <button type="button" className="ghost" onClick={() => askConfirm({
+          title: `重置 ${row.key} 为默认？`,
+          body: "自定义提示词、工具集与运行参数会恢复为内置默认值。",
+          confirmLabel: "重置",
+          onConfirm: async () => {
+            try {
+              await api.resetAgent(row.key);
+              push("ok", "已重置为默认配置");
+              closeDrawerAndRefresh();
+            } catch (e) { push("err", String(e)); }
+          },
+        })}>重置为默认</button>
+        <button type="button" className="ghost" onClick={() => askConfirm({
+          title: `删除角色 ${row.key}？`,
+          body: "删除后该角色不再参与任务执行，此操作不可恢复。",
+          confirmLabel: "删除",
+          onConfirm: async () => {
+            try {
+              await api.deleteAgent(row.key);
+              push("ok", "已删除角色");
+              closeDrawerAndRefresh();
+            } catch (e) { push("err", String(e)); }
+          },
+        })}>删除</button>
       </div>
 
       <div className="form-section">提示词（原始数据，可改）</div>
-      <textarea className="input" style={{ width: "100%", minHeight: 340, fontFamily: "monospace", fontSize: 12 }}
+      <textarea className="text-sm u-width-100 u-min-height-340px u-font-family-monospace"
                 value={text} onChange={(e) => setText(e.target.value)} />
-      <div style={{ display: "flex", gap: 8 }}>
+      <div className="flex gap-8">
         <button type="button" className="primary" onClick={savePrompt} disabled={busy}>保存提示词</button>
-        <button type="button" className="btn ghost" onClick={() => setText(full?.builtin_prompt || "")}>
+        <button type="button" className="ghost" onClick={() => setText(full?.builtin_prompt || "")}>
           还原为内置模板
         </button>
       </div>
+      {confirmDialog}
     </div>
   );
 }

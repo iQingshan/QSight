@@ -2,14 +2,10 @@
 
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
-import { INTENT_STATE_LABEL, TASK_STATUS_LABEL, PHASE_LABEL, parseTime } from "@/components/ui";
+import { INTENT_STATE_LABEL, TASK_STATUS_LABEL, PHASE_LABEL, SeverityBadge, parseTime, severityTone } from "@/components/ui";
 import { findingVerifyLabel, findingVerifyState } from "@/lib/findingStatus";
 
 type AnyObj = Record<string, any>;
-
-const SEV_COLOR: Record<string, string> = {
-  critical: "#ff6b81", high: "#ff9f6b", medium: "#ffc861", low: "#8ba0b8", info: "#8ba0b8",
-};
 
 function timeOf(v: any) {
   const t = parseTime(v);
@@ -42,7 +38,7 @@ export default function SightOverview({ taskId, onOpenTab }: { taskId: string; o
   const funnel = [
     { k: "发现", v: st.findings || 0, c: "var(--accent)" },
     { k: "已验证", v: st.verified || 0, c: "var(--ok)" },
-    { k: "影响已证明", v: st.impact_proven || 0, c: "#b3a6ff" },
+    { k: "影响已证明", v: st.impact_proven || 0, c: "var(--sight-m3)" },
   ];
   return (
     <div className="sight-wrap">
@@ -57,9 +53,9 @@ export default function SightOverview({ taskId, onOpenTab }: { taskId: string; o
         <div className="sight-scope">{(task.scope || []).slice(0, 4).map((s: string) => <span key={s}>{s}</span>)}</div>
         <div className="sight-metrics">
           {[
-            ["挖到", st.findings || 0, "#e8eef8"], ["已验证", st.verified || 0, "#59e0b0"],
-            ["影响已证", st.impact_proven || 0, "#b3a6ff"], ["独立根因", st.clusters || 0, "#5cc8ff"],
-            ["活跃实验", st.active || 0, "#e8eef8"],
+            ["挖到", st.findings || 0, "var(--sight-m1)"], ["已验证", st.verified || 0, "var(--sight-m2)"],
+            ["影响已证", st.impact_proven || 0, "var(--sight-m3)"], ["独立根因", st.clusters || 0, "var(--sight-m4)"],
+            ["活跃实验", st.active || 0, "var(--sight-m5)"],
           ].map(([k, v, c]) => (
             <div key={String(k)} className="sight-metric">
               <div className="sight-metric-k">{k}</div>
@@ -86,7 +82,7 @@ export default function SightOverview({ taskId, onOpenTab }: { taskId: string; o
           </div>
           <div className="sight-sev">
             {["critical", "high", "medium", "low", "info"].filter(k => sevCount[k]).map(k => (
-              <span key={k} style={{ color: SEV_COLOR[k] }}><i style={{ background: SEV_COLOR[k] }} />{k} <b>{sevCount[k]}</b></span>
+              <span key={k} className={`sev-text-${severityTone(k)}`}><i />{k} <b>{sevCount[k]}</b></span>
             ))}
             {findings.length === 0 && <span className="sight-empty">暂无 finding — 正在收集证据</span>}
           </div>
@@ -130,7 +126,7 @@ export default function SightOverview({ taskId, onOpenTab }: { taskId: string; o
               </div>
             ))}
           </div>
-          <div className="sight-panel-head" style={{ marginTop: 18 }}><h3>最近动作</h3><span>RECENT</span></div>
+          <div className="sight-panel-head u-margin-top-18px" ><h3>最近动作</h3><span>RECENT</span></div>
           <div className="sight-feed">
             {(doing.recent || []).slice(0, 9).map((a: AnyObj, n: number) => (
               <div key={n} className="sight-feed-row">
@@ -152,7 +148,7 @@ export default function SightOverview({ taskId, onOpenTab }: { taskId: string; o
             {findings.slice(0, 6).map((f: AnyObj) => (
               <button key={f.id} className="sight-finding" onClick={() => setPick(f)}>
                 <div className="sight-finding-top">
-                  <span className="sight-sev-chip" style={{ color: SEV_COLOR[String(f.severity || "").toLowerCase()] || "#8ba0b8", borderColor: (SEV_COLOR[String(f.severity || "").toLowerCase()] || "#8ba0b8") + "55" }}>{f.severity}</span>
+                  <SeverityBadge severity={f.severity}>{String(f.severity || "").toUpperCase()}</SeverityBadge>
                   <span className={f.impact_state === "impact-proven" ? "sight-verified impact" : findingVerifyState(f) === "verified" ? "sight-verified" : "sight-candidate"}>
                     {f.impact_state === "impact-proven" ? "IMPACT PROVEN" : findingVerifyState(f) === "verified" ? "VERIFIED" : findingVerifyLabel(f)}
                   </span>

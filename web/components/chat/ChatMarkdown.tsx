@@ -86,23 +86,23 @@ function CodeBlock({ lang, value }: { lang: string; value: string }) {
   }, [value]);
 
   return (
-    <div className="code-wrap" style={{ minWidth: 0 }}>
+    <div className="code-wrap u-min-width-0px" >
       <button
         type="button"
-        className="code-copy"
+        className="code-copy u-top-7px u-right-7px"
         onClick={copy}
         title="复制代码"
         aria-label="复制代码"
-        style={{ top: 7, right: 7 }}
+
       >
         <Icon name={copied ? "check" : "file"} size={12} /> {copied ? "已复制" : failed ? "复制失败" : "复制"}
       </button>
       <pre
-        className="code-block scroll-y"
-        style={{ maxHeight: 360, paddingTop: 32, whiteSpace: "pre", overflowX: "auto", margin: 0 }}
+        className="code-block scroll-y u-max-height-360px u-padding-top-32px u-white-space-pre u-overflow-x-auto u-margin-0px"
+
         data-lang={lang || undefined}
       >
-        <code style={{ fontFamily: "var(--mono)", fontSize: "inherit" }}>{value}</code>
+        <code className="u-font-family-var-mono u-font-size-inherit" >{value}</code>
       </pre>
     </div>
   );
@@ -116,13 +116,13 @@ function renderInline(nodes: MdInline[], keyPrefix: string): ReactNode[] {
         return node.value;
       case "strong":
         return (
-          <strong key={key} style={{ fontWeight: 700 }}>
+          <strong className="fw-700" key={key} >
             {renderInline(node.children, key)}
           </strong>
         );
       case "em":
         return (
-          <em key={key} style={{ fontStyle: "italic" }}>
+          <em className="u-font-style-italic" key={key} >
             {renderInline(node.children, key)}
           </em>
         );
@@ -148,7 +148,7 @@ function renderBlocks(blocks: MdBlock[], keyPrefix: string): ReactNode[] {
     switch (block.type) {
       case "paragraph":
         return (
-          <p key={key} style={{ margin: 0, overflowWrap: "anywhere" }}>
+          <p className="u-margin-0px u-overflow-wrap-anywhere" key={key} >
             {renderInline(block.children, key)}
           </p>
         );
@@ -181,10 +181,10 @@ function renderBlocks(blocks: MdBlock[], keyPrefix: string): ReactNode[] {
           block.items.map((item, j) => {
             const itemKey = `${key}-i${j}`;
             return (
-              <li key={itemKey} style={{ margin: 0, minWidth: 0, overflowWrap: "anywhere" }}>
+              <li className="u-margin-0px u-min-width-0px u-overflow-wrap-anywhere" key={itemKey} >
                 {renderInline(item.children, itemKey)}
                 {item.sub.length > 0 ? (
-                  <div style={{ display: "grid", gap: 5, marginTop: 4, minWidth: 0 }}>{renderBlocks(item.sub, `${itemKey}-s`)}</div>
+                  <div className="u-display-grid u-gap-5px u-margin-top-4px u-min-width-0px" >{renderBlocks(item.sub, `${itemKey}-s`)}</div>
                 ) : null}
               </li>
             );
@@ -193,23 +193,15 @@ function renderBlocks(blocks: MdBlock[], keyPrefix: string): ReactNode[] {
       }
       case "blockquote":
         return (
-          <blockquote
+          <blockquote className="u-margin-0px u-padding-2px-0-2px-10px u-border-left-3px-solid-var-line-strong text-dim u-display-grid u-gap-5px u-min-width-0px"
             key={key}
-            style={{
-              margin: 0,
-              padding: "2px 0 2px 10px",
-              borderLeft: "3px solid var(--line-strong)",
-              color: "var(--text-2)",
-              display: "grid",
-              gap: 5,
-              minWidth: 0,
-            }}
+
           >
             {renderBlocks(block.children, `${key}-q`)}
           </blockquote>
         );
       case "hr":
-        return <hr key={key} style={{ border: "none", borderTop: "1px solid var(--line)", margin: "6px 0", width: "100%" }} />;
+        return <hr className="u-margin-6px-0 u-width-100" key={key} style={{ border: "none", borderTop: "1px solid var(--line)" }} />;
       default:
         return null;
     }
