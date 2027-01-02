@@ -572,11 +572,10 @@ async def planner_context(store: Any, task_id: str, *, max_chars: int = 4500) ->
         out += "\n\n## 实验卡已有结论（避免重复；未列出的仍待验证）\n" + "\n".join(
             f"- {eid} → {str(rec.get('verdict'))} {str(rec.get('note') or '')[:120]}"
             for eid, rec in list(world["experiment_results"].items())[:8])
-    with contextlib.suppress(Exception):
-        from qsight.core import context_capsule as _cap_pin
-        _pin = _cap_pin.render_pinned(await _cap_pin.build(store, task_id), max_chars=850)
-        if _pin:
-            out = _pin + "\n\n" + out
+    # 注意：当前事实状态卡由 planner 拼装侧（task.py）统一 prepend，并作为
+    # section 预算的固定保留段。这里不要再渲染一次，否则同一状态卡会在
+    # prompt 里出现两遍、白占预算并重复指令（D75）。context_capsule.render
+    # 仍保留「当前工作胶囊」，它只出现一次。
     return out[:max_chars]
 
 

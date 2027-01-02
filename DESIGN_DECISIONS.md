@@ -713,3 +713,24 @@
   - 浏览器审计只覆盖横向溢出、console/page error、≥400 响应与截图，不是像素级视觉回归；`tests_local` 静态审计是正则/AST 启发式，可能漏掉条件样式或动态类名；未修改 tracked `tests/`，也没有公开基准/真实多浏览器（仅 Chromium）验收。
   - 行为边界：迁移未改变 API、路由与权限逻辑；`qsight:refresh` 是全局 window 事件，任何脚本都能触发列表局部重载（只读刷新，不写数据）。
   - **验证结果**：静态审计 `problems none`（9 个 CSS 文件、约 2720 行；root 1/1；defined vars 85；undefined vars 0；important 0 + reduced-motion 4；media 36；宽度断点 [640, 860, 1024, 1220]；内联 style 65；hex/rgba/数字 fontSize 0；legacy btn/input/confirm/reload 0）。`tsc --noEmit`、`next build` exit 0，`web/out` 已重建。`pytest tests_local -q` **263 passed**（102.90s；未改后端，未新增 tracked 测试）。浏览器审计 **144/144** 通过（2 主题 × 4 视口 × 18 路由），`--strict` exit 0；交互/a11y 冒烟 **25/25** 通过。服务重启后 `/api/health` 返回 `{"ok":true}`，主要页面 200，`/tasks` 引用的 10 个 JS chunk 均在 `web/out` 存在。
+
+### D75. Planner 上下文预算修复：去掉重复状态卡、默认上限 64K、核心段提权与预算日志降噪
+
+- **问题/根因**：日志中的 `Planner 上下文 section 预算` 不是异常，而是 `core/adaptive_budget.fit_context_sections` 按优先级裁剪超限上下文的报告。实测任务 `t_1a2d596e9bd` 的 planner 上下文从 ~4.0 万涨到 **56687** 字符，而默认硬上限 `planner_context_max_chars=32000`，导致每轮压缩 15–19 段、省略 16–17 段（资产 3050→194、负证据台账 1491→214、世界状态前提推理 1200→275 等）。同时 `当前事实状态卡` 被注入两遍：`task.py` 在预算前全局 prepend 一次，`core/world_model.planner_context` 又在段落里 prepend 一次；固定保留清单因此出现两个同名项，白占预算并重复指令。旧 `_planner_clip` 在「首个换行很早」时会在 320 字符上限下只留 ~190 字符，进一步放大裁剪感。
+- **决定**：
+  - **单一状态卡来源**：`world_model.planner_context` 不再调用 `context_capsule.render_pinned`；`task.py` 仍作为唯一拼装侧统一 prepend 状态卡，seed/budget 前固定保留。`context_capsule.render` 的「当前工作胶囊」保留且仍只出现一次。
+  - **预算层兜底去重**：`fit_context_sections` 在切段后丢弃**完全重复**的 section（保留第一次出现），记录 `deduped`；`pinned_kept` 去重；报告/说明新增 `去重 N 段`。只做 exact dedupe，不合并同标题不同正文（例如版本不同的状态卡），避免丢信息。本次真实 prompt 里第一张状态卡后面紧跟 base prompt 正文，两张卡片并不完全相等，所以 exact dedupe 兜不住——实际靠源端删除解决；该兜底只防后续同类直接重复。
+  - **默认硬上限 32K → 64K**：`config.py`、`task.py` 回退值、`fit_context_sections` 默认值同步为 64K。依据是观测到的 20 轮任务原始上下文 4.0–5.7 万字符；64K 能让这些轮次不再因总上限丢段（低价值段仍按 900 上限主动摘要）。仍可通过设置「规划上下文硬上限」热改（4K–200K）；超过时 section 预算继续生效。
+  - **核心段提权**：`资产`、`负证据台账`、`世界状态前提推理`、`参数空间（还没试过的维度）`、`Engagement WorkItems` 加入 high 优先级，避免预算吃紧时先被压成一行摘要；低价值统计/流水（历史事实、利用账本、任务投影、覆盖度、执行监督等）仍为低优先级。
+  - **压缩更充分利用上限**：`_planner_clip` 仅在行边界位于 limit 的 75% 之后才按行切，否则用满 limit 后硬切并加压缩标记，修复「320 上限只留 ~190 字符」。
+  - **活动流降噪**：只有原始上下文真的超过硬上限（或发生 drop/固定段被压缩）时，才写 `Planner 上下文 section 预算` 系统活动；未超限的低价值段主动摘要不再每轮刷一条 system 日志。活动正文不再重复固定保留项（输出去重后的数量与名称），并带 `去重 N 段`。
+  - **测试**：新增 `tests_local/test_planner_context_budget.py`（8 项，仅本地不入 Git）：64K 默认值、核心段优先级、exact dedupe、不同状态卡不误去重、~56K 代表性上下文在 64K 下不丢段而 32K 仍会丢、`_planner_clip` 用满预算、`world_model.planner_context` 不再注入状态卡。
+- **替代方案**：只调高上限（重复状态卡仍在；更长任务还会超）；只做去重（32K 仍会压掉负证据/资产等核心段）；直接调到 128K（prompt token 成本/延迟更高，当前观测不需要）；关闭 section 预算回到尾截断（会切掉安全/人工提示）；在源头删除统计/账本块（丢能力且需大改）。
+- **理由**：当前问题同时包含真实缺陷（重复注入、活动流重复/噪音）和容量不匹配（32K 对 4–5.7 万字符的上下文过小）。先把重复去掉、把观测到的真实上下文装进合理上限、再把极端情况下的优先级与裁剪做对，比持续输出「已压缩/省略」更接近目标；settings 仍可让需要低成本的用户把上限调回 32K。
+- **风险/边界**：
+  - **成本/延迟**：默认 64K 会让参数更大的 planner prompt 进入模型（实测上下文 4.0–5.7 万字符，约 20–30K prompt tokens；输出上限仍 20K）。这是用 token 换完整态势，未做成本 A/B 基准；在意成本可在设置中调回 32K/48K，固定保留/去重/日志降噪仍生效。
+  - 只影响**之后**的 planner 轮次/新任务；已停止任务 `t_1a2d596e9bd` 的历史活动记录不会回填/改写；是否继续该任务仍由用户决定。
+  - exact dedupe 不处理「标题相同、正文不同」的重复语义；同源状态卡已由 `world_model` 修复保证唯一。活动流不再展示未超限时的低价值段主动摘要（只看活动会以为没压缩）；需要审计时仍可看 prompt 内说明/`llm_records`（注意 `llm_records.request` 仍只存 24000 字符摘录，完整 64K prompt 不在库里）。
+  - 64K 依据是当前 MiniMax-M2.7 网关和本轮观测样本，未验证所有模型上下文窗口；切换更小窗口模型时需同步调低。`max_chars` 是字符数不是 token 数，中英文混排的实际 token 数会有偏差。
+  - 验证边界：本轮不重跑 LLM planner（任务已停止、避免额外调用/副作用）；用真实活动数据 + 存储的 24K prompt 摘录定位，8 项单测与全量本地回归验证；不能据此声称「所有任务都不再超限」。
+  - **验证结果**：`pytest tests_local/test_planner_context_budget.py -q` **8 passed**；`pytest tests_local -q` **271 passed**（263 + 8，83.06s，新增测试不入 Git）；`py_compile` 通过；最新真实预算活动为 `56687→31903`（上限 32000），新默认 64K 下该原始长度 `over_budget=False`（仅低价值段主动摘要），且 `world_model` 不再产生第二张状态卡；对存储的真实 24K prompt 摘录做 dry-run（`max_chars=64000`）确认不会触发总预算压缩/丢弃。未改前端/`web/out`；服务重启后生效。

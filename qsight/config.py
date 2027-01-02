@@ -107,13 +107,18 @@ class Settings(BaseSettings):
     #: 另：截断但 JSON 仍能解析出一两条意图时不会报错，只会静默丢意图，
     #: 因此 task.py 会额外检查 finish_reason=='length' 并重试。
     planner_max_tokens: int = 20_000
-    planner_context_max_chars: int = 32_000
+    #: planner 上下文硬上限（字符）。实测一个 20 轮的漏洞评估任务，原始 planner
+    #: 上下文从 ~4.0 万涨到 ~5.7 万字符；32K 上限会每轮压缩 15–19 段、省略 16–17 段
+    #: （资产/负证据/世界前提等关键段被压成一行）。默认提到 64K，让完整态势能进
+    #: prompt；64K 字符约 2.5–3 万 tokens，仍在当前模型上下文窗口内。仍可热改小
+    #: （省 token/延迟）或改大；超过上限时继续由下面的 section 预算兜底。
+    planner_context_max_chars: int = 64_000
     #: planner 上下文按**段落（section）预算**裁剪（core/adaptive_budget.fit_context_sections）。
     #: 旧实现只在超 32K 时从尾部硬截断，会把排在后面的安全/人工提示/门禁一起切掉。
     #: 开启后：完成门禁 / 凭据状态 / 当前状态卡 / 安全与人工提示 / 目标与范围等固定保留，
     #: 低价值长段（历史事实、利用账本、历史经验、手法卡…）压缩为必要摘要。
     planner_context_section_budget: bool = True
-    #: 低价值段落的摘要上限（字符）。即使总长未超 32K，超长低价值段也会压到这个上限。
+    #: 低价值段落的摘要上限（字符）。即使总长未超硬上限，超长低价值段也会压到这个上限。
     planner_section_low_cap_chars: int = 900
     #: 预算吃紧时中价值段落的上限（字符）；预算充足时中价值段不主动裁剪。
     planner_section_medium_cap_chars: int = 2_000

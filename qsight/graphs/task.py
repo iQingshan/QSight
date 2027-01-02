@@ -3690,7 +3690,7 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
 
         _cap = int(getattr(settings, "planner_max_tokens", 20000) or 20000)
         # Global hard budget for the whole planner context (not only world_model).
-        _pc_cap = int(getattr(settings, "planner_context_max_chars", 32000) or 32000)
+        _pc_cap = int(getattr(settings, "planner_context_max_chars", 64000) or 64000)
         # Pinned state cards must survive the hard cap: prepend before budgeting.
         _pin_global = ""
         with contextlib.suppress(Exception):
@@ -3711,9 +3711,10 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                 system = _cred_block + "\n\n" + system
         # docs/36x：section-level 预算，替代旧“超限就切尾部”。
         # 旧实现会把排在后面的安全/人工提示/门禁一起切掉，且历史事实/利用账本等长段
-        # 不管有没有用都原样占满 32K。新逻辑：pinned（完成门禁/凭据状态/状态卡/安全/
+        # 不管有没有用都原样占满预算。新逻辑：pinned（完成门禁/凭据状态/状态卡/安全/
         # 人工提示/交付优先/操作约束）永不丢；低价值长段压成摘要；预算吃紧再按
-        # 中→高价值顺序压缩/丢弃，最后才收缩 pinned。32K 默认上限保持不变。
+        # 中→高价值顺序压缩/丢弃，最后才收缩 pinned。D75 起默认上限 64K
+        # （实测真实任务 20 轮已到 ~57K）；调小/调大仍由设置规划上下文硬上限控制。
         _sec_on = bool(getattr(settings, "planner_context_section_budget", True))
         if _sec_on:
             try:
@@ -3724,18 +3725,25 @@ def build_task_graph(*, store: Any, settings: Settings, model: BaseChatModel, ct
                     low_cap_chars=int(getattr(settings, "planner_section_low_cap_chars", 900) or 900),
                     medium_cap_chars=int(getattr(settings, "planner_section_medium_cap_chars", 2000) or 2000),
                     high_cap_chars=int(getattr(settings, "planner_section_high_cap_chars", 4000) or 4000))
-                if _fit_rep.get("changed"):
+                # D75：只有原始上下文真的超过硬上限（或出现丢弃）才写活动流；
+                # 未超限的低价值段主动摘要不再每轮产生一条 system 噪声。
+                if _fit_rep.get("changed") and (_fit_rep.get("over_budget")
+                                                or _fit_rep.get("dropped")):
                     _comp = "、".join(
                         f"{str(c.get('heading'))[:24]}({c.get('before')}→{c.get('after')})"
                         for c in (_fit_rep.get("compressed") or [])[:8])
                     _drop = "、".join(str(x)[:24] for x in (_fit_rep.get("dropped") or [])[:8])
+                    _pinned = list(dict.fromkeys(
+                        str(x) for x in (_fit_rep.get("pinned_kept") or [])))
+                    _dedup_n = len(_fit_rep.get("deduped") or [])
                     with contextlib.suppress(Exception):
                         await store.add_activity(
                             task_id, 0, 0, "system", "Planner 上下文 section 预算",
                             f"context {_fit_rep.get('original_chars')}→{_fit_rep.get('fitted_chars')} 字符"
                             f"（上限 {_pc_cap}）；压缩 {len(_fit_rep.get('compressed') or [])} 段"
-                            f"、省略 {len(_fit_rep.get('dropped') or [])} 段；"
-                            f"固定保留：{'、'.join(_fit_rep.get('pinned_kept') or [])[:300]}；"
+                            f"、省略 {len(_fit_rep.get('dropped') or [])} 段"
+                            + (f"、去重 {_dedup_n} 段" if _dedup_n else "")
+                            + f"；固定保留 {len(_pinned)} 段（{'、'.join(_pinned)[:180]}）；"
                             f"压缩明细：{_comp or '—'}；省略：{_drop or '—'}",
                             kind="system")
             except Exception:

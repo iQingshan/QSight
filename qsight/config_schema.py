@@ -323,7 +323,7 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     # ---- 上下文 / worker 行为 ----
     _spec(
         "planner_context_max_chars", group="context", label="规划上下文硬上限", type="int",
-        description="planner system/context 的总字符硬预算。",
+        description="planner system/context 的总字符硬预算（默认 64K；调小可省 token/延迟，调大更完整）。",
         effect="hot", min=4_000, max=200_000, step=500, unit="字符",
     ),
     _spec(

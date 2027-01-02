@@ -736,6 +736,10 @@ PLANNER_HIGH_PREFIXES: tuple[str, ...] = (
     "能力/效果图", "身份/越权/业务逻辑模型", "结构化战役计划", "当前结构化战役计划",
     "本轮新增优先级",
     "被拦/已耗尽 ledger", "关键阻塞", "收口优先",
+    # D75：目标清单、负证据与前提判断是「下一步做什么」的直接依据，
+    # 预算吃紧时不应和统计/流水段一起被压成一行摘要。
+    "资产", "负证据台账", "世界状态前提推理", "参数空间（还没试过的维度）",
+    "Engagement WorkItems",
 )
 PLANNER_HIGH_CONTAINS: tuple[str, ...] = (
     "阻塞", "卡点", "被拦", "已封闭", "排除", "未闭环", "未复核", "交付优先",
@@ -751,7 +755,7 @@ PLANNER_LOW_CONTAINS: tuple[str, ...] = (
 )
 
 _PLANNER_SECTION_RE = re.compile(r"(?m)^## ")
-_PLANNER_NOTE_RESERVE = 180
+_PLANNER_NOTE_RESERVE = 200
 
 
 def _planner_priority(heading: str) -> int:
@@ -795,7 +799,12 @@ def _planner_split(text: str) -> list[dict[str, Any]]:
 
 
 def _planner_clip(block: str, cap: int) -> str:
-    """把一段压到 cap 字符以内：保留标题与前半摘要（优先在行边界切），附压缩说明。"""
+    """把一段压到 cap 字符以内：保留标题与前半摘要，附压缩说明。
+
+    只有在行边界接近 cap 时才按行切；否则用满 limit 后硬切。旧实现会在
+    「第一个换行很早」时留下大量空闲预算（例如 320 上限只留 190 字符），
+    让中价值段被不必要地压成一行。
+    """
     block = str(block or "")
     cap = max(80, int(cap or 80))
     if len(block) <= cap:
@@ -804,7 +813,7 @@ def _planner_clip(block: str, cap: int) -> str:
     limit = max(24, cap - reserve)
     head = block[:limit]
     cut = head.rfind("\n")
-    if cut >= max(24, int(limit * 0.55)):
+    if cut >= max(24, int(limit * 0.75)):
         head = head[:cut]
     head = head.rstrip()
     marker = f"\n…[已压缩：原 {len(block)} 字符，保留摘要 {len(head)} 字符]"
@@ -816,7 +825,7 @@ def _planner_clip(block: str, cap: int) -> str:
     return out[:cap]
 
 
-def fit_context_sections(text: str, *, max_chars: int = 32_000,
+def fit_context_sections(text: str, *, max_chars: int = 64_000,
                          low_cap_chars: int = 900,
                          medium_cap_chars: int = 2_000,
                          high_cap_chars: int = 4_000,
@@ -830,12 +839,14 @@ def fit_context_sections(text: str, *, max_chars: int = 32_000,
     * 若仍超 ``max_chars``：中价值段压到 ``medium_cap_chars``、高价值段压到
       ``high_cap_chars``；还超则从最低价值/最长的段开始继续压缩，压缩到下限
       （low=160 / medium=320 / high=600 字符）后再丢弃该段；pinned 最后才按需收缩。
-    * 输出保持原始段落顺序；只有真正发生压缩/丢弃时才追加一行预算说明。
+    * 完全相同的段落只保留第一次出现（`report["deduped"]`）；`report["over_budget"]`
+      表示原始上下文是否真的超过硬上限，供调用方决定是否写预算活动。
+    * 输出保持原始段落顺序；只有真正发生压缩/丢弃/去重时才追加一行预算说明。
 
     返回 ``(fitted_text, report)``；``report`` 可直接写进 activity 日志（不含正文）。
     """
     raw = str(text or "")
-    max_chars = max(600, int(max_chars or 32_000))
+    max_chars = max(600, int(max_chars or 64_000))
     low_cap = max(160, int(low_cap_chars or 900))
     medium_cap = max(320, int(medium_cap_chars or 2_000))
     high_cap = max(600, int(high_cap_chars or 4_000))
@@ -843,13 +854,31 @@ def fit_context_sections(text: str, *, max_chars: int = 32_000,
         "changed": False, "original_chars": len(raw), "fitted_chars": len(raw),
         "max_chars": max_chars, "sections_total": 0, "sections_kept": 0,
         "compressed": [], "dropped": [], "pinned_kept": [], "truncated_tail": False,
+        "deduped": [], "over_budget": len(raw) > max_chars,
     }
     if not raw:
         return raw, report
 
     parts = _planner_split(raw)
     report["sections_total"] = len([p for p in parts if p["index"] >= 0])
-    report["pinned_kept"] = [p["heading"] or "(preamble)" for p in parts if p["priority"] == 0]
+    report["pinned_kept"] = list(dict.fromkeys(
+        p["heading"] or "(preamble)" for p in parts if p["priority"] == 0))
+
+    # 完全相同的段落只保留第一次出现（例如状态卡被两个入口重复注入）。
+    # 这是对调用方的兜底；正常应由拼装侧保证只注入一次。
+    seen_blocks: set[str] = set()
+    deduped: list[str] = []
+    unique_parts: list[dict[str, Any]] = []
+    for _p in parts:
+        _key = _p["full"].strip()
+        if _key and _key in seen_blocks:
+            deduped.append(_p["heading"] or "(preamble)")
+            continue
+        if _key:
+            seen_blocks.add(_key)
+        unique_parts.append(_p)
+    parts = unique_parts
+    report["deduped"] = deduped
 
     def rebuild(caps: dict[int, int | None]) -> None:
         for p in parts:
@@ -871,7 +900,7 @@ def fit_context_sections(text: str, *, max_chars: int = 32_000,
         3: low_cap if proactive_low_cap else None,
     }
     rebuild(caps)
-    changed = any(p["compressed"] for p in parts)
+    changed = any(p["compressed"] for p in parts) or bool(deduped)
     limit = max_chars - (_PLANNER_NOTE_RESERVE if changed else 0)
 
     if total() > limit:
@@ -904,7 +933,7 @@ def fit_context_sections(text: str, *, max_chars: int = 32_000,
                 victim["dropped"] = True
                 victim["text"] = ""
 
-    # pinned 是最后防线：只有 pinned 自身超过 max_chars 才收缩（正常远小于 32K）。
+        # pinned 是最后防线：只有 pinned 自身超过 max_chars 才收缩（正常远小于 64K）。
     if total() > max_chars:
         pinned = [p for p in parts if p["priority"] == 0 and p["text"].strip()]
         while total() > max_chars and pinned:
@@ -922,7 +951,7 @@ def fit_context_sections(text: str, *, max_chars: int = 32_000,
     out = "\n\n".join(p["text"] for p in kept)
     compressed = [p for p in parts if p["compressed"] and not p["dropped"]]
     dropped = [p for p in parts if p["dropped"]]
-    changed = bool(compressed or dropped)
+    changed = bool(compressed or dropped or deduped)
     if not changed:
         if len(raw) <= max_chars:
             report["fitted_chars"] = len(raw)
@@ -935,8 +964,9 @@ def fit_context_sections(text: str, *, max_chars: int = 32_000,
         report["fitted_chars"] = len(out)
         return out, report
 
+    _dedup_txt = f"、去重 {len(deduped)} 段" if deduped else ""
     note = (f"\n\n…[planner 上下文 section 预算：原 {len(raw)} → {len(out)} 字符；"
-            f"压缩 {len(compressed)} 段、省略 {len(dropped)} 段；"
+            f"压缩 {len(compressed)} 段、省略 {len(dropped)} 段{_dedup_txt}；"
             "完成门禁/凭据状态/状态卡/安全与人工提示固定保留]")
     if len(out) + len(note) <= max_chars:
         out += note
@@ -955,7 +985,10 @@ def fit_context_sections(text: str, *, max_chars: int = 32_000,
         "compressed": [{"heading": p["heading"], "before": p["orig_len"],
                         "after": len(p["text"])} for p in compressed],
         "dropped": [p["heading"] for p in dropped],
-        "pinned_kept": [p["heading"] or "(preamble)" for p in kept if p["priority"] == 0],
+        "deduped": deduped,
+        "pinned_kept": list(dict.fromkeys(
+            p["heading"] or "(preamble)" for p in kept if p["priority"] == 0)),
+        "over_budget": len(raw) > max_chars,
     })
     return out, report
 
